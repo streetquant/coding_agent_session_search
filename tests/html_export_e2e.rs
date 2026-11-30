@@ -376,6 +376,118 @@ fn export_redaction_covers_tool_arguments_results_and_nested_metadata()
 }
 
 #[test]
+fn gh551_export_redaction_covers_json_titles() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-gh551-json-title-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let storage = root.path().join("storage");
+    let sessions = storage.join("session/project-551");
+    let messages = storage.join("message/session-title-551");
+    let parts = storage.join("part/message-551");
+    for directory in [&sessions, &messages, &parts] {
+        fs::create_dir_all(directory)?;
+    }
+    let session = sessions.join("session-title-551.json");
+    let message = messages.join("message-551.json");
+    let part = parts.join("part-551.json");
+    fs::write(
+        &message,
+        serde_json::to_vec(&serde_json::json!({
+            "id":"message-551", "sessionID":"session-title-551", "role":"user",
+            "time":{"created":1733000001000_i64}
+        }))?,
+    )?;
+    fs::write(
+        &part,
+        serde_json::to_vec(&serde_json::json!({
+            "id":"part-551", "messageID":"message-551", "type":"text",
+            "text":"export-title-clean-body café 界"
+        }))?,
+    )?;
+    // Only the title contains a credential: message redaction cannot make the
+    // receipt pass while the title still leaks. Use a real OpenCode layout.
+    let structured_title = serde_json::json!({
+        "registration_token":EXPORT_PRIVACY_SECRET,
+        "note":"title-kept café 界",
+        "token_count":42
+    })
+    .to_string();
+    for wrappers in 0..=2 {
+        let mut title = structured_title.clone();
+        for _ in 0..wrappers {
+            title = serde_json::to_string(&title)?;
+        }
+        fs::write(
+            &session,
+            serde_json::to_vec(&serde_json::json!({
+                "id":"session-title-551", "title":title,
+                "time":{"created":1733000000000_i64, "updated":1733000002000_i64}
+            }))?,
+        )?;
+        let originals = [
+            (&session, fs::read(&session)?),
+            (&message, fs::read(&message)?),
+            (&part, fs::read(&part)?),
+        ];
+        for include_secrets in [false, true] {
+            for format in ["markdown", "text", "json", "html"] {
+                let mut command = export_privacy_command(root.path());
+                command
+                    .arg("export")
+                    .arg(&session)
+                    .args(["--format", format]);
+                if include_secrets {
+                    command.arg("--include-secrets");
+                }
+                let output = command.output()?;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let exported = String::from_utf8(output.stdout)?;
+                // Text and JSON export contain only messages; Markdown and
+                // HTML also render the session title.
+                let renders_title = matches!(format, "markdown" | "html");
+                assert_eq!(
+                    exported.contains(EXPORT_PRIVACY_SECRET),
+                    include_secrets && renders_title,
+                    "{format}, wrappers={wrappers}, include_secrets={include_secrets}"
+                );
+                assert!(exported.contains("export-title-clean-body"));
+                if renders_title {
+                    assert!(exported.contains("title-kept"));
+                }
+                let stderr = String::from_utf8(output.stderr)?;
+                let announcement = stderr
+                    .lines()
+                    .find_map(|line| line.strip_prefix("note: export privacy: "))
+                    .ok_or("export privacy announcement missing")?;
+                let privacy: Value = serde_json::from_str(announcement)?;
+                assert_eq!(privacy["redaction_applied"], !include_secrets);
+                assert_eq!(privacy["sensitive_output"], include_secrets);
+            }
+            let (receipt, html) =
+                export_privacy_html(root.path(), &session, None, include_secrets, false)?;
+            assert_eq!(html.contains(EXPORT_PRIVACY_SECRET), include_secrets);
+            assert!(html.contains("title-kept"));
+            assert!(html.contains("export-title-clean-body"));
+            assert_eq!(receipt["privacy"]["redaction_applied"], !include_secrets);
+        }
+        for (path, original) in originals {
+            assert_eq!(
+                fs::read(path)?,
+                original,
+                "export changed {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gh551_export_redaction_covers_embedded_json_tool_results()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::Builder::new()
@@ -1049,6 +1161,309 @@ fn test_color_contrast_indicators() {
 // ============================================================================
 // Format-Specific Tests
 // ============================================================================
+
+#[test]
+fn nd6pc_all_export_formats_share_complete_message_skill_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let body = "Base directory for this skill: /synthetic/private\nFORMATS_PRIVATE_BODY";
+    let variants = [
+        serde_json::json!({"id":"private","type":"message","message":{"role":"assistant","content":[
+            {"type":"text","text":"WHOLEMESSAGE_BYSTANDER"},
+            {"type":"toolCall","id":"private-call","name":"Skill","arguments":{"body":body}}
+        ]}}),
+        serde_json::json!({"id":"private","type":"tool","message":{"role":"tool","content":"WHOLEMESSAGE_BYSTANDER","tool_name":"Skill","tool_output":body}}),
+        serde_json::json!({"id":"private","role":"assistant","content":[
+            {"type":"text","text":"WHOLEMESSAGE_BYSTANDER"},
+            {"type":"tool_use","id":"private-call","name":"Skill","input":{"body":body}}
+        ]}),
+        serde_json::json!({"id":"private","role":"assistant","content":"WHOLEMESSAGE_BYSTANDER","metadata":{"documents":[{"text":body}]}}),
+        serde_json::json!({"id":"private","role":"assistant","content":"WHOLEMESSAGE_BYSTANDER","metadata":{"skillInjection:":{"matchedSkills":["FORMATS_PRIVATE_BODY"]}}}),
+        serde_json::json!({"id":"private","role":"assistant","content":"WHOLEMESSAGE_BYSTANDER","metadata":{(body):"private document key"}}),
+    ];
+    for (variant, injection) in variants.into_iter().enumerate() {
+        let case_root = root.path().join(variant.to_string());
+        fs::create_dir_all(&case_root)?;
+        let session = case_root.join("session.jsonl");
+        let records = [
+            serde_json::json!({"id":"prompt","role":"user","content":"FORMATS_ORDINARY_PROMPT café 界"}),
+            serde_json::json!({"id":"answer","role":"assistant","content":"FORMATS_ORDINARY_ANSWER: discuss skills and the matchedSkills field.","metadata":{"ok":true,"count":7,"missing":null,"tags":["ordinary"]}}),
+            injection,
+            serde_json::json!({"id":"final","role":"assistant","content":"FORMATS_ORDINARY_FINAL"}),
+        ];
+        let mut bytes = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut bytes, &record)?;
+            bytes.push(b'\n');
+        }
+        fs::write(&session, &bytes)?;
+        let before = fs::metadata(&session)?;
+        for format in ["markdown", "text", "json", "html"] {
+            for include_skills in [false, true] {
+                for include_tools in [false, true] {
+                    let mut cmd = export_privacy_command(&case_root);
+                    cmd.arg("export").arg(&session).args(["--format", format]);
+                    if include_skills {
+                        cmd.arg("--include-skills");
+                    }
+                    if include_tools {
+                        cmd.arg("--include-tools");
+                    }
+                    let output = cmd.output()?;
+                    assert!(
+                        output.status.success(),
+                        "variant {variant}/{format}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let exported = String::from_utf8(output.stdout)?;
+                    for marker in [
+                        "FORMATS_ORDINARY_PROMPT",
+                        "FORMATS_ORDINARY_ANSWER",
+                        "FORMATS_ORDINARY_FINAL",
+                        "café 界",
+                    ] {
+                        assert!(
+                            exported.contains(marker),
+                            "missing {marker} in variant {variant}/{format}"
+                        );
+                    }
+                    assert_eq!(
+                        exported.contains("WHOLEMESSAGE_BYSTANDER"),
+                        include_skills,
+                        "variant {variant}/{format}"
+                    );
+                    if !include_skills {
+                        assert!(
+                            !exported.contains("FORMATS_PRIVATE_BODY"),
+                            "variant {variant}/{format}"
+                        );
+                    }
+                    if format == "json" {
+                        let messages: Vec<Value> = serde_json::from_str(&exported)?;
+                        let ids: Vec<_> = messages
+                            .iter()
+                            .filter_map(|m| m.get("id").and_then(Value::as_str))
+                            .collect();
+                        let expected = if include_skills {
+                            vec!["prompt", "answer", "private", "final"]
+                        } else {
+                            vec!["prompt", "answer", "final"]
+                        };
+                        assert_eq!(ids, expected);
+                        assert_eq!(exported.contains("FORMATS_PRIVATE_BODY"), include_skills);
+                    }
+                }
+            }
+        }
+        assert_eq!(fs::read(&session)?, bytes);
+        let after = fs::metadata(&session)?;
+        assert_eq!(before.modified()?, after.modified()?);
+        assert_eq!(before.permissions(), after.permissions());
+        assert!(!case_root.join("data/agent_search.db").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn nd6pc_html_counts_exclude_structured_skill_messages() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let session = root.path().join("session.jsonl");
+    let records = [
+        serde_json::json!({"role":"user","content":"COUNTS_ORDINARY_PROMPT"}),
+        serde_json::json!({"type":"message","message":{"role":"assistant","content":[
+            {"type":"text","text":"COUNTS_PRIVATE_NARRATIVE"},
+            {"type":"toolCall","id":"private-call","name":"Skill","arguments":{"body":"Base directory for this skill: /synthetic/private"}}
+        ]}}),
+        serde_json::json!({"role":"assistant","content":"COUNTS_ORDINARY_ANSWER"}),
+    ];
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, &record)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&session, &bytes)?;
+    let (_, html) = export_privacy_html(root.path(), &session, None, false, false)?;
+    assert!(html.contains("<span>1 prompt, 1 response, 0 tool uses</span>"));
+    assert!(!html.contains("COUNTS_PRIVATE_NARRATIVE"));
+    assert!(html.contains("COUNTS_ORDINARY_PROMPT") && html.contains("COUNTS_ORDINARY_ANSWER"));
+    assert_eq!(fs::read(session)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn nd6pc_html_skill_blocks_require_explicit_opt_in() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let body = "Base directory for this skill: /synthetic/private\nPROPRIETARYSKILLBODY café 界";
+    let variants = [
+        serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"text","text":"WHOLEMESSAGEBYSTANDER"},
+            {"type":"tool_result","tool_use_id":"skill-load","content":body}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"skill-load","content":[{"type":"text","text":body}]}
+        ]}}),
+        serde_json::json!({"type":"message","message":{"role":"toolResult","toolCallId":"skill-load","toolName":"Skill","content":[{"type":"text","text":body}]}}),
+        serde_json::json!({"type":"tool","message":{"role":"tool","tool_name":"Skill","tool_output":body,"tool_call_id":"skill-load"}}),
+        serde_json::json!({"type":"message","message":{"role":"assistant","content":[
+            {"type":"text","text":"WHOLEMESSAGEBYSTANDER"},
+            {"type":"toolCall","id":"private-input","name":"Skill","arguments":{"body":body}}
+        ]}}),
+    ];
+    for (variant, injection) in variants.into_iter().enumerate() {
+        let case_root = root.path().join(variant.to_string());
+        fs::create_dir_all(&case_root)?;
+        let session = case_root.join("session.jsonl");
+        let records = [
+            serde_json::json!({"role":"user","content":"PRIVATETITLESENTINEL\nBase directory for this skill: /synthetic/private"}),
+            serde_json::json!({"role":"user","content":"ORDINARYPROMPT café 界"}),
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"text","text":"ORDINARYNARRATIVE"},
+                {"type":"tool_use","id":"ordinary","name":"Read","input":{"path":"ordinary.txt"}}
+            ]}}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"ordinary","content":"ORDINARYRESULT: discuss skills; matchedSkills is a field name."}
+            ]}}),
+            injection,
+            serde_json::json!({"role":"assistant","content":"ORDINARYFINAL"}),
+        ];
+        let mut bytes = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut bytes, &record)?;
+            bytes.push(b'\n');
+        }
+        fs::write(&session, &bytes)?;
+        let before = fs::metadata(&session)?;
+        for (include_skills, include_tools) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let mut cmd = export_privacy_command(&case_root);
+            cmd.arg("export-html")
+                .arg(&session)
+                .arg("--output-dir")
+                .arg(case_root.join(format!("export-{include_skills}-{include_tools}")))
+                .arg("--json");
+            if include_skills {
+                cmd.arg("--include-skills");
+            }
+            if !include_tools {
+                cmd.arg("--include-tools=false");
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "variant {variant}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let receipt: Value = serde_json::from_slice(&output.stdout)?;
+            let output_path = receipt["exported"]["output_path"]
+                .as_str()
+                .ok_or("output path")?;
+            let html = fs::read_to_string(output_path)?;
+            assert!(
+                html.contains("ORDINARYPROMPT")
+                    && html.contains("ORDINARYNARRATIVE")
+                    && html.contains("ORDINARYFINAL")
+            );
+            assert!(html.contains("café") && html.contains('界'));
+            assert_eq!(
+                html.contains("ORDINARYRESULT"),
+                include_tools,
+                "variant {variant}"
+            );
+            assert_eq!(
+                html.contains("PROPRIETARYSKILLBODY"),
+                include_skills && include_tools,
+                "variant {variant}"
+            );
+            assert_eq!(html.contains("PRIVATETITLESENTINEL"), include_skills);
+            if !include_skills {
+                assert!(
+                    !output_path
+                        .to_ascii_lowercase()
+                        .contains("privatetitlesentinel")
+                );
+                assert!(html.contains("<title>ORDINARYPROMPT"));
+                assert!(
+                    !html.contains("WHOLEMESSAGEBYSTANDER"),
+                    "whole skill message retained in variant {variant}"
+                );
+            }
+            assert_eq!(receipt["privacy"]["sensitive_output"], false);
+        }
+        assert_eq!(fs::read(&session)?, bytes);
+        let after = fs::metadata(&session)?;
+        assert_eq!(before.modified()?, after.modified()?);
+        assert_eq!(before.permissions(), after.permissions());
+        assert!(!case_root.join("data/agent_search.db").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_claude_tool_result_error_status_survives_html_grouping()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let session = root.path().join("session.jsonl");
+    let records = [
+        serde_json::json!({"role":"user","content":"STATUSPROMPT"}),
+        serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"STATUSNARRATIVE"},
+            {"type":"tool_use","id":"failed","name":"Bash","input":{"command":"false"}},
+            {"type":"tool_use","id":"ok","name":"Read","input":{"path":"ok.txt"}},
+            {"type":"tool_use","id":"unspecified","name":"Write","input":{"path":"written.txt"}},
+            {"type":"tool_use","id":"invalid","name":"Glob","input":{"pattern":"*.rs"}}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"failed","content":"FAILEDOUTPUT (text says success)","is_error":true},
+            {"type":"tool_result","tool_use_id":"ok","content":"SUCCESSOUTPUT (text discusses an error)","is_error":false},
+            {"type":"tool_result","tool_use_id":"unspecified","content":"UNSPECIFIEDOUTPUT"},
+            {"type":"tool_result","tool_use_id":"invalid","content":"INVALIDSTATUSOUTPUT","is_error":"true"}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"orphan","content":"ORPHANFAILEDOUTPUT","is_error":true}
+        ]}}),
+        serde_json::json!({"role":"assistant","content":"STATUSFINAL"}),
+    ];
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, &record)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&session, &bytes)?;
+    let (_, html) = export_privacy_html(root.path(), &session, None, false, false)?;
+    let badges = Regex::new(r#"<button class="tool-badge ([^"]*)"\s+aria-label="([^"]*)""#)?;
+    let actual: Vec<_> = badges
+        .captures_iter(&html)
+        .map(|c| (c[1].to_owned(), c[2].to_owned()))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("tool-status-error".to_owned(), "Bash: error".to_owned()),
+            ("tool-status-success".to_owned(), "Read: success".to_owned()),
+            (
+                "tool-status-success".to_owned(),
+                "Write: success".to_owned()
+            ),
+            ("tool-status-success".to_owned(), "Glob: success".to_owned()),
+        ]
+    );
+    for retained in [
+        "STATUSPROMPT",
+        "STATUSNARRATIVE",
+        "STATUSFINAL",
+        "FAILEDOUTPUT",
+        "SUCCESSOUTPUT",
+        "UNSPECIFIEDOUTPUT",
+        "INVALIDSTATUSOUTPUT",
+        "ORPHANFAILEDOUTPUT",
+        "tool_result error",
+    ] {
+        assert!(html.contains(retained), "missing {retained}");
+    }
+    assert_eq!(fs::read(session)?, bytes);
+    Ok(())
+}
 
 #[test]
 fn test_claude_format_export() {

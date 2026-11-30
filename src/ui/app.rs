@@ -11157,13 +11157,18 @@ impl CassApp {
         }
 
         let downloads = get_downloads_dir();
-        let fallback_title = if let Some(title) = hit_title_display(hit) {
-            smart_truncate(&crate::indexer::redact_secrets::redact_text(title), 60)
-        } else {
-            search_hit_snippet_fallback_text_opt(hit)
-                .map(|text| smart_truncate(&crate::indexer::redact_secrets::redact_text(text), 60))
-                .unwrap_or_else(|| "Untitled Session".to_string())
-        };
+        let mut fallback_title = hit_title_display(hit)
+            .or_else(|| search_hit_snippet_fallback_text_opt(hit))
+            .unwrap_or("Untitled Session")
+            .to_string();
+        // Inspect the complete JSON payload before truncation can turn a
+        // quoted credential object into ordinary, unparseable prose.
+        let mut privacy = crate::export::ExportPrivacy::new(false);
+        privacy.redact_text(&mut fallback_title);
+        let export_title = serde_json::from_str::<serde_json::Value>(&fallback_title)
+            .is_ok()
+            .then(|| fallback_title.clone());
+        let fallback_title = smart_truncate(&fallback_title, 60);
         let created_date = hit
             .created_at
             .and_then(smart_timestamp)
@@ -11176,7 +11181,6 @@ impl CassApp {
 
         let mut agent_name = hit.agent.trim().to_string();
         let mut workspace = hit.workspace.trim().to_string();
-        let mut privacy = crate::export::ExportPrivacy::new(false);
         privacy.redact_text(&mut agent_name);
         privacy.redact_text(&mut workspace);
 
@@ -11210,6 +11214,7 @@ impl CassApp {
             timestamp,
             message_count: 0,
             title_preview: fallback_title,
+            export_title,
             ..Default::default()
         }
     }
@@ -11246,6 +11251,7 @@ impl CassApp {
         state.timestamp = refreshed.timestamp;
         state.message_count = refreshed.message_count;
         state.title_preview = refreshed.title_preview;
+        state.export_title = refreshed.export_title;
     }
 
     fn detail_clipboard_width(&self) -> u16 {
@@ -19423,16 +19429,19 @@ impl super::ftui_adapter::Model for CassApp {
                     let output_dir = state.output_dir.clone();
                     let output_filename = state.filename_preview.clone();
                     let output_path = unique_filename(&output_dir, &output_filename);
-                    let encrypt = state.encrypt;
+                    let options = state.to_export_options();
+                    let encrypt = options.encrypt;
                     let password = if encrypt {
                         Some(state.password.clone())
                     } else {
                         None
                     };
-                    let show_timestamps = state.show_timestamps;
-                    let include_tools = state.include_tools;
-                    let title = state.title_preview.clone();
-                    let agent_name = state.agent_name.clone();
+                    let show_timestamps = options.show_timestamps;
+                    let include_tools = options.show_tool_calls;
+                    let title = options.title.unwrap_or_else(|| state.title_preview.clone());
+                    let agent_name = options
+                        .agent_name
+                        .unwrap_or_else(|| state.agent_name.clone());
                     let db_path = self.db_path.clone();
                     self.status = "Exporting HTML...".to_string();
 
@@ -23279,44 +23288,55 @@ fn export_session_task(
     use crate::html_export::{
         ExportOptions as HtmlExportOptions, HtmlExporter, Message as HtmlMessage, TemplateMetadata,
     };
-    use chrono::DateTime;
 
     let session_path = std::path::Path::new(&hit.source_path);
     let allow_direct_file = hit_is_local_source(hit);
     let prefer_direct_file = tui_prefers_direct_followup_file(hit);
 
+    let convert_raw = |raw: &mut [serde_json::Value], pi_family_export| {
+        for message in raw.iter_mut() {
+            let explicit_role = message
+                .get("role")
+                .or_else(|| message.get("message").and_then(|inner| inner.get("role")))
+                .or_else(|| message.get("payload").and_then(|inner| inner.get("role")))
+                .and_then(serde_json::Value::as_str);
+            if explicit_role.is_some() {
+                let role = crate::extract_role(message);
+                let normalized = match role.as_str() {
+                    "user" | "assistant" | "system" | "tool" | "unknown" => continue,
+                    "agent" => "assistant",
+                    "function" => "tool",
+                    _ => "unknown",
+                };
+                // The TUI already retained canonical custom-role messages.
+                // Keep those as unknown without admitting bookkeeping types.
+                message["role"] = serde_json::json!(normalized);
+            }
+        }
+        crate::export::ExportPrivacy::new(false).redact_messages(raw);
+        crate::export::html_messages_from_raw(
+            raw.iter().enumerate(),
+            include_tools,
+            false,
+            pi_family_export,
+        )
+    };
+
     let html_messages_from_view = |view: crate::ui::data::ConversationView| {
-        view.messages
-            .into_iter()
-            .filter_map(|msg| {
-                let content = msg.content;
-                if content.is_empty() && !include_tools {
-                    return None;
-                }
-
-                let role = match msg.role {
-                    crate::model::types::MessageRole::User => "user",
-                    crate::model::types::MessageRole::Agent => "assistant",
-                    crate::model::types::MessageRole::System => "system",
-                    crate::model::types::MessageRole::Tool => "tool",
-                    crate::model::types::MessageRole::Other(_) => "unknown",
-                }
-                .to_string();
-
-                let timestamp = msg
-                    .created_at
-                    .and_then(|ts| DateTime::from_timestamp_millis(ts).map(|dt| dt.to_rfc3339()));
-
-                Some(HtmlMessage {
-                    role,
-                    content,
-                    timestamp,
-                    tool_call: None,
-                    index: Some(msg.idx.max(0) as usize),
-                    author: msg.author,
-                })
-            })
-            .collect::<Vec<HtmlMessage>>()
+        let mut raw = crate::conversation_view_to_html_raw_messages(&view);
+        let mut messages = convert_raw(
+            &mut raw,
+            matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp"),
+        );
+        // A source record can expand into several correlated tool messages.
+        // Retain its canonical index and author on every expanded message.
+        for message in &mut messages {
+            if let Some(archived) = message.index.and_then(|i| view.messages.get(i)) {
+                message.index = Some(archived.idx.max(0) as usize);
+                message.author.clone_from(&archived.author);
+            }
+        }
+        messages
     };
 
     let indexed_view = if !prefer_direct_file {
@@ -23339,35 +23359,19 @@ fn export_session_task(
     } else if allow_direct_file && session_path.exists() {
         match load_local_export_raw_messages(session_path) {
             Ok((mut raw_messages, _, _)) => {
-                crate::export::ExportPrivacy::new(false).redact_messages(&mut raw_messages);
-                raw_messages
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(idx, msg)| {
-                        let role = crate::extract_role(&msg);
-                        let content = crate::extract_text_content(&msg);
-                        if content.is_empty() && !include_tools {
-                            return None;
-                        }
-
-                        let timestamp = crate::extract_message_timestamp(&msg).and_then(|ts| {
-                            DateTime::from_timestamp_millis(ts).map(|dt| dt.to_rfc3339())
-                        });
-                        let author = msg
-                            .get("author")
-                            .and_then(|value| value.as_str())
-                            .map(str::to_string);
-
-                        Some(HtmlMessage {
-                            role,
-                            content,
-                            timestamp,
-                            tool_call: None,
-                            index: Some(idx),
-                            author,
-                        })
-                    })
-                    .collect()
+                let mut messages = convert_raw(
+                    &mut raw_messages,
+                    matches!(hit.agent.as_str(), "pi_agent" | "omp"),
+                );
+                for message in &mut messages {
+                    message.author = message
+                        .index
+                        .and_then(|i| raw_messages.get(i))
+                        .and_then(|raw| raw.get("author"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                }
+                messages
             }
             Err(local_err) => match load_indexed_export_view(db_path, hit) {
                 Ok(Some(view)) => html_messages_from_view(view),
@@ -23516,10 +23520,6 @@ fn export_session_markdown_task(
         return CassMsg::ExportFailed(format!("Session not found: {}", hit.source_path));
     };
 
-    if messages.is_empty() {
-        return CassMsg::ExportFailed("No messages found in session".to_string());
-    }
-
     if session_title.is_none() && !hit.title.trim().is_empty() {
         session_title = Some(hit.title.trim().to_string());
     }
@@ -23527,6 +23527,11 @@ fn export_session_markdown_task(
     let mut privacy = crate::export::ExportPrivacy::new(false);
     privacy.redact_messages(&mut messages);
     privacy.redact_optional_text(&mut session_title);
+
+    messages.retain(|message| !crate::export::message_is_skill_injection(message));
+    if messages.is_empty() {
+        return CassMsg::ExportFailed("No messages found in session".to_string());
+    }
 
     if session_title.is_none() {
         for message in &messages {
@@ -31763,6 +31768,376 @@ mod tests {
     }
 
     #[test]
+    fn nd6pc_tui_markdown_omits_skills_from_source_and_archive() -> anyhow::Result<()> {
+        use crate::franken_sync::{SqliteValue, compat::RowExt};
+        use crate::storage::sqlite::FrankenStorage;
+
+        let root = tempfile::Builder::new()
+            .prefix("cass-tui-skill-policy-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let session = root.path().join("source.jsonl");
+        let body = "PLAIN_PRIVATE_BODY\nBase directory for this skill: /synthetic/private";
+        let events = [
+            serde_json::json!({"role":"user","content":body}),
+            serde_json::json!({"role":"user","content":"MARKDOWN_ORDINARY_PROMPT café 界"}),
+            serde_json::json!({"role":"assistant","content":"MARKDOWN_ORDINARY_ANSWER; discuss skills and matchedSkills."}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"text","text":"ARG_PRIVATE_NARRATIVE"},
+                {"type":"toolCall","id":"private-call","name":"Skill","arguments":{"body":body}}
+            ]}}),
+            serde_json::json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"private-call","content":"Base directory for this skill: /synthetic/private\nRESULT_PRIVATE_BODY"}]}),
+            serde_json::json!({"role":"assistant","content":"META_PRIVATE_NARRATIVE","metadata":{"document":body}}),
+        ];
+        let bytes = events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>();
+        std::fs::write(&session, &bytes)?;
+        let before = std::fs::metadata(&session)?;
+        let absent_db = root.path().join("absent.db");
+        let mut hit = make_exact_hit(&session.display().to_string(), "local", 1, "fixture");
+        hit.title.clear();
+        for include_tools in [false, true] {
+            let result = export_session_markdown_task(
+                &absent_db,
+                &hit,
+                &root.path().join(format!("source-{include_tools}.md")),
+                include_tools,
+            );
+            let CassMsg::ExportCompleted { output_path, .. } = result else {
+                anyhow::bail!("source markdown export failed: {result:?}");
+            };
+            let markdown = std::fs::read_to_string(output_path)?;
+            assert!(markdown.starts_with("# MARKDOWN_ORDINARY_PROMPT café 界\n"));
+            assert!(markdown.contains("MARKDOWN_ORDINARY_ANSWER"));
+            for omitted in [
+                "PLAIN_PRIVATE_BODY",
+                "ARG_PRIVATE_NARRATIVE",
+                "RESULT_PRIVATE_BODY",
+                "META_PRIVATE_NARRATIVE",
+            ] {
+                assert!(!markdown.contains(omitted), "source leaked {omitted}");
+            }
+        }
+        assert_eq!(std::fs::read(&session)?, bytes.as_bytes());
+        let after = std::fs::metadata(&session)?;
+        assert_eq!(before.modified()?, after.modified()?);
+        assert_eq!(before.permissions(), after.permissions());
+        assert!(!absent_db.exists());
+
+        let only_skill = root.path().join("only-skill.jsonl");
+        let only_bytes = format!("{}\n", events[0]);
+        std::fs::write(&only_skill, &only_bytes)?;
+        let only_hit = make_exact_hit(&only_skill.display().to_string(), "local", 1, "fixture");
+        let only_output = root.path().join("only-skill.md");
+        let result = export_session_markdown_task(&absent_db, &only_hit, &only_output, true);
+        assert!(
+            matches!(result, CassMsg::ExportFailed(ref message) if message == "No messages found in session")
+        );
+        assert!(!only_output.exists());
+        assert_eq!(std::fs::read(&only_skill)?, only_bytes.as_bytes());
+
+        let db = root.path().join("archive.db");
+        let missing = root.path().join("missing.jsonl");
+        let storage = FrankenStorage::open(&db)?;
+        let conn = storage.raw();
+        conn.execute("INSERT INTO agents (id, slug, name, kind, created_at, updated_at) VALUES (1, 'claude_code', 'Claude', 'local', 0, 0)")?;
+        conn.execute_with_params(
+            "INSERT INTO conversations (id, agent_id, external_id, title, source_path, source_id, approx_tokens) VALUES (1, 1, 'skill-policy', 'Indexed ordinary', ?1, 'local', 10)",
+            &[SqliteValue::Text(missing.display().to_string().into())],
+        )?;
+        for (idx, role, content) in [
+            (0, "user", body),
+            (1, "user", "INDEXED_ORDINARY_PROMPT café 界"),
+            (2, "assistant", "INDEXED_ORDINARY_ANSWER"),
+        ] {
+            conn.execute_with_params(
+                "INSERT INTO messages (conversation_id, idx, role, content) VALUES (1, ?1, ?2, ?3)",
+                &[
+                    SqliteValue::Integer(idx),
+                    SqliteValue::Text(role.into()),
+                    SqliteValue::Text(content.into()),
+                ],
+            )?;
+        }
+        let indexed_hit = make_exact_hit(&missing.display().to_string(), "local", 2, "fixture");
+        for include_tools in [false, true] {
+            let result = export_session_markdown_task(
+                &db,
+                &indexed_hit,
+                &root.path().join(format!("archive-{include_tools}.md")),
+                include_tools,
+            );
+            let CassMsg::ExportCompleted { output_path, .. } = result else {
+                anyhow::bail!("indexed markdown export failed: {result:?}");
+            };
+            let markdown = std::fs::read_to_string(output_path)?;
+            assert!(markdown.starts_with("# Indexed ordinary\n"));
+            assert!(markdown.contains("INDEXED_ORDINARY_PROMPT café 界"));
+            assert!(markdown.contains("INDEXED_ORDINARY_ANSWER"));
+            assert!(!markdown.contains("PLAIN_PRIVATE_BODY"));
+        }
+        assert!(!missing.exists());
+        let archived: String = conn
+            .query_row("SELECT content FROM messages WHERE idx = 0")?
+            .get_typed(0)?;
+        assert_eq!(archived, body);
+        Ok(())
+    }
+
+    #[test]
+    fn export_redaction_tui_html_preserves_structured_tools_and_honors_exclusion()
+    -> anyhow::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("cass-tui-structured-tools-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let session = root.path().join("tools.jsonl");
+        let events = [
+            serde_json::json!({"role":"user","content":"prompt-kept café 界"}),
+            serde_json::json!({"role":"assistant","content":[
+                {"type":"text","text":"narrative-kept café 界"},
+                {"type":"tool_use","id":"call-alpha","name":"ToolAlpha",
+                 "input":{"note":"input-alpha-kept","registration_token":"synthetic-tools-551"}},
+                {"type":"tool_use","id":"call-beta","name":"ToolBeta",
+                 "input":{"note":"input-beta-kept"}}
+            ]}),
+            serde_json::json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call-alpha","content":"result-alpha-kept"},
+                {"type":"tool_result","tool_use_id":"call-beta","content":"result-beta-kept"}
+            ]}),
+            serde_json::json!({"role":"tool","content":"standalone-tool-kept"}),
+            serde_json::json!({"role":"user","content":"Base directory for this skill: private-skill-omitted"}),
+            serde_json::json!({"role":"custom-role","content":"custom-role-kept café 界"}),
+            serde_json::json!({"role":"function","content":"function-tool-kept"}),
+            serde_json::json!({"role":"agent","content":"agent-alias-kept"}),
+            serde_json::json!({"type":"queue-operation","content":"bookkeeping-omitted"}),
+        ];
+        let bytes = events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>();
+        std::fs::write(&session, &bytes)?;
+        let metadata = std::fs::metadata(&session)?;
+        let db = root.path().join("absent.db");
+        let hit = make_exact_hit(&session.display().to_string(), "local", 1, "fixture");
+        for include_tools in [true, false] {
+            let result = export_session_task(
+                &db,
+                &hit,
+                &root.path().join(format!("tools-{include_tools}.html")),
+                false,
+                None,
+                true,
+                include_tools,
+                "Tool transcript",
+                "Claude Code",
+            );
+            let CassMsg::ExportCompleted { output_path, .. } = result else {
+                anyhow::bail!("HTML export did not complete: {result:?}");
+            };
+            let html = std::fs::read_to_string(output_path)?;
+            for marker in [
+                "prompt-kept",
+                "narrative-kept",
+                "custom-role-kept",
+                "agent-alias-kept",
+                "café 界",
+            ] {
+                assert!(html.contains(marker), "lost {marker}");
+            }
+            for marker in [
+                "input-alpha-kept",
+                "input-beta-kept",
+                "result-alpha-kept",
+                "result-beta-kept",
+                "standalone-tool-kept",
+                "function-tool-kept",
+            ] {
+                assert_eq!(html.contains(marker), include_tools, "{marker}");
+            }
+            for name in ["ToolAlpha", "ToolBeta"] {
+                assert_eq!(
+                    html.contains(&format!("data-tool-name=\"{name}\"")),
+                    include_tools
+                );
+            }
+            assert!(!html.contains("synthetic-tools-551"));
+            assert!(!html.contains("private-skill-omitted"));
+            assert!(!html.contains("bookkeeping-omitted"));
+            if include_tools {
+                assert!(html.contains("[REDACTED]"));
+            }
+        }
+        assert_eq!(std::fs::read(&session)?, bytes.as_bytes());
+        let after = std::fs::metadata(&session)?;
+        assert_eq!(after.modified()?, metadata.modified()?);
+        assert_eq!(after.permissions(), metadata.permissions());
+        assert!(!db.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn export_redaction_tui_html_uses_indexed_pi_tool_envelopes() -> anyhow::Result<()> {
+        use crate::franken_sync::{SqliteValue, compat::RowExt};
+        use crate::storage::sqlite::FrankenStorage;
+
+        let root = tempfile::Builder::new()
+            .prefix("cass-tui-indexed-tools-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let db = root.path().join("archive.db");
+        let source = root.path().join("missing.jsonl");
+        let storage = FrankenStorage::open(&db)?;
+        let conn = storage.raw();
+        conn.execute("INSERT INTO agents (id, slug, name, kind, created_at, updated_at) VALUES (1, 'pi_agent', 'Pi', 'local', 0, 0)")?;
+        conn.execute_with_params(
+            "INSERT INTO conversations (id, agent_id, external_id, title, source_path, source_id, approx_tokens) VALUES (1, 1, 'indexed-tools', 'Indexed tools', ?1, 'local', 10)",
+            &[SqliteValue::Text(source.display().to_string().into())],
+        )?;
+        conn.execute("INSERT INTO messages (id, conversation_id, idx, role, content) VALUES (1, 1, 3, 'user', 'indexed-prompt-kept')")?;
+        conn.execute("INSERT INTO messages (conversation_id, idx, role, content) VALUES (1, 12, 'custom-role', 'indexed-custom-role-kept')")?;
+        let events = [
+            (
+                7,
+                "assistant",
+                "indexed-narrative-kept",
+                serde_json::json!({
+                    "type":"message", "message":{"role":"assistant", "content":[
+                        {"type":"text","text":"indexed-narrative-kept café 界"},
+                        {"type":"toolCall","id":"indexed-call","name":"IndexedTool",
+                         "arguments":{"note":"indexed-input-kept","registration_token":"synthetic-indexed-551"}}
+                    ]}
+                }),
+            ),
+            (
+                9,
+                "tool",
+                "indexed-result-kept",
+                serde_json::json!({
+                    "type":"message", "message":{"role":"toolResult", "toolName":"IndexedTool",
+                        "toolCallId":"indexed-call", "content":[{"type":"text","text":"indexed-result-kept"}], "isError":false}
+                }),
+            ),
+        ];
+        for (idx, role, content, event) in &events {
+            conn.execute_with_params(
+                "INSERT INTO messages (conversation_id, idx, role, author, content, extra_json) VALUES (1, ?1, ?2, 'named-scribe', ?3, ?4)",
+                &[SqliteValue::Integer(*idx), SqliteValue::Text((*role).into()),
+                  SqliteValue::Text((*content).into()), SqliteValue::Text(event.to_string().into())],
+            )?;
+        }
+        let hit = make_exact_hit(
+            &source.display().to_string(),
+            "local",
+            4,
+            "indexed-prompt-kept",
+        );
+        for include_tools in [true, false] {
+            let result = export_session_task(
+                &db,
+                &hit,
+                &root.path().join(format!("indexed-{include_tools}.html")),
+                false,
+                None,
+                true,
+                include_tools,
+                "Indexed tools",
+                "Pi",
+            );
+            let CassMsg::ExportCompleted { output_path, .. } = result else {
+                anyhow::bail!("indexed HTML export failed: {result:?}");
+            };
+            let html = std::fs::read_to_string(output_path)?;
+            assert!(html.contains("indexed-prompt-kept"));
+            assert!(html.contains("indexed-narrative-kept"));
+            assert!(html.contains("indexed-custom-role-kept"));
+            assert!(html.contains("café 界"));
+            assert!(html.contains("id=\"msg-7\""));
+            assert!(html.contains("named-scribe"));
+            for marker in [
+                "indexed-input-kept",
+                "indexed-result-kept",
+                "data-tool-name=\"IndexedTool\"",
+            ] {
+                assert_eq!(html.contains(marker), include_tools, "{marker}");
+            }
+            assert!(!html.contains("synthetic-indexed-551"));
+        }
+        let extra: String = conn
+            .query_row("SELECT extra_json FROM messages WHERE idx = 7")?
+            .get_typed(0)?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extra)?,
+            events[0].3
+        );
+        assert!(!source.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn export_redaction_tui_html_preserves_complete_title_after_preview() -> anyhow::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("cass-tui-complete-title-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let session = root.path().join("title.jsonl");
+        let bytes = b"{\"role\":\"user\",\"content\":\"clean-title-body\"}\n";
+        std::fs::write(&session, bytes)?;
+        let db = root.path().join("absent.db");
+        let app = CassApp::default();
+        let payload = serde_json::json!({
+            "registration_token":"tiny-title-551",
+            "zz_note":format!("{}title-end-kept", "café 界 ".repeat(20))
+        })
+        .to_string();
+        for wrappers in 0..=2 {
+            let mut title = payload.clone();
+            for _ in 0..wrappers {
+                title = serde_json::to_string(&title)?;
+            }
+            let mut hit = make_exact_hit(&session.display().to_string(), "local", 1, "fixture");
+            hit.title.clone_from(&title);
+            let state = app.detail_export_state_for_hit(&hit);
+            assert!(!state.title_preview.contains("title-end-kept"));
+            assert!(!state.filename_preview.contains("tiny-title-551"));
+            let options = state.to_export_options();
+            let result = export_session_task(
+                &db,
+                &hit,
+                &root.path().join(format!("safe-{wrappers}.html")),
+                options.encrypt,
+                None,
+                options.show_timestamps,
+                options.show_tool_calls,
+                options
+                    .title
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing export title"))?,
+                "Codex",
+            );
+            let CassMsg::ExportCompleted { output_path, .. } = result else {
+                anyhow::bail!("HTML export did not complete: {result:?}");
+            };
+            let html = std::fs::read_to_string(output_path)?;
+            let document_title = html
+                .split_once("<title>")
+                .and_then(|(_, rest)| rest.split_once("</title>"))
+                .map(|(title, _)| title)
+                .ok_or_else(|| anyhow::anyhow!("missing HTML document title"))?;
+            assert!(document_title.contains("title-end-kept"));
+            assert!(document_title.contains("[REDACTED]"));
+            assert!(!html.contains("tiny-title-551"));
+            assert!(html.contains("clean-title-body"));
+            assert_eq!(hit.title, title);
+            assert_eq!(std::fs::read(&session)?, bytes);
+            assert!(!db.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn export_session_markdown_task_prefers_local_jsonl_over_stale_index() {
         use crate::storage::sqlite::FrankenStorage;
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -34097,6 +34472,63 @@ not jsonl",
     }
 
     #[test]
+    fn export_redaction_tui_fallback_redacts_json_before_truncation() -> anyhow::Result<()> {
+        let app = CassApp::default();
+        let secret = "tiny-title-551";
+        let payload =
+            serde_json::json!({"registration_token":secret, "zz_note":"界".repeat(90)}).to_string();
+        let clean =
+            serde_json::json!({"registration_token":"[REDACTED]", "zz_note":"界".repeat(90)})
+                .to_string();
+        for quoted in [false, true] {
+            let (text, expected) = if quoted {
+                (
+                    serde_json::to_string(&payload)?,
+                    serde_json::to_string(&clean)?,
+                )
+            } else {
+                (payload.clone(), clean.clone())
+            };
+            for field in ["title", "snippet", "content"] {
+                let mut hit = make_test_hit();
+                hit.title.clear();
+                hit.snippet.clear();
+                hit.content.clear();
+                match field {
+                    "title" => hit.title.clone_from(&text),
+                    "snippet" => hit.snippet.clone_from(&text),
+                    _ => hit.content.clone_from(&text),
+                }
+                let before = hit.clone();
+                let state = app.detail_export_state_for_hit(&hit);
+                assert_eq!(
+                    state.title_preview,
+                    smart_truncate(&expected, 60),
+                    "{field}"
+                );
+                assert_eq!(state.export_title.as_deref(), Some(expected.as_str()));
+                assert_eq!(
+                    state.to_export_options().title.as_deref(),
+                    Some(expected.as_str())
+                );
+                assert!(!state.filename_preview.contains(secret), "{field}");
+                assert_eq!(hit.title, before.title);
+                assert_eq!(hit.snippet, before.snippet);
+                assert_eq!(hit.content, before.content);
+            }
+        }
+        let mut hit = make_test_hit();
+        hit.title = "  { \"note\": \"café 界\", \"token_count\": 42 }  ".into();
+        let state = app.detail_export_state_for_hit(&hit);
+        assert_eq!(state.title_preview, hit.title.trim());
+        hit.title = "ordinary prose café 界 ".repeat(20);
+        let state = app.detail_export_state_for_hit(&hit);
+        assert_eq!(state.export_title, None);
+        assert_eq!(state.to_export_options().title, Some(state.title_preview));
+        Ok(())
+    }
+
+    #[test]
     fn detail_export_state_trims_whitespace_hit_title_when_no_cached_detail() {
         let app = CassApp::default();
         let mut hit = make_test_hit();
@@ -34255,6 +34687,10 @@ not jsonl",
 
         let mut loaded_view = make_test_conversation_view();
         loaded_view.convo.source_path = std::path::PathBuf::from(&hit.source_path);
+        loaded_view.convo.title = Some(
+            serde_json::json!({"registration_token":"tiny-title-551", "note":"refreshed-title-kept"})
+                .to_string(),
+        );
         loaded_view.messages = vec![
             Message {
                 id: Some(1),
@@ -34286,6 +34722,13 @@ not jsonl",
         let refreshed = app.export_modal_state.expect("refreshed export state");
         assert_eq!(refreshed.message_count, 2);
         assert_ne!(refreshed.timestamp, "Unknown date");
+        assert_eq!(
+            refreshed.export_title,
+            Some(
+                serde_json::json!({"registration_token":"[REDACTED]", "note":"refreshed-title-kept"})
+                    .to_string()
+            )
+        );
     }
 
     #[test]

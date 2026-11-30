@@ -15,6 +15,8 @@ mod empty_source;
 mod recovery;
 mod snapshot;
 
+pub(crate) use recovery::{SourceFailureReason, for_each_source_failure};
+
 use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -100,6 +102,12 @@ impl ScanLimits {
             ..IncompleteScan::default()
         }
     }
+}
+
+/// Let pre-parse diagnostics obey the same format-specific admission policy.
+/// The connector still owns rejection reporting and source completion.
+pub(crate) fn source_read_budget(path: &Path) -> Result<u64> {
+    Ok(ScanLimits::from_env()?.for_path(path))
 }
 
 struct ScanAdmission {

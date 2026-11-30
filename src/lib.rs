@@ -24917,6 +24917,11 @@ fn state_meta_json_inner(
                     .and_then(format_timestamp_millis_rfc3339),
             },
         },
+        "source_scan": crate::indexer::background_refresh::source_scan_currency_at(
+            last_scan_ts,
+            chrono::Utc::now().timestamp_millis(),
+            crate::indexer::background_refresh::source_scan_interval_from_env(),
+        ),
         "ingest_quarantine": ingest_quarantine_json,
         "policy_registry": policy_registry,
         "_meta": {
@@ -25428,8 +25433,14 @@ pub(crate) fn build_truth_table_from_state(
 fn print_human_readiness_section(
     state: &serde_json::Value,
     surface: crate::search::readiness_projection::SurfaceKind,
+    canonical_archive_corrupt: bool,
 ) {
-    let table = build_truth_table_from_state(state);
+    let mut table = build_truth_table_from_state(state);
+    if canonical_archive_corrupt {
+        // A matching structural failure can coexist with a successful bounded
+        // live probe. Gate advice without rewriting that probe's provenance.
+        table.db = crate::search::readiness::CanonicalDbAvailability::Corrupt;
+    }
     let summary = crate::search::human_readiness_summary::project_human_summary(&table, surface);
     if !summary.is_safe(table.archive_risk) {
         return;
@@ -25684,6 +25695,10 @@ fn readiness_command_recommendation(
     })
 }
 
+const SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION: &str =
+    "Run 'cass index' to scan sources for new or changed sessions";
+const CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION: &str = "The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing";
+
 fn readiness_recommended_commands(
     data_dir: &Path,
     db_path: &Path,
@@ -25806,10 +25821,60 @@ fn readiness_recommended_commands(
         return commands;
     }
 
+    if status == "degraded"
+        || (db_exists && !db_opened && !db_open_retryable)
+        // The caller also selects this action for a fingerprint-matched failed
+        // structural attestation, even when the bounded live probe succeeds.
+        || recommended_action == Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION)
+        || state
+            .pointer("/database/integrity")
+            .and_then(serde_json::Value::as_str)
+            == Some("corrupt")
+    {
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "inspect-archive-health",
+                command: cass_dataset_command(data_dir, db_path, &["doctor", "--json"]),
+                purpose: "Inspect database/index health before choosing a repair path.",
+                safety: "read-only",
+                run_when: "Run when the database is unreadable or its integrity probe reports corruption.",
+                success_signal: "doctor JSON identifies repair-safe next actions",
+                parse_fields: &[
+                    "status",
+                    "health_class",
+                    "recommended_action",
+                    "checks",
+                    "operation_state",
+                ],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
+    if state
+        .pointer("/ingest_quarantine/circuit_breaker_active")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "inspect-ingest-quarantine",
+                command: cass_dataset_command(data_dir, db_path, &["quarantine", "list", "--json"]),
+                purpose: "Inspect excluded conversations and retry eligibility before indexing again.",
+                safety: "read-only",
+                run_when: "Run when ingest_quarantine.circuit_breaker_active=true.",
+                success_signal: "quarantine JSON identifies excluded conversations and their retry eligibility",
+                parse_fields: &["circuit_breaker_active", "quarantined_conversations", "entries", "status"],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
     if index_engine_incompatible && !not_initialized && db_exists {
-        // Deterministic, known fix: no doctor inspection needed first, and an
-        // incremental `cass index` cannot help (it would refresh an index the
-        // engine cannot open).
+        // Repair derived assets only after the canonical-archive health guards.
+        // Incremental indexing cannot repair an unreadable legacy index.
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
                 id: "rebuild-lexical-index-for-current-engine",
@@ -25835,28 +25900,6 @@ fn readiness_recommended_commands(
                 run_when: "Run after rebuild-lexical-index-for-current-engine finishes.",
                 success_signal: "healthy=true or status changes to the next blocker",
                 parse_fields: &["status", "healthy", "index", "recommended_commands"],
-                retry_after_ms: None,
-            },
-        ));
-        return commands;
-    }
-
-    if status == "degraded" || (db_exists && !db_opened && !db_open_retryable) {
-        commands.push(readiness_command_recommendation(
-            ReadinessCommandRecommendation {
-                id: "inspect-archive-health",
-                command: cass_dataset_command(data_dir, db_path, &["doctor", "--json"]),
-                purpose: "Inspect database/index health before choosing a repair path.",
-                safety: "read-only",
-                run_when: "Run when the database exists but health/status cannot open it.",
-                success_signal: "doctor JSON identifies repair-safe next actions",
-                parse_fields: &[
-                    "status",
-                    "health_class",
-                    "recommended_action",
-                    "checks",
-                    "operation_state",
-                ],
                 retry_after_ms: None,
             },
         ));
@@ -25898,32 +25941,87 @@ fn readiness_recommended_commands(
         return commands;
     }
 
-    if (!index_fresh && state_index_status(state) != Some("unverified")) || pending_sessions > 0 {
+    // Only project the source-scan advice actually selected by the caller.
+    // Quarantine and corruption advice must keep priority even when a scan is old.
+    let source_scan_overdue = healthy
+        && recommended_action == Some(SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION)
+        && state
+            .pointer("/source_scan/overdue")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if (!index_fresh && state_index_status(state) != Some("unverified"))
+        || pending_sessions > 0
+        || source_scan_overdue
+    {
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
-                id: "refresh-lexical-index",
+                id: if source_scan_overdue {
+                    "scan-sources"
+                } else {
+                    "refresh-lexical-index"
+                },
                 command: cass_dataset_command(
                     data_dir,
                     db_path,
                     &["index", "--json", "--no-progress-events"],
                 ),
-                purpose: "Index newly discovered sessions without a full rebuild.",
+                purpose: if source_scan_overdue {
+                    "Scan sources for new or changed sessions without a full rebuild."
+                } else {
+                    "Index newly discovered sessions without a full rebuild."
+                },
                 safety: "writes-cass-archive-and-derived-index",
-                run_when: "Run when the index is stale or pending.sessions is nonzero.",
-                success_signal: "success=true, then pending.sessions=0 and index.fresh=true",
+                run_when: if source_scan_overdue {
+                    "Run when source_scan.overdue=true and the archive is otherwise healthy."
+                } else {
+                    "Run when the index is stale or pending.sessions is nonzero."
+                },
+                success_signal: if source_scan_overdue {
+                    "success=true, then status reports source_scan.overdue=false"
+                } else {
+                    "success=true, then pending.sessions=0 and index.fresh=true"
+                },
                 parse_fields: &["success", "conversations", "messages", "error"],
                 retry_after_ms: None,
             },
         ));
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
-                id: "verify-refresh",
-                command: cass_dataset_command(data_dir, db_path, &["health", "--json"]),
-                purpose: "Confirm the refresh cleared the readiness blocker.",
+                id: if source_scan_overdue {
+                    "verify-source-scan"
+                } else {
+                    "verify-refresh"
+                },
+                command: cass_dataset_command(
+                    data_dir,
+                    db_path,
+                    if source_scan_overdue {
+                        &["status", "--json"]
+                    } else {
+                        &["health", "--json"]
+                    },
+                ),
+                purpose: if source_scan_overdue {
+                    "Read the completed source-scan watermark after the incremental index run."
+                } else {
+                    "Confirm the refresh cleared the readiness blocker."
+                },
                 safety: "read-only",
-                run_when: "Run after refresh-lexical-index finishes.",
-                success_signal: "healthy=true or recommended_commands changes to the next blocker",
-                parse_fields: &["status", "healthy", "state.index", "recommended_commands"],
+                run_when: if source_scan_overdue {
+                    "Run after scan-sources finishes."
+                } else {
+                    "Run after refresh-lexical-index finishes."
+                },
+                success_signal: if source_scan_overdue {
+                    "source_scan.overdue=false with a recorded last_completed_at_ms"
+                } else {
+                    "healthy=true or recommended_commands changes to the next blocker"
+                },
+                parse_fields: if source_scan_overdue {
+                    &["healthy", "source_scan", "index", "recommended_commands"]
+                } else {
+                    &["status", "healthy", "state.index", "recommended_commands"]
+                },
                 retry_after_ms: None,
             },
         ));
@@ -26180,6 +26278,192 @@ mod readiness_projection_tests {
             lexical_readiness_from_state(&ready, false),
             LexicalReadinessState::Ready
         );
+    }
+
+    #[test]
+    fn source_scan_currency_commands_preserve_higher_priority_advice() {
+        let data_dir = std::path::Path::new("/archive with spaces");
+        let db_path = data_dir.join("agent_search.db");
+        let mut state = json!({
+            "index": { "exists": true, "status": "ready", "fresh": true },
+            "database": { "exists": true, "opened": true },
+            "pending": { "sessions": 0 },
+            "source_scan": { "overdue": true },
+            "rebuild": { "active": false }
+        });
+        let advice = Some(super::SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION);
+        let commands = super::readiness_recommended_commands(
+            data_dir, &db_path, &state, "healthy", true, false, advice,
+        );
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["id"], "scan-sources");
+        assert_eq!(
+            commands[0]["command"],
+            "cass index --json --no-progress-events --data-dir '/archive with spaces'"
+        );
+        assert_eq!(commands[1]["id"], "verify-source-scan");
+        assert_eq!(
+            commands[1]["command"],
+            "cass status --json --data-dir '/archive with spaces'"
+        );
+        for other_advice in [
+            None,
+            Some("Inspect quarantined conversations before indexing"),
+        ] {
+            let commands = super::readiness_recommended_commands(
+                data_dir,
+                &db_path,
+                &state,
+                "healthy",
+                true,
+                false,
+                other_advice,
+            );
+            assert!(
+                commands
+                    .iter()
+                    .all(|command| command["id"] != "scan-sources")
+            );
+        }
+        state["rebuild"]["active"] = json!(true);
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "rebuilding",
+            false,
+            false,
+            advice,
+        );
+        assert_eq!(commands[0]["id"], "poll-active-rebuild");
+        state["rebuild"]["active"] = json!(false);
+        state["database"]["opened"] = json!(false);
+        let commands = super::readiness_recommended_commands(
+            data_dir, &db_path, &state, "degraded", false, false, advice,
+        );
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+
+        state["index"]["engine_incompatible"] = json!(true);
+        let commands = super::readiness_recommended_commands(
+            data_dir, &db_path, &state, "degraded", false, false, advice,
+        );
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+
+        // An open connection can still discover corrupt table pages. Known
+        // corruption must beat both stale-index and legacy-engine repairs.
+        state["database"]["opened"] = json!(true);
+        state["database"]["integrity"] = json!("corrupt");
+        state["index"]["fresh"] = json!(false);
+        state["pending"]["sessions"] = json!(3);
+        for legacy in [false, true] {
+            state["index"]["engine_incompatible"] = json!(legacy);
+            let commands = super::readiness_recommended_commands(
+                data_dir,
+                &db_path,
+                &state,
+                "unhealthy",
+                false,
+                false,
+                Some("Recover the malformed archive before indexing"),
+            );
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0]["id"], "inspect-archive-health");
+            assert_eq!(commands[0]["safety"], "read-only");
+        }
+
+        // A cached structural failure is stronger evidence than the bounded
+        // live projection. It must also win when no lexical index exists.
+        for live_integrity in ["ok", "unknown"] {
+            state["database"]["integrity"] = json!(live_integrity);
+            for (exists, legacy) in [(true, false), (true, true), (false, false)] {
+                state["index"]["exists"] = json!(exists);
+                state["index"]["engine_incompatible"] = json!(legacy);
+                let commands = super::readiness_recommended_commands(
+                    data_dir,
+                    &db_path,
+                    &state,
+                    "unhealthy",
+                    false,
+                    false,
+                    Some(super::CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION),
+                );
+                assert_eq!(commands.len(), 1, "{state}");
+                assert_eq!(commands[0]["id"], "inspect-archive-health", "{state}");
+                assert_eq!(commands[0]["safety"], "read-only");
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_quarantine_commands_preserve_archive_and_rebuild_priorities() {
+        let data_dir = std::path::Path::new("/archive with spaces");
+        let db_path = data_dir.join("custom.sqlite");
+        let mut state = json!({
+            "database": { "exists": true, "opened": true },
+            "ingest_quarantine": { "circuit_breaker_active": true },
+            "rebuild": { "active": false },
+            "pending": { "sessions": 3 },
+        });
+        for (exists, legacy, fresh) in [
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            state["index"] =
+                json!({ "exists": exists, "engine_incompatible": legacy, "fresh": fresh });
+            let commands = super::readiness_recommended_commands(
+                data_dir,
+                &db_path,
+                &state,
+                "unhealthy",
+                false,
+                false,
+                Some("Inspect quarantine before indexing"),
+            );
+            assert_eq!(commands.len(), 1, "{state}");
+            assert_eq!(commands[0]["id"], "inspect-ingest-quarantine", "{state}");
+            assert_eq!(commands[0]["safety"], "read-only");
+            assert_eq!(
+                commands[0]["command"],
+                "cass --db '/archive with spaces/custom.sqlite' quarantine list --json --data-dir '/archive with spaces'"
+            );
+        }
+        state["database"]["integrity"] = json!("corrupt");
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "unhealthy",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+        state["rebuild"]["active"] = json!(true);
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "rebuilding",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "poll-active-rebuild");
+        state["rebuild"]["active"] = json!(false);
+        state["database"]["integrity"] = json!("ok");
+        state["ingest_quarantine"]["circuit_breaker_active"] = json!(false);
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "unhealthy",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "rebuild-lexical-index");
     }
 
     #[test]
@@ -28996,6 +29280,10 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "    One-shot agent preflight: readiness, next_command, recommended_commands, docs, schemas, workflows, and recoveries.".to_string(),
             "    Aliases: ready, preflight.".to_string(),
             "  cass status [--json] [--stale-threshold N] [--data-dir DIR]".to_string(),
+            "    healthy and index.fresh describe archive/index readiness, not source currency.".to_string(),
+            "    source_scan reports last_completed_at_ms, age_seconds, interval_seconds and overdue (null when unknown).".to_string(),
+            "    last_completed_at_ms is the start watermark of the last successfully completed scan; age is measured from that start.".to_string(),
+            "    An overdue scan recommends cass index on an otherwise healthy archive; CASS_AUTO_REFRESH_SOURCE_SCAN_SECS defaults to 300, and 0 disables the age check.".to_string(),
             "  cass diag [--json] [--verbose] [--data-dir DIR]".to_string(),
             "  cass sessions [--workspace DIR] [--current] [--limit N] [--since WHEN] [--json]"
                 .to_string(),
@@ -29263,6 +29551,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  Retrieval refusal: maintenance-required ends this attempt; do not rebuild, install models, or run broad aggregates to answer a quick history question. Check older-version help; never silently drop --no-maintenance.".to_string(),
             "  Evidence: expand useful source_path/line_number hits with `cass view PATH --message-index LINE_NUMBER --source SOURCE_ID --conversation-id CONVERSATION_ID -C 3 --json --timeout 2000`; preserve citations. Broaden scope or choose semantic refinement deliberately.".to_string(),
             "  Readiness: use `cass triage --json` for diagnosis, not as a prerequisite to every query. Review recommended mutations separately; cass health/status JSON remains the narrower readiness truth surface.".to_string(),
+            "  Source currency: check source_scan.overdue separately from healthy/index.fresh before concluding that recent sessions were scanned.".to_string(),
+            "  Source currency unknown: source_scan.overdue=null means unknown; interval_seconds=0 disables the age check. Status itself scans no sources.".to_string(),
             "  Doctor outcomes: branch on doctor.operation_outcome.kind (kebab-case) before prose; exit_code_kind says whether the outcome is success, health-failure, usage-error, lock-busy, or repair-failure.".to_string(),
             "  Doctor v2 schemas: use introspect.response_schemas doctor-* keys. First branch on err.kind/status/operation_outcome.kind/outcome_kind/asset_class/risk_level/fallback_mode; never scrape diagnostic prose.".to_string(),
             "  Doctor repairs: start with `cass doctor check --json`; use repair dry-run fingerprints for apply; support bundles and failure contexts report artifact_manifest_path/event_log_path instead of putting logs in stdout.".to_string(),
@@ -89259,6 +89549,11 @@ fn run_status(
         .and_then(|i| i.get("age_seconds"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    let source_scan = state.get("source_scan").cloned().unwrap_or_default();
+    let source_scan_overdue = source_scan
+        .get("overdue")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
     let is_stale = state
         .get("index")
         .and_then(|i| i.get("stale"))
@@ -89371,6 +89666,11 @@ fn run_status(
         .map(str::to_string);
     let live_integrity_corrupt = db_integrity == "corrupt";
     let mut warnings = Vec::<String>::new();
+    if source_scan_overdue {
+        warnings.push(
+            "Source scan is overdue; index.fresh describes the searchable index against the database, not whether source files have been checked recently".to_string(),
+        );
+    }
     if live_integrity_corrupt {
         warnings.push(db_integrity_hint.clone().unwrap_or_else(|| {
             "the canonical archive's stored pages are malformed (bounded real-column probe); do NOT run 'cass index' — run 'cass doctor --check' and recover first".to_string()
@@ -89444,6 +89744,7 @@ fn run_status(
                 .to_string(),
         );
     }
+    let canonical_archive_corrupt = live_integrity_corrupt || attested_integrity_failure;
     let healthy = db_exists
         && db_available
         && index_exists
@@ -89451,8 +89752,7 @@ fn run_status(
         && !rebuild_active
         && !index_empty_with_messages
         && !ingest_quarantine_critical
-        && !attested_integrity_failure
-        && !live_integrity_corrupt;
+        && !canonical_archive_corrupt;
     // Stalled rebuilds are reported as a distinct status so operators
     // can tell a wedged indexer apart from a slow-but-progressing one
     // (issue #258). `stalled` implies `rebuild_active=true`, but it
@@ -89462,7 +89762,7 @@ fn run_status(
         "stalled"
     } else if rebuild_active {
         "rebuilding"
-    } else if ingest_quarantine_critical || live_integrity_corrupt {
+    } else if ingest_quarantine_critical || canonical_archive_corrupt {
         "unhealthy"
     } else if healthy {
         "healthy"
@@ -89483,16 +89783,18 @@ fn run_status(
         Some("Index rebuild is wedged; see `cass status --json | jq .rebuild` for the stall age and capture a stack trace with `sudo gdb -batch -ex 'thread apply all bt' -p $(pgrep -f 'cass index') 2>/dev/null | head -200` for a bug report".to_string())
     } else if rebuild_active {
         Some("Index rebuild is already in progress".to_string())
-    } else if live_integrity_corrupt {
+    } else if canonical_archive_corrupt {
         // i6upe: staleness advice ('run cass index') is the WORST action on a
-        // malformed archive — recovery must come first.
-        Some("The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing".to_string())
+        // malformed archive — live and still-valid cached failures both win.
+        Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
+    } else if ingest_quarantine_critical {
+        ingest_quarantine_recommended_action
     } else if !index_exists {
         Some("Run 'cass index --full' to rebuild the search index".to_string())
     } else if index_engine_incompatible {
@@ -89509,8 +89811,6 @@ fn run_status(
         Some(CORRUPT_MANIFEST_RECOMMENDED_ACTION.to_string())
     } else if index_empty_with_messages {
         Some("Run 'cass index --full' to populate the empty search index".to_string())
-    } else if ingest_quarantine_critical {
-        ingest_quarantine_recommended_action
     } else if is_stale || pending_sessions > 0 {
         let pending_msg = if pending_sessions > 0 {
             format!(" ({pending_sessions} sessions pending)")
@@ -89527,6 +89827,8 @@ fn run_status(
         )
     } else if quarantined_conversations > 0 || deferred_conversations > 0 {
         ingest_quarantine_recommended_action
+    } else if healthy && source_scan_overdue {
+        Some(SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION.to_string())
     } else {
         semantic_recommended_action(&state, not_initialized)
     };
@@ -89656,6 +89958,7 @@ fn run_status(
                 "integrity_detail": state.get("database").and_then(|d| d.get("integrity_detail")).cloned().unwrap_or(serde_json::Value::Null),
                 "integrity_hint": db_integrity_hint,
             }),
+            "source_scan": source_scan,
             "pending": state.get("pending").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild": state.get("rebuild").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild_progress": rebuild_progress_summary_json(&state),
@@ -89719,6 +90022,8 @@ fn run_status(
     };
     let status_word = if rebuild_active {
         "Rebuilding"
+    } else if healthy && source_scan_overdue {
+        "Healthy (source scan overdue)"
     } else if healthy {
         "Healthy"
     } else if not_initialized {
@@ -89769,7 +90074,9 @@ fn run_status(
         }
         if index_empty_with_messages {
             println!("  Warning: index has 0 documents but database has messages");
-            println!("  Run 'cass index --full' to populate the search index");
+            if !canonical_archive_corrupt && !ingest_quarantine_critical {
+                println!("  Run 'cass index --full' to populate the search index");
+            }
         }
         if state
             .get("index")
@@ -89804,10 +90111,40 @@ fn run_status(
         }
     } else if not_initialized {
         println!("  Not created yet - run 'cass index --full' once");
+    } else if canonical_archive_corrupt || ingest_quarantine_critical {
+        println!("  Not found");
     } else {
         println!("  Not found - run 'cass index --full'");
     }
 
+    println!();
+    println!("Source scan:");
+    if let Some(age) = source_scan
+        .get("age_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        println!("  Last completed scan started: {age} seconds ago");
+    } else {
+        println!("  Last completed: unknown");
+    }
+    match source_scan
+        .get("interval_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(0) => println!("  Age check: disabled"),
+        Some(interval) if source_scan_overdue => {
+            println!("  Currency: OVERDUE (scan interval: {interval} seconds)");
+        }
+        Some(interval)
+            if source_scan
+                .get("overdue")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false) =>
+        {
+            println!("  Currency: within {interval}-second scan interval");
+        }
+        _ => println!("  Currency: unknown"),
+    }
     println!();
     println!("Database:");
     if live_integrity_corrupt {
@@ -89819,6 +90156,11 @@ fn run_status(
         {
             println!("  Detail: {detail}");
         }
+        println!(
+            "  Do NOT run 'cass index' — run 'cass doctor check --json' and recover the database first"
+        );
+    } else if attested_integrity_failure {
+        println!("  Integrity: MALFORMED (cached structural integrity probe)");
         println!(
             "  Do NOT run 'cass index' — run 'cass doctor check --json' and recover the database first"
         );
@@ -89913,6 +90255,7 @@ fn run_status(
     print_human_readiness_section(
         &state,
         crate::search::readiness_projection::SurfaceKind::Status,
+        canonical_archive_corrupt,
     );
 
     Ok(())
@@ -89960,7 +90303,7 @@ struct TriageCoreReadiness {
 
 enum TriageReadinessWorkerMessage {
     Core(TriageCoreReadiness),
-    Complete(serde_json::Value),
+    Complete(serde_json::Value, bool),
 }
 
 fn triage_budget_fallback_state(
@@ -89988,6 +90331,11 @@ fn triage_budget_fallback_state(
             "counts_skipped": true,
             "open_skipped": true,
         },
+        "source_scan": crate::indexer::background_refresh::source_scan_currency_at(
+            None,
+            chrono::Utc::now().timestamp_millis(),
+            crate::indexer::background_refresh::source_scan_interval_from_env(),
+        ),
         "pending": { "inspected": false },
         "rebuild": { "inspected": false },
         "semantic": {
@@ -90013,9 +90361,13 @@ fn triage_readiness_state_with_hard_timeout(
     db_path: &Path,
     stale_threshold: u64,
     budget: &crate::robot_budget_envelope::RobotBudget,
-) -> (serde_json::Value, bool) {
+) -> (serde_json::Value, bool, bool) {
     let Some(timeout) = triage_remaining_operation_timeout(budget) else {
-        return (triage_budget_fallback_state(data_dir, db_path, None), true);
+        return (
+            triage_budget_fallback_state(data_dir, db_path, None),
+            true,
+            false,
+        );
     };
 
     let worker_data_dir = data_dir.to_path_buf();
@@ -90036,25 +90388,46 @@ fn triage_readiness_state_with_hard_timeout(
             maybe_test_triage_worker_delay("CASS_TEST_TRIAGE_STATE_DB_SLOW_MS");
             let state =
                 state_meta_json_for_status(&worker_data_dir, &worker_db_path, stale_threshold);
-            let _ = tx.send(TriageReadinessWorkerMessage::Complete(state));
+            // Keep filesystem-backed cached evidence inside the same hard
+            // deadline as the readiness probe; never load it on the caller.
+            let attested_integrity_failure = core.db_exists
+                && crate::search::storage_integrity::load_matching_integrity_attestation(
+                    &worker_data_dir,
+                    &worker_db_path,
+                )
+                .is_some_and(|attestation| {
+                    attestation.verdict
+                        == crate::search::storage_integrity::IntegrityAttestationVerdict::Fail
+                });
+            let _ = tx.send(TriageReadinessWorkerMessage::Complete(
+                state,
+                attested_integrity_failure,
+            ));
         })
     else {
-        return (triage_budget_fallback_state(data_dir, db_path, None), true);
+        return (
+            triage_budget_fallback_state(data_dir, db_path, None),
+            true,
+            false,
+        );
     };
 
     let wait_start = std::time::Instant::now();
     match rx.recv_timeout(timeout) {
-        Ok(TriageReadinessWorkerMessage::Complete(state)) => (state, false),
+        Ok(TriageReadinessWorkerMessage::Complete(state, failed)) => (state, false, failed),
         Ok(TriageReadinessWorkerMessage::Core(core)) => {
             let remaining = timeout.saturating_sub(wait_start.elapsed());
             if remaining.is_zero() {
                 (
                     triage_budget_fallback_state(data_dir, db_path, Some(core)),
                     true,
+                    false,
                 )
             } else {
                 match rx.recv_timeout(remaining) {
-                    Ok(TriageReadinessWorkerMessage::Complete(state)) => (state, false),
+                    Ok(TriageReadinessWorkerMessage::Complete(state, failed)) => {
+                        (state, false, failed)
+                    }
                     Ok(TriageReadinessWorkerMessage::Core(_))
                     | Err(
                         std::sync::mpsc::RecvTimeoutError::Timeout
@@ -90062,6 +90435,7 @@ fn triage_readiness_state_with_hard_timeout(
                     ) => (
                         triage_budget_fallback_state(data_dir, db_path, Some(core)),
                         true,
+                        false,
                     ),
                 }
             }
@@ -90069,7 +90443,11 @@ fn triage_readiness_state_with_hard_timeout(
         Err(
             std::sync::mpsc::RecvTimeoutError::Timeout
             | std::sync::mpsc::RecvTimeoutError::Disconnected,
-        ) => (triage_budget_fallback_state(data_dir, db_path, None), true),
+        ) => (
+            triage_budget_fallback_state(data_dir, db_path, None),
+            true,
+            false,
+        ),
     }
 }
 
@@ -90152,12 +90530,13 @@ fn run_triage(
     let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
     let triage_budget =
         crate::robot_budget_envelope::RobotBudget::new(triage_budget_ms(timeout_ms));
-    let (mut state, readiness_state_skipped) = triage_readiness_state_with_hard_timeout(
-        &data_dir,
-        &db_path,
-        stale_threshold,
-        &triage_budget,
-    );
+    let (mut state, readiness_state_skipped, attested_integrity_failure) =
+        triage_readiness_state_with_hard_timeout(
+            &data_dir,
+            &db_path,
+            stale_threshold,
+            &triage_budget,
+        );
     let mut hard_probe_timed_out = readiness_state_skipped;
     let mut skipped_sections = Vec::<String>::new();
     if readiness_state_skipped {
@@ -90166,6 +90545,7 @@ fn run_triage(
                 "readiness_state",
                 "index_readiness",
                 "database_readiness",
+                "source_scan_currency",
                 "pending_readiness",
                 "rebuild_readiness",
                 "semantic_readiness",
@@ -90285,12 +90665,19 @@ fn run_triage(
     let lexical_index_initialized = index_exists;
     let not_initialized =
         cass_not_initialized(db_exists, lexical_index_initialized, rebuild_active);
+    let canonical_archive_corrupt = attested_integrity_failure
+        || state
+            .pointer("/database/integrity")
+            .and_then(serde_json::Value::as_str)
+            == Some("corrupt");
     let observed_healthy = db_exists
         && db_available
         && index_exists
         && index_fresh
         && !rebuild_active
-        && !index_empty_with_messages;
+        && !index_empty_with_messages
+        && !ingest_quarantine_critical
+        && !canonical_archive_corrupt;
     let observed_status = if rebuild_stalled {
         "stalled"
     } else if rebuild_active {
@@ -90316,12 +90703,19 @@ fn run_triage(
         )
     } else if rebuild_active {
         Some("Index rebuild is already in progress".to_string())
+    } else if canonical_archive_corrupt {
+        Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
+    } else if ingest_quarantine_critical {
+        state
+            .pointer("/ingest_quarantine/recommended_action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
     } else if !index_exists {
         Some("Run 'cass index --full' to rebuild the search index".to_string())
     } else if index_engine_incompatible {
@@ -90450,6 +90844,7 @@ fn run_triage(
         "root_cause": root_cause,
         "readiness": {
             "index": state.get("index").cloned().unwrap_or(serde_json::Value::Null),
+            "source_scan": state.get("source_scan").cloned().unwrap_or(serde_json::Value::Null),
             "database": state.get("database").cloned().unwrap_or(serde_json::Value::Null),
             "pending": state.get("pending").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild": state.get("rebuild").cloned().unwrap_or(serde_json::Value::Null),
@@ -90515,6 +90910,7 @@ fn run_triage(
         print_human_readiness_section(
             &state,
             crate::search::readiness_projection::SurfaceKind::Triage,
+            canonical_archive_corrupt,
         );
     }
 
@@ -90983,13 +91379,26 @@ fn run_health(
     let lexical_index_initialized = cass_lexical_index_initialized(&data_dir);
     let not_initialized =
         cass_not_initialized(db_exists, lexical_index_initialized, rebuild_active);
+    let canonical_archive_corrupt = state
+        .pointer("/database/integrity")
+        .and_then(serde_json::Value::as_str)
+        == Some("corrupt")
+        || (db_exists
+            && crate::search::storage_integrity::load_matching_integrity_attestation(
+                &data_dir, &db_path,
+            )
+            .is_some_and(|attestation| {
+                attestation.verdict
+                    == crate::search::storage_integrity::IntegrityAttestationVerdict::Fail
+            }));
     let healthy = db_exists
         && db_opened
         && index_exists
         && index_fresh
         && !rebuild_active
         && !index_empty_with_messages
-        && !ingest_quarantine_critical;
+        && !ingest_quarantine_critical
+        && !canonical_archive_corrupt;
     let explanation = if not_initialized {
         Some(cass_not_initialized_explanation(&data_dir))
     } else {
@@ -91004,10 +91413,14 @@ fn run_health(
         // recommendation text (src/lib.rs::run_status) so cass health and cass
         // status agree on the same operator-facing advice.
         Some("Index rebuild is already in progress".to_string())
+    } else if canonical_archive_corrupt {
+        Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if db_degraded {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database.".to_string())
+    } else if ingest_quarantine_critical {
+        ingest_quarantine_recommended_action
     } else if index_engine_incompatible {
         // b4uax: mirror run_status — a legacy Tantivy generation needs the
         // one-time full rebuild, and an incremental refresh cannot help.
@@ -91018,9 +91431,7 @@ fn run_health(
         Some(HOLLOW_INDEX_RECOMMENDED_ACTION.to_string())
     } else if state_index_manifest_corrupt(&state) {
         Some(CORRUPT_MANIFEST_RECOMMENDED_ACTION.to_string())
-    } else if ingest_quarantine_critical
-        || (healthy && (quarantined_conversations > 0 || deferred_conversations > 0))
-    {
+    } else if healthy && (quarantined_conversations > 0 || deferred_conversations > 0) {
         ingest_quarantine_recommended_action
     } else if !healthy {
         Some("Run 'cass status --json' for the exact readiness gap; run 'cass index --full' only for missing or stale derived search assets.".to_string())
@@ -91073,7 +91484,18 @@ fn run_health(
         errors.push("index rebuild in progress".to_string());
     }
     if index_empty_with_messages {
-        errors.push("index empty but database has messages — run 'cass index --full'".to_string());
+        errors.push(if canonical_archive_corrupt {
+            "index empty but database has messages — inspect the canonical archive before rebuilding".to_string()
+        } else if ingest_quarantine_critical {
+            "index empty but database has messages — inspect ingest quarantine before rebuilding".to_string()
+        } else {
+            "index empty but database has messages — run 'cass index --full'".to_string()
+        });
+    }
+    if canonical_archive_corrupt {
+        errors.push(
+            "canonical archive failed integrity validation; inspect before any repair".to_string(),
+        );
     }
     if ingest_quarantine_critical {
         errors.push("ingest quarantine circuit breaker active".to_string());
@@ -91084,7 +91506,7 @@ fn run_health(
         "stalled"
     } else if rebuild_active {
         "rebuilding"
-    } else if ingest_quarantine_critical {
+    } else if ingest_quarantine_critical || canonical_archive_corrupt {
         "unhealthy"
     } else if healthy {
         "healthy"
@@ -91299,6 +91721,7 @@ fn run_health(
         print_human_readiness_section(
             &state,
             crate::search::readiness_projection::SurfaceKind::Health,
+            canonical_archive_corrupt,
         );
     }
 
@@ -102940,6 +103363,23 @@ fn response_schema_index_state() -> serde_json::Value {
     })
 }
 
+fn response_schema_source_scan() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+        "required": ["last_completed_at_ms", "age_seconds", "interval_seconds", "overdue"],
+        "properties": {
+            "last_completed_at_ms": {
+                "type": ["integer", "null"], "minimum": 1,
+                "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+            },
+            "age_seconds": { "type": ["integer", "null"], "minimum": 0 },
+            "interval_seconds": { "type": "integer", "minimum": 0 },
+            "overdue": { "type": ["boolean", "null"] }
+        }
+    })
+}
+
 fn response_schema_ingest_quarantine() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -103394,6 +103834,7 @@ fn response_schema_state_meta() -> serde_json::Value {
         "type": "object",
         "properties": {
             "index": response_schema_index_state(),
+            "source_scan": response_schema_source_scan(),
             "database": response_schema_state_database(),
             "pending": response_schema_pending_state(),
             "rebuild": response_schema_rebuild_state(),
@@ -106157,6 +106598,7 @@ fn response_schema_triage_readiness() -> serde_json::Value {
     database["properties"]["exists"]["type"] = serde_json::json!(["boolean", "null"]);
     response_schema_object([
         ("index", index),
+        ("source_scan", response_schema_source_scan()),
         ("database", database),
         (
             "pending",
@@ -106906,6 +107348,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "recommended_commands": response_schema_recommended_commands(),
                 "index": response_schema_index_state(),
                 "database": response_schema_status_database(),
+                "source_scan": response_schema_source_scan(),
                 "pending": response_schema_pending_state(),
                 "rebuild": response_schema_rebuild_state(),
                 "rebuild_progress": response_schema_rebuild_progress(),
@@ -107060,6 +107503,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "recommended_commands": response_schema_recommended_commands(),
                 "index": response_schema_index_state(),
                 "database": response_schema_status_database(),
+                "source_scan": response_schema_source_scan(),
                 "pending": response_schema_pending_state(),
                 "rebuild": response_schema_rebuild_state(),
                 "rebuild_progress": response_schema_rebuild_progress(),
@@ -110054,15 +110498,38 @@ pub(crate) struct SkippedJsonlLine {
     pub(crate) recovery_limited: bool,
 }
 
+/// Full damage totals with a bounded sample of physical-line diagnostics.
+/// Recovered messages are retained separately; sampling never drops records.
+#[derive(Debug, Default)]
+pub(crate) struct JsonlParseDiagnostics {
+    malformed_lines: usize,
+    recovered_records: usize,
+    discarded_bytes: usize,
+    details: Vec<SkippedJsonlLine>,
+}
+
+impl JsonlParseDiagnostics {
+    fn record(&mut self, line: SkippedJsonlLine) {
+        self.malformed_lines = self.malformed_lines.saturating_add(1);
+        self.recovered_records = self
+            .recovered_records
+            .saturating_add(line.recovered_records);
+        self.discarded_bytes = self.discarded_bytes.saturating_add(line.discarded_bytes);
+        if self.details.len() < MAX_REPORTED_SKIPPED_JSONL_LINES {
+            self.details.push(line);
+        }
+    }
+}
+
 type TolerantJsonlParse = (
     Vec<serde_json::Value>,
     Option<i64>,
     Option<i64>,
-    Vec<SkippedJsonlLine>,
+    JsonlParseDiagnostics,
 );
 
-/// How many affected lines are named individually on stderr before the
-/// remainder is summarised as a count.
+/// How many affected-line details are retained and named individually before
+/// the remainder is summarised as a count.
 const MAX_REPORTED_SKIPPED_JSONL_LINES: usize = 5;
 
 // Recovery only runs after the ordinary parser rejects a physical line.
@@ -110077,19 +110544,31 @@ use franken_agent_detection::connectors::jsonl::{
 };
 
 /// Parse a JSONL session for export, retaining intact records around malformed
-/// lines (GH #427) and conservatively recovering complete records appended
-/// after a torn prefix on the same line (GH #553). Only when no record decodes
-/// is the file rejected, preserving the existing indexed-copy fallback.
+/// lines, including invalid UTF-8 (GH #427), and conservatively recovering
+/// complete records appended after a torn prefix on the same line (GH #553).
+/// Only when no record decodes is the file rejected, preserving the existing
+/// indexed-copy fallback.
 ///
 /// Connector ingestion and export share FAD's bounded suffix decoder; each
 /// interprets the resulting records for its own output. Export recovery alone
 /// does not prove that an archive has ingested those records.
 pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<TolerantJsonlParse> {
-    let lines = read_followup_file_lines(path)?;
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path).map_err(|error| CliError {
+        code: 9,
+        kind: CliErrorKind::FileOpen.kind_str(),
+        message: format!("Failed to open file: {error}"),
+        hint: None,
+        retryable: false,
+    })?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut line_number = 0;
     let mut messages = Vec::new();
     let mut session_start = None;
     let mut session_end = None;
-    let mut skipped: Vec<SkippedJsonlLine> = Vec::new();
+    let mut skipped = JsonlParseDiagnostics::default();
     let mut append_message = |msg: serde_json::Value| {
         if let Some(ts) = extract_message_timestamp(&msg) {
             if session_start.is_none_or(|start| ts < start) {
@@ -110102,7 +110581,42 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
         messages.push(msg);
     };
 
-    for (line_index, line) in lines.into_iter().enumerate() {
+    loop {
+        raw_line.clear();
+        let bytes_read = reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|error| CliError {
+                code: 9,
+                kind: CliErrorKind::FileRead.kind_str(),
+                message: format!("Failed to read session file: {error}"),
+                hint: None,
+                retryable: false,
+            })?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_number += 1;
+        // Match std::io::Lines without conflating malformed UTF-8 with a
+        // genuine reader failure. Preserve a standalone CR on the final line.
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+        }
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(line) => line,
+            Err(error) => {
+                skipped.record(SkippedJsonlLine {
+                    line_number,
+                    error: error.to_string(),
+                    recovered_records: 0,
+                    discarded_bytes: raw_line.len(),
+                    recovery_limited: false,
+                });
+                continue;
+            }
+        };
         // FAD accepts an optional leading BOM on intact JSONL records. Keep
         // the original line for malformed-suffix limits and byte offsets.
         let ordinary_line = line.trim_start_matches('\u{feff}');
@@ -110112,9 +110626,9 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
         match serde_json::from_str::<serde_json::Value>(ordinary_line) {
             Ok(msg) => append_message(msg),
             Err(err) => {
-                let recovery = recover_followup_jsonl_suffix(&line);
-                skipped.push(SkippedJsonlLine {
-                    line_number: line_index + 1,
+                let recovery = recover_followup_jsonl_suffix(line);
+                skipped.record(SkippedJsonlLine {
+                    line_number,
                     error: err.to_string(),
                     recovered_records: recovery.records.len(),
                     discarded_bytes: recovery.discarded_bytes,
@@ -110128,7 +110642,7 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
     }
 
     if messages.is_empty()
-        && let Some(first) = skipped.first()
+        && let Some(first) = skipped.details.first()
     {
         return Err(CliError {
             code: 9,
@@ -110139,7 +110653,7 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
             ),
             hint: Some(format!(
                 "None of the {} non-empty line(s) in {} decoded as JSON; use the indexed copy or repair the session file.",
-                skipped.len(),
+                skipped.malformed_lines,
                 path.display()
             )),
             retryable: false,
@@ -110152,11 +110666,17 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
 /// Report damaged lines and recovery on stderr; stdout remains data-only.
 /// Physical line coordinates are retained even when one line yielded several
 /// recovered records. No claim is made about connector-ingest coverage.
-fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &[SkippedJsonlLine]) {
-    if skipped.is_empty() {
+fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &JsonlParseDiagnostics) {
+    if skipped.malformed_lines == 0 {
         return;
     }
-    for line in skipped {
+    let recovered = skipped.recovered_records;
+    let discarded = skipped.discarded_bytes;
+    for line in skipped
+        .details
+        .iter()
+        .take(MAX_REPORTED_SKIPPED_JSONL_LINES)
+    {
         tracing::warn!(
             source_path = %path.display(),
             line_no = line.line_number,
@@ -110164,19 +110684,17 @@ fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &[SkippedJso
             recovered_records = line.recovered_records,
             discarded_bytes = line.discarded_bytes,
             recovery_limited = line.recovery_limited,
+            total_malformed_lines = skipped.malformed_lines,
+            total_recovered_records = recovered,
+            total_discarded_bytes = discarded,
+            omitted_line_diagnostics = skipped.malformed_lines.saturating_sub(MAX_REPORTED_SKIPPED_JSONL_LINES),
             "session JSONL line failed to parse; retained complete records and skipped malformed bytes (GH #427 / GH #553)"
         );
     }
-    let recovered = skipped.iter().fold(0usize, |count, line| {
-        count.saturating_add(line.recovered_records)
-    });
-    let discarded = skipped.iter().fold(0usize, |count, line| {
-        count.saturating_add(line.discarded_bytes)
-    });
     if recovered == 0 {
         eprintln!(
             "warning: skipped {} malformed JSONL record(s) in {}; rendered the remaining {} record(s)",
-            skipped.len(),
+            skipped.malformed_lines,
             path.display(),
             decoded
         );
@@ -110184,13 +110702,17 @@ fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &[SkippedJso
         eprintln!(
             "warning: recovered {} complete JSONL record(s) from {} malformed line(s) in {}; skipped {} byte(s) and rendered {} record(s)",
             recovered,
-            skipped.len(),
+            skipped.malformed_lines,
             path.display(),
             discarded,
             decoded
         );
     }
-    for line in skipped.iter().take(MAX_REPORTED_SKIPPED_JSONL_LINES) {
+    for line in skipped
+        .details
+        .iter()
+        .take(MAX_REPORTED_SKIPPED_JSONL_LINES)
+    {
         eprintln!(
             "warning:   line {}: {}; recovered {} record(s), skipped {} byte(s){}",
             line.line_number,
@@ -110204,10 +110726,10 @@ fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &[SkippedJso
             }
         );
     }
-    if skipped.len() > MAX_REPORTED_SKIPPED_JSONL_LINES {
+    if skipped.malformed_lines > MAX_REPORTED_SKIPPED_JSONL_LINES {
         eprintln!(
             "warning:   ... and {} more",
-            skipped.len() - MAX_REPORTED_SKIPPED_JSONL_LINES
+            skipped.malformed_lines - MAX_REPORTED_SKIPPED_JSONL_LINES
         );
     }
 }
@@ -110251,10 +110773,13 @@ mod gh427_tolerant_jsonl_tests {
         assert_eq!(messages.len(), 2, "the surrounding valid records are kept");
         assert_eq!(messages[0]["content"], "first");
         assert_eq!(messages[1]["content"], "third");
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].line_number, 2, "line numbers are 1-based");
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(
+            skipped.details[0].line_number, 2,
+            "line numbers are 1-based"
+        );
         assert!(
-            !skipped[0].error.is_empty(),
+            !skipped.details[0].error.is_empty(),
             "the decode error is preserved for the warning"
         );
         assert!(start.is_some() && end.is_some() && start <= end);
@@ -110288,6 +110813,39 @@ mod gh427_tolerant_jsonl_tests {
     }
 
     #[test]
+    fn gh553_invalid_utf8_only_is_rejected_without_masking_file_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid-utf8.jsonl");
+        let bytes = b"\xff\r\n\xfe\r";
+        std::fs::write(&path, bytes).unwrap();
+        let error = parse_followup_jsonl_messages_tolerant(&path).unwrap_err();
+        assert_eq!(error.code, 9);
+        assert_eq!(error.kind, CliErrorKind::SessionParse.kind_str());
+        assert!(error.message.contains("at line 1"));
+        assert!(error.hint.unwrap().contains("None of the 2"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let empty = write_session(&dir, "empty.jsonl", "");
+        let (messages, start, end, skipped) =
+            parse_followup_jsonl_messages_tolerant(&empty).unwrap();
+        assert!(messages.is_empty() && skipped.malformed_lines == 0);
+        assert_eq!((start, end), (None, None));
+
+        let missing =
+            parse_followup_jsonl_messages_tolerant(&dir.path().join("missing.jsonl")).unwrap_err();
+        assert_eq!(missing.kind, CliErrorKind::FileOpen.kind_str());
+        let unreadable = parse_followup_jsonl_messages_tolerant(dir.path()).unwrap_err();
+        assert_eq!(unreadable.code, 9);
+        assert!(
+            [
+                CliErrorKind::FileOpen.kind_str(),
+                CliErrorKind::FileRead.kind_str()
+            ]
+            .contains(&unreadable.kind)
+        );
+    }
+
+    #[test]
     fn fully_valid_file_reports_no_skips() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_session(
@@ -110297,8 +110855,56 @@ mod gh427_tolerant_jsonl_tests {
         );
         let (messages, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
         assert_eq!(messages.len(), 2);
-        assert!(skipped.is_empty());
+        assert_eq!(skipped.malformed_lines, 0);
     }
+
+    #[test]
+    fn gh553_diagnostic_retention_is_bounded_after_mixed_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many-damaged-lines.jsonl");
+        let mut body = b"{\"id\":\"kept\",\"role\":\"user\",\"content\":\"intact\"}\n".to_vec();
+        for index in 0..4_000 {
+            body.extend_from_slice(b"\xff\nnot json\ntorn");
+            let record = serde_json::json!({
+                "id": format!("recovered-{index}"), "role": "tool", "content": "recovered"
+            });
+            body.extend_from_slice(format!("{record}\n").as_bytes());
+        }
+        std::fs::write(&path, &body).unwrap();
+        let (messages, start, end, skipped) =
+            parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(messages.len(), 4_001);
+        assert_eq!(messages[0]["id"], "kept");
+        for (index, record) in messages.iter().skip(1).enumerate() {
+            assert_eq!(record["id"], format!("recovered-{index}"));
+            assert_eq!(record["content"], "recovered");
+        }
+        assert_eq!((start, end), (None, None));
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(
+            skipped.details.len(),
+            5,
+            "only the diagnostic sample may remain resident after parsing"
+        );
+        assert_eq!(skipped.malformed_lines, 12_000);
+        assert_eq!(skipped.recovered_records, 4_000);
+        assert_eq!(skipped.discarded_bytes, 52_000);
+        for (index, (discarded, recovered)) in [(1, 0), (8, 0), (4, 1), (1, 0), (8, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let detail = &skipped.details[index];
+            assert_eq!(detail.line_number, index + 2);
+            assert_eq!(detail.discarded_bytes, discarded);
+            assert_eq!(detail.recovered_records, recovered);
+            assert!(!detail.recovery_limited);
+        }
+        let only_bad = write_session(&dir, "only-damaged.jsonl", &"not json\n".repeat(17));
+        let error = parse_followup_jsonl_messages_tolerant(&only_bad).unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::SessionParse.kind_str());
+        assert!(error.hint.unwrap().contains("None of the 17"));
+    }
+
     fn gh553_torn_pi_session() -> (String, usize) {
         let first = r#"{"type":"message","id":"a0000001","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"alpha marker one"}],"timestamp":1767225601000}}"#;
         let prefix = r#"{"type":"message","id":"a0000002","parentId":"a0000001","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"delta marker thinking","thinkingSignature":"sigsigsigsig"#;
@@ -110332,11 +110938,11 @@ mod gh427_tolerant_jsonl_tests {
         assert_eq!(messages[2]["id"], "a0000004");
         assert_eq!(start, Some(1767225601000));
         assert_eq!(end, Some(1767225604000));
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].line_number, 2);
-        assert_eq!(skipped[0].recovered_records, 1);
-        assert_eq!(skipped[0].discarded_bytes, prefix_bytes);
-        assert!(!skipped[0].recovery_limited);
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].line_number, 2);
+        assert_eq!(skipped.details[0].recovered_records, 1);
+        assert_eq!(skipped.details[0].discarded_bytes, prefix_bytes);
+        assert!(!skipped.details[0].recovery_limited);
         assert_eq!(std::fs::read_to_string(path).unwrap(), body);
     }
 
@@ -110352,9 +110958,9 @@ mod gh427_tolerant_jsonl_tests {
         assert_eq!(records.len(), 4);
         assert_eq!(records[1]["id"], "a0000003");
         assert_eq!(records[2]["id"], "model");
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].recovered_records, 2);
-        assert_eq!(skipped[0].discarded_bytes, prefix_bytes);
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].recovered_records, 2);
+        assert_eq!(skipped.details[0].discarded_bytes, prefix_bytes);
         let output = dir.path().join("recovered.json");
         run_export(
             &path,
@@ -110452,10 +111058,10 @@ mod gh427_tolerant_jsonl_tests {
         assert_eq!(messages[1]["content"], "second appended");
         assert_eq!(start, Some(1767225602000));
         assert_eq!(end, Some(1767225604000));
-        assert_eq!(skipped[0].line_number, 1);
-        assert_eq!(skipped[0].recovered_records, 2);
-        assert_eq!(skipped[0].discarded_bytes, prefix.len());
-        assert!(!skipped[0].recovery_limited);
+        assert_eq!(skipped.details[0].line_number, 1);
+        assert_eq!(skipped.details[0].recovered_records, 2);
+        assert_eq!(skipped.details[0].discarded_bytes, prefix.len());
+        assert!(!skipped.details[0].recovery_limited);
     }
 
     #[test]
@@ -110468,9 +111074,9 @@ mod gh427_tolerant_jsonl_tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["content"], "one");
         assert_eq!(messages[1]["content"], "two");
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].recovered_records, 2);
-        assert_eq!(skipped[0].discarded_bytes, 0);
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].recovered_records, 2);
+        assert_eq!(skipped.details[0].discarded_bytes, 0);
     }
 
     #[test]
@@ -110546,7 +111152,7 @@ mod gh427_tolerant_jsonl_tests {
             messages,
             vec![serde_json::from_str::<serde_json::Value>(body).unwrap()]
         );
-        assert!(skipped.is_empty());
+        assert_eq!(skipped.malformed_lines, 0);
     }
 
     #[test]
@@ -110566,7 +111172,7 @@ mod gh427_tolerant_jsonl_tests {
                 serde_json::json!({"wrapper":{"role":"user","content":"nested"}}),
             ]
         );
-        assert!(skipped.is_empty());
+        assert_eq!(skipped.malformed_lines, 0);
         assert_eq!(std::fs::read_to_string(path).unwrap(), body);
     }
 
@@ -110622,11 +111228,11 @@ mod gh427_tolerant_jsonl_tests {
             messages,
             vec![serde_json::json!({"type":"session","id":"control"})]
         );
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].line_number, 2);
-        assert_eq!(skipped[0].recovered_records, 0);
-        assert_eq!(skipped[0].discarded_bytes, damaged.len());
-        assert!(skipped[0].recovery_limited);
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].line_number, 2);
+        assert_eq!(skipped.details[0].recovered_records, 0);
+        assert_eq!(skipped.details[0].discarded_bytes, damaged.len());
+        assert!(skipped.details[0].recovery_limited);
         assert_eq!(std::fs::read_to_string(path).unwrap(), body);
     }
 
@@ -117820,10 +118426,7 @@ fn run_export(
     privacy.redact_optional_text(&mut session_title);
 
     if !include_skills {
-        messages.retain(|msg| {
-            let content = extract_text_content(msg);
-            !crate::export::is_skill_injection(&content)
-        });
+        messages.retain(|msg| !crate::export::message_is_skill_injection(msg));
     }
 
     if messages.is_empty() {
@@ -118509,128 +119112,26 @@ fn run_export_html(
     privacy.redact_optional_text(&mut workspace);
     privacy.redact_optional_text(&mut agent_name);
 
-    // Find title from first user message
+    let pi_family_export = matches!(agent_name.as_deref(), Some("pi_agent" | "omp"));
+
+    let messages: Vec<Message> = crate::export::html_messages_from_raw(
+        raw_messages.iter().enumerate(),
+        include_tools,
+        include_skills,
+        pi_family_export,
+    );
+
+    // Derive the title from retained narrative so an omitted skill or tool
+    // result cannot reappear in the document title or generated filename.
     if session_title.is_none() {
-        for msg in &raw_messages {
-            let role = extract_role(msg);
-            if role == "user" {
-                let content = extract_text_content(msg);
-                if !content.is_empty() {
-                    let first_line = content.lines().next().unwrap_or("Untitled Session");
-                    session_title = Some(smart_truncate(first_line, 80));
-                    break;
-                }
+        for msg in &messages {
+            if msg.role == "user" && !msg.content.is_empty() {
+                let first_line = msg.content.lines().next().unwrap_or("Untitled Session");
+                session_title = Some(smart_truncate(first_line, 80));
+                break;
             }
         }
     }
-
-    let pi_family_export = matches!(agent_name.as_deref(), Some("pi_agent" | "omp"));
-
-    // --- Convert to renderer::Message format (filtering empty messages) ---
-    let messages: Vec<Message> = raw_messages
-        .iter()
-        .enumerate()
-        .flat_map(|(i, msg)| {
-            let role = extract_role(msg);
-            if !include_tools && role == "tool" {
-                // Several providers encode tool results as standalone
-                // messages. Honor `--include-tools=false` from the message
-                // role itself even when the provider cannot be inferred from
-                // an arbitrary direct path.
-                return Vec::new();
-            }
-            let ts = extract_message_timestamp(msg);
-            let timestamp = ts
-                .and_then(|ts| chrono::Utc.timestamp_millis_opt(ts).single())
-                .map(|dt| dt.to_rfc3339());
-
-            // Extract all structured tool blocks if present. A single Claude
-            // message can contain multiple tool_use blocks; preserve each one
-            // as its own renderer message so grouping can attach all results.
-            let tool_calls = if include_tools {
-                extract_tool_calls(msg)
-            } else {
-                Vec::new()
-            };
-
-            let content = if include_tools {
-                if !tool_calls.is_empty() {
-                    strip_tool_marker(&extract_text_content_without_tool_blocks(msg))
-                } else {
-                    extract_text_content(msg)
-                }
-            } else {
-                let content = extract_text_content_without_tool_blocks(msg);
-                if pi_family_export && role == "assistant" {
-                    // Older/incomplete indexed Pi-family rows may lack a
-                    // recoverable source envelope. Their normalized assistant
-                    // text contains one flattened `[Tool: ...] ...` line per
-                    // invocation, so fail closed on those lines when tools
-                    // were explicitly excluded.
-                    strip_flattened_tool_call_lines(&content)
-                } else {
-                    content
-                }
-            };
-
-            // --- Drop entire messages that are skill injections (unless opted in) ---
-            // When Claude Code/Codex/Gemini load a skill, the FULL SKILL.md body is
-            // injected as a user message starting with "Base directory for this skill:".
-            // These are often highly proprietary. DROP THE ENTIRE MESSAGE — don't try
-            // to parse, redact, or pattern-match the content. Just skip it.
-            if !include_skills && crate::export::is_skill_injection(&content) {
-                return Vec::new();
-            }
-
-            // Skip non-message records (queue-operation, summary, etc.)
-            // These are internal bookkeeping entries, not actual conversation messages.
-            // Only user, assistant, system, tool, and unknown are valid message roles.
-            match role.as_str() {
-                "user" | "assistant" | "system" | "tool" | "unknown" => {}
-                _ => return Vec::new(),
-            }
-
-            // Skip empty messages: no content AND no tool call AND unknown role
-            // This filters out malformed/empty entries that would look broken
-            if content.is_empty() && tool_calls.is_empty() && role == "unknown" {
-                return Vec::new();
-            }
-
-            // Also skip messages that are completely empty (no content, no tool call)
-            // but keep tool calls even if content is empty (shows the tool interaction)
-            if content.is_empty() && tool_calls.is_empty() {
-                return Vec::new();
-            }
-
-            if tool_calls.is_empty() {
-                return vec![Message {
-                    role,
-                    content,
-                    timestamp,
-                    tool_call: None,
-                    index: Some(i),
-                    author: None,
-                }];
-            }
-
-            tool_calls
-                .into_iter()
-                .enumerate()
-                .map(|(tool_index, tool_call)| Message {
-                    role: role.clone(),
-                    content: if tool_index == 0 {
-                        content.clone()
-                    } else {
-                        String::new()
-                    },
-                    timestamp: timestamp.clone(),
-                    tool_call: Some(tool_call),
-                    index: Some(i),
-                    author: None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
 
     // Count message types from RAW messages for accuracy.
     // Must distinguish human-typed prompts from tool results, which both have role "user".
@@ -118642,10 +119143,9 @@ fn run_export_html(
     let mut tool_use_count = 0usize;
     for msg in &raw_messages {
         let role = extract_role(msg);
-        let text = extract_text_content(msg);
 
         // Skip messages that would be dropped by skill filtering
-        if !include_skills && crate::export::is_skill_injection(&text) {
+        if !include_skills && crate::export::message_is_skill_injection(msg) {
             continue;
         }
 
@@ -119090,11 +119590,20 @@ fn extract_tool_calls(msg: &serde_json::Value) -> Vec<html_export::ToolCall> {
                     }
                     "tool_result" => {
                         let content = block.get("content").map(stringify_tool_value);
+                        let status = if block
+                            .get("is_error")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            html_export::ToolStatus::Error
+                        } else {
+                            html_export::ToolStatus::Success
+                        };
                         tool_calls.push(html_export::ToolCall {
                             name: "tool_result".to_string(),
                             input: String::new(),
                             output: content,
-                            status: Some(html_export::ToolStatus::Success),
+                            status: Some(status),
                             correlation_id: extract_tool_correlation_id(block),
                         });
                     }

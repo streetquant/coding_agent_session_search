@@ -46,8 +46,12 @@ impl ExportPrivacy {
 
     pub(crate) fn redact_text(&mut self, text: &mut String) {
         if !self.include_secrets
-            && let Cow::Owned(redacted) = crate::indexer::redact_secrets::redact_text(text)
+            && let Value::String(redacted) =
+                crate::indexer::redact_secrets::redact_json(&Value::String(text.clone()))
+            && redacted != *text
         {
+            // Titles and text metadata can contain JSON-encoded credentials,
+            // just like message strings. Apply the same field-aware policy.
             *text = redacted;
             self.redaction_applied = true;
         }
@@ -75,6 +79,92 @@ pub(crate) fn is_skill_injection(content: &str) -> bool {
         || content.contains("The following skills are available for use with the Skill tool:")
         || (content.contains("skillInjection:") && content.contains("matchedSkills"))
         || content.contains("<!-- skillInjection:")
+}
+
+/// Inspect the complete source record, including tool data and metadata.
+/// Serialization also preserves paired hook markers split across fields.
+pub(crate) fn message_is_skill_injection(message: &Value) -> bool {
+    is_skill_injection(&message.to_string())
+}
+
+/// Convert complete source messages after the caller applies export privacy.
+/// Keep tool extraction and exclusion identical for CLI and TUI exports.
+pub(crate) fn html_messages_from_raw<'a>(
+    raw_messages: impl IntoIterator<Item = (usize, &'a Value)>,
+    include_tools: bool,
+    include_skills: bool,
+    pi_family_export: bool,
+) -> Vec<crate::html_export::Message> {
+    use crate::html_export::Message;
+    use chrono::TimeZone;
+
+    raw_messages
+        .into_iter()
+        .flat_map(|(i, msg)| {
+            let role = crate::extract_role(msg);
+            if !include_tools && role == "tool" {
+                return Vec::new();
+            }
+            if !include_skills && message_is_skill_injection(msg) {
+                return Vec::new();
+            }
+            let timestamp = crate::extract_message_timestamp(msg)
+                .and_then(|ts| chrono::Utc.timestamp_millis_opt(ts).single())
+                .map(|dt| dt.to_rfc3339());
+            let tool_calls = if include_tools {
+                crate::extract_tool_calls(msg)
+            } else {
+                Vec::new()
+            };
+            let content = if include_tools {
+                if !tool_calls.is_empty() {
+                    crate::strip_tool_marker(&crate::extract_text_content_without_tool_blocks(msg))
+                } else {
+                    crate::extract_text_content(msg)
+                }
+            } else {
+                let content = crate::extract_text_content_without_tool_blocks(msg);
+                if pi_family_export && role == "assistant" {
+                    crate::strip_flattened_tool_call_lines(&content)
+                } else {
+                    content
+                }
+            };
+            match role.as_str() {
+                "user" | "assistant" | "system" | "tool" | "unknown" => {}
+                _ => return Vec::new(),
+            }
+            if content.is_empty() && tool_calls.is_empty() {
+                return Vec::new();
+            }
+            if tool_calls.is_empty() {
+                return vec![Message {
+                    role,
+                    content,
+                    timestamp,
+                    tool_call: None,
+                    index: Some(i),
+                    author: None,
+                }];
+            }
+            tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(tool_index, tool_call)| Message {
+                    role: role.clone(),
+                    content: if tool_index == 0 {
+                        content.clone()
+                    } else {
+                        String::new()
+                    },
+                    timestamp: timestamp.clone(),
+                    tool_call: Some(tool_call),
+                    index: Some(i),
+                    author: None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Supported export formats
@@ -523,6 +613,22 @@ mod tests {
         assert_eq!(messages[0], benign);
         assert_eq!(privacy.metadata()["redaction_applied"], false);
 
+        for original in [
+            "Discuss password rotation; café 界",
+            "  { \"note\": \"café 界\", \"token_count\": 42 }\n",
+            "\"Discuss password rotation; café 界\"",
+            "\"ordinary quoted prose without its closing quote",
+        ] {
+            let mut title = Some(original.to_owned());
+            privacy.redact_optional_text(&mut title);
+            assert_eq!(title.as_deref(), Some(original));
+            assert_eq!(privacy.metadata()["redaction_applied"], false);
+        }
+        let mut absent = None;
+        privacy.redact_optional_text(&mut absent);
+        assert_eq!(absent, None);
+        assert_eq!(privacy.metadata()["redaction_applied"], false);
+
         let raw = serde_json::json!({"content": "password=synthetic-explicit-84"});
         let mut messages = [raw.clone()];
         let mut title = Some("password=synthetic-title-84".to_string());
@@ -534,6 +640,54 @@ mod tests {
         assert_eq!(privacy.metadata()["policy"], "include-secrets");
         assert_eq!(privacy.metadata()["sensitive_output"], true);
         assert_eq!(privacy.metadata()["redaction_applied"], false);
+    }
+
+    #[test]
+    fn export_privacy_redacts_json_titles_and_text_metadata() -> Result<(), serde_json::Error> {
+        for (payload, expected) in [
+            (
+                serde_json::json!({"registration_token":"tiny-title-551", "note":"title-kept café 界", "token_count":42}),
+                serde_json::json!({"registration_token":"[REDACTED]", "note":"title-kept café 界", "token_count":42}),
+            ),
+            (
+                serde_json::json!([{"authorization":"tiny", "enabled":true}]),
+                serde_json::json!([{"authorization":"[REDACTED]", "enabled":true}]),
+            ),
+        ] {
+            for wrappers in 0..=2 {
+                let mut original = payload.to_string();
+                for _ in 0..wrappers {
+                    original = serde_json::to_string(&original)?;
+                }
+                let mut title = Some(original.clone());
+                let mut privacy = ExportPrivacy::new(false);
+                privacy.redact_optional_text(&mut title);
+                let mut decoded = title.expect("title remains text");
+                for _ in 0..wrappers {
+                    decoded = serde_json::from_str(&decoded)?;
+                }
+                assert_eq!(serde_json::from_str::<Value>(&decoded)?, expected);
+                assert_eq!(privacy.metadata()["redaction_applied"], true);
+                assert_eq!(privacy.metadata()["sensitive_output"], false);
+                let mut clean_metadata = "metadata-kept café 界".to_owned();
+                privacy.redact_text(&mut clean_metadata);
+                assert_eq!(clean_metadata, "metadata-kept café 界");
+                assert_eq!(privacy.metadata()["redaction_applied"], true);
+
+                let mut raw_title = Some(original.clone());
+                let mut raw_privacy = ExportPrivacy::new(true);
+                raw_privacy.redact_optional_text(&mut raw_title);
+                assert_eq!(raw_title.as_deref(), Some(original.as_str()));
+                assert_eq!(raw_privacy.metadata()["redaction_applied"], false);
+                assert_eq!(raw_privacy.metadata()["sensitive_output"], true);
+            }
+        }
+        let mut truncated = r#"{"registration_token":"tiny-title-551""#.to_owned();
+        let mut privacy = ExportPrivacy::new(false);
+        privacy.redact_text(&mut truncated);
+        assert_eq!(truncated, "[REDACTED]");
+        assert_eq!(privacy.metadata()["redaction_applied"], true);
+        Ok(())
     }
 
     #[test]

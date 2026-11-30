@@ -34,7 +34,7 @@
 //! valid records continue through normal ingest.
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use crate::franken_sync::compat::{ConnectionExt, OpenFlags, open_with_flags};
@@ -89,6 +89,14 @@ pub enum IngestFailureKind {
     TruncatedSession,
     /// The source is locked by the live app (Cursor `state.vscdb`); retryable.
     SourceLocked,
+    /// The source changed during its bounded read, so that observation was
+    /// withheld. A subsequent stable observation can be indexed.
+    SourceChanged,
+    /// A source read ended before a complete observation could be produced.
+    /// Unlike TruncatedSession, no partial conversation is certified here.
+    UnfinishedSource,
+    /// A discovered source disappeared before its read could complete.
+    SourceMissing,
     /// The source is encrypted and cannot be decrypted on this host
     /// (ChatGPT v2/v3 on Linux/headless); legacy unencrypted data still indexes.
     EncryptedUnsupported,
@@ -123,6 +131,9 @@ impl IngestFailureKind {
             IngestFailureKind::MalformedJsonLine => "malformed-json-line",
             IngestFailureKind::TruncatedSession => "truncated-session",
             IngestFailureKind::SourceLocked => "source-locked",
+            IngestFailureKind::SourceChanged => "source-changed",
+            IngestFailureKind::UnfinishedSource => "unfinished-source",
+            IngestFailureKind::SourceMissing => "source-missing",
             IngestFailureKind::EncryptedUnsupported => "encrypted-unsupported",
             IngestFailureKind::KeychainUnavailable => "keychain-unavailable",
             IngestFailureKind::FilenameAssumptionViolated => "filename-assumption-violated",
@@ -331,6 +342,34 @@ fn classify_kind(
                 "{provider} source is locked by the live app (e.g. an open Cursor); this is \
                  reported as lock-busy, NOT a zero-message import — retry after closing the app or \
                  on the next sync"
+            ),
+        ),
+        IngestFailureKind::SourceChanged => (
+            IngestSeverity::Warning,
+            true,
+            SourceIngestDisposition::Skipped,
+            format!(
+                "{provider} source changed while being read; this observation was withheld. \
+                 Retry after the writer settles; completed sibling sources remain indexed"
+            ),
+        ),
+        IngestFailureKind::UnfinishedSource => (
+            IngestSeverity::Warning,
+            true,
+            SourceIngestDisposition::Skipped,
+            format!(
+                "{provider} source has an unfinished record or became shorter while being read; \
+                 this observation was withheld. Retry after the writer settles; preserve the \
+                 original source if recovery is needed"
+            ),
+        ),
+        IngestFailureKind::SourceMissing => (
+            IngestSeverity::Warning,
+            true,
+            SourceIngestDisposition::Skipped,
+            format!(
+                "{provider} source disappeared after discovery; restore or resync that source, \
+                 then re-index. Completed sibling sources remain indexed"
             ),
         ),
         IngestFailureKind::EncryptedUnsupported => (
@@ -635,10 +674,20 @@ pub struct ConnectorIngestReport {
     pub diagnostics: Vec<ConnectorIngestDiagnostic>,
 }
 
+fn is_jsonl_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ObservedSource {
     disposition: SourceIngestDisposition,
     malformed: bool,
+    /// A read or scan failure remains relevant after later content delivery.
+    failed: bool,
+    /// Cleared only by inspection or an actual source-ledger reuse event.
+    pending_jsonl: bool,
 }
 
 /// Mutable observation of one connector scan scope. It consumes the same
@@ -648,6 +697,9 @@ pub struct ConnectorIngestRun {
     provider: String,
     sources: BTreeMap<PathBuf, ObservedSource>,
     diagnostics: Vec<ConnectorIngestDiagnostic>,
+    /// Quarantine output belongs to CASS, even when the scan data dir is a
+    /// remote mirror or an explicit source root.
+    quarantine_data_dir: PathBuf,
     /// The scan context's data dir, for the single-store contexts below.
     scan_data_dir: PathBuf,
     /// Each discovered Pi durable store as a single-store scan root carrying
@@ -666,6 +718,29 @@ impl ConnectorIngestRun {
         data_dir: &Path,
         ctx: &ScanContext,
         sources: &[DiscoveredSourceFile],
+    ) -> Self {
+        Self::begin_with_jsonl_policy(provider, data_dir, ctx, sources, false)
+    }
+
+    /// Defer JSONL body reads until the connector's actual source decision.
+    /// An admitted or unresolved source is inspected; a ledger-reused source
+    /// is not read again. These diagnostics describe this run, not historical
+    /// findings from a source that the connector did not reread (GH #555).
+    pub fn begin_deferred_jsonl(
+        provider: &str,
+        data_dir: &Path,
+        ctx: &ScanContext,
+        sources: &[DiscoveredSourceFile],
+    ) -> Self {
+        Self::begin_with_jsonl_policy(provider, data_dir, ctx, sources, true)
+    }
+
+    fn begin_with_jsonl_policy(
+        provider: &str,
+        data_dir: &Path,
+        ctx: &ScanContext,
+        sources: &[DiscoveredSourceFile],
+        defer_jsonl: bool,
     ) -> Self {
         let durable_stores = if provider == "pi_durable" {
             sources
@@ -697,16 +772,24 @@ impl ConnectorIngestRun {
                         ObservedSource {
                             disposition: SourceIngestDisposition::Discovered,
                             malformed: false,
+                            failed: false,
+                            pending_jsonl: defer_jsonl && is_jsonl_path(&source.source_path),
                         },
                     )
                 })
                 .collect(),
             diagnostics: Vec::new(),
+            quarantine_data_dir: data_dir.to_path_buf(),
             scan_data_dir: ctx.data_dir.clone(),
             durable_stores,
         };
+        // Reports retain registry names (Claude registers as `claude`), while
+        // parsing policy follows the conversations' provider (`claude_code`).
+        let parser_provider = crate::connectors::archive_provider_slug(provider);
         for source in sources {
-            run.inspect_jsonl(data_dir, &source.source_path);
+            if !defer_jsonl {
+                run.inspect_jsonl(data_dir, &source.source_path, parser_provider);
+            }
             if provider == "cursor" {
                 run.inspect_cursor_database(&source.source_path);
             }
@@ -720,6 +803,21 @@ impl ConnectorIngestRun {
         run
     }
 
+    fn inspect_pending_jsonl_source(&mut self, path: &Path) {
+        let pending = self
+            .sources
+            .get_mut(path)
+            .is_some_and(|source| std::mem::take(&mut source.pending_jsonl));
+        if !pending {
+            return;
+        }
+        // Clear the flag before reading: an I/O failure calls observe_scan_error
+        // below, which must not recursively inspect the same source.
+        let data_dir = self.quarantine_data_dir.clone();
+        let parser_provider = crate::connectors::archive_provider_slug(&self.provider).to_owned();
+        self.inspect_jsonl(&data_dir, path, &parser_provider);
+    }
+
     /// Sources the scan skipped because the source ledger shows them
     /// unchanged since they were indexed. They count as indexed, and
     /// [`Self::finish`] does not re-read them.
@@ -730,7 +828,10 @@ impl ConnectorIngestRun {
             let source = self.sources.entry(path).or_insert(ObservedSource {
                 disposition: SourceIngestDisposition::Discovered,
                 malformed: false,
+                failed: false,
+                pending_jsonl: false,
             });
+            source.pending_jsonl = false;
             if source.disposition == SourceIngestDisposition::Discovered {
                 source.disposition = SourceIngestDisposition::Indexed;
             }
@@ -742,12 +843,15 @@ impl ConnectorIngestRun {
     /// just as they are in `observe_conversation`. Repeated callbacks must not
     /// inflate the count or erase content or a failure already observed.
     pub fn observe_excluded_source(&mut self, path: &Path) {
+        self.inspect_pending_jsonl_source(path);
         let source = self
             .sources
             .entry(path.to_path_buf())
             .or_insert(ObservedSource {
                 disposition: SourceIngestDisposition::Discovered,
                 malformed: false,
+                failed: false,
+                pending_jsonl: false,
             });
         if source.disposition == SourceIngestDisposition::Discovered {
             source.disposition = SourceIngestDisposition::Skipped;
@@ -756,14 +860,17 @@ impl ConnectorIngestRun {
 
     /// Record and harden one successfully parsed conversation.
     pub fn observe_conversation(&mut self, conversation: &mut NormalizedConversation) {
+        self.inspect_pending_jsonl_source(&conversation.source_path);
         let state = self
             .sources
             .entry(conversation.source_path.clone())
             .or_insert(ObservedSource {
                 disposition: SourceIngestDisposition::Discovered,
                 malformed: false,
+                failed: false,
+                pending_jsonl: false,
             });
-        state.disposition = if state.malformed {
+        state.disposition = if state.malformed || state.failed {
             SourceIngestDisposition::PartiallyIndexed
         } else {
             SourceIngestDisposition::Indexed
@@ -800,21 +907,12 @@ impl ConnectorIngestRun {
         } else {
             IngestFailureKind::UnreadableSource
         };
-        let diagnostic = classify_path(&self.provider, source_path, kind);
-        self.sources.insert(
-            source_path.to_path_buf(),
-            ObservedSource {
-                disposition: diagnostic.disposition,
-                malformed: false,
-            },
-        );
-        self.diagnostics.push(diagnostic);
+        self.observe_source_failure(source_path, kind);
     }
 
-    /// Record a failed connector scan. A Codex scan that stopped only because
-    /// rollouts exceeded the per-source read budget is reported per rejected
-    /// file, with the setting that admits it; it used to surface as one
-    /// "unreadable, check permissions" entry naming the cass data directory.
+    /// Record a failed connector scan using typed per-source evidence when
+    /// available. A moving, missing, unfinished, or oversized Codex rollout
+    /// must not turn into a permissions error naming the whole scan root.
     pub fn observe_connector_scan_error(&mut self, fallback_path: &Path, error: &anyhow::Error) {
         // A typed unsupported-schema failure names its exact publication path
         // (and line, for a record); quarantine that source instead of
@@ -841,20 +939,30 @@ impl ConnectorIngestRun {
         }
         if let Some(over) = crate::connectors::codex::over_budget_sources(error) {
             for path in &over.sampled_paths {
-                let diagnostic = classify_path(
-                    &self.provider,
-                    path,
-                    IngestFailureKind::SourceOverReadBudget,
-                );
-                self.sources.insert(
-                    path.clone(),
-                    ObservedSource {
-                        disposition: diagnostic.disposition,
-                        malformed: false,
-                    },
-                );
-                self.diagnostics.push(diagnostic);
+                self.observe_source_failure(path, IngestFailureKind::SourceOverReadBudget);
             }
+            return;
+        }
+        // GH #559: the first cause cannot classify an aggregate containing
+        // moving, missing, malformed and oversized rollouts. Each sample has
+        // its own typed cause and original path; never parse its Display text.
+        if self.provider == "codex"
+            && crate::connectors::codex::for_each_source_failure(error, |path, reason| {
+                use crate::connectors::codex::SourceFailureReason;
+                let kind = match reason {
+                    SourceFailureReason::ReadBudgetExceeded => {
+                        IngestFailureKind::SourceOverReadBudget
+                    }
+                    SourceFailureReason::UnfinishedSource => IngestFailureKind::UnfinishedSource,
+                    SourceFailureReason::SourceChanged => IngestFailureKind::SourceChanged,
+                    SourceFailureReason::SourceMissing => IngestFailureKind::SourceMissing,
+                    SourceFailureReason::InvalidSourceData => IngestFailureKind::UnparseableSource,
+                    SourceFailureReason::SourceUnreadable
+                    | SourceFailureReason::SourceReadFailed => IngestFailureKind::UnreadableSource,
+                };
+                self.observe_source_failure(path, kind);
+            })
+        {
             return;
         }
         // Codebuff retains bounded typed failures for independently scanned
@@ -864,26 +972,7 @@ impl ConnectorIngestRun {
             && crate::connectors::codebuff::CodebuffConnector::for_each_source_failure(
                 error,
                 |path, cause| {
-                    let mut diagnostic =
-                        classify_path(&self.provider, path, connector_scan_failure_kind(cause));
-                    let state = self
-                        .sources
-                        .entry(path.to_path_buf())
-                        .or_insert(ObservedSource {
-                            disposition: SourceIngestDisposition::Discovered,
-                            malformed: false,
-                        });
-                    // An observation can fail after delivery. Do not erase
-                    // content that this run already observed for that source.
-                    if matches!(
-                        state.disposition,
-                        SourceIngestDisposition::Indexed
-                            | SourceIngestDisposition::PartiallyIndexed
-                    ) {
-                        diagnostic.disposition = SourceIngestDisposition::PartiallyIndexed;
-                    }
-                    state.disposition = diagnostic.disposition;
-                    self.diagnostics.push(diagnostic);
+                    self.observe_source_failure(path, connector_scan_failure_kind(cause));
                 },
             )
         {
@@ -892,18 +981,34 @@ impl ConnectorIngestRun {
         // GH #511: FAD's top message includes the failing path. Classify the
         // cause, so a project called "busy" cannot turn a parse or permission
         // failure into a retryable database lock.
-        let diagnostic = classify_path(
-            &self.provider,
-            fallback_path,
-            connector_scan_failure_kind(error),
-        );
-        self.sources.insert(
-            fallback_path.to_path_buf(),
-            ObservedSource {
-                disposition: diagnostic.disposition,
+        self.observe_source_failure(fallback_path, connector_scan_failure_kind(error));
+    }
+
+    fn observe_source_failure(&mut self, path: &Path, kind: IngestFailureKind) {
+        // Keep the eager ordering: line findings precede the connector's final
+        // typed failure, so a late inspection cannot overwrite that failure.
+        self.inspect_pending_jsonl_source(path);
+        let mut diagnostic = classify_path(&self.provider, path, kind);
+        let state = self
+            .sources
+            .entry(path.to_path_buf())
+            .or_insert(ObservedSource {
+                disposition: SourceIngestDisposition::Discovered,
                 malformed: false,
-            },
-        );
+                failed: false,
+                pending_jsonl: false,
+            });
+        // A post-delivery observation error cannot erase content already
+        // retained from this source. Nor can a failure at one path replace a
+        // successfully indexed sibling with a synthetic failed root entry.
+        if matches!(
+            state.disposition,
+            SourceIngestDisposition::Indexed | SourceIngestDisposition::PartiallyIndexed
+        ) {
+            diagnostic.disposition = SourceIngestDisposition::PartiallyIndexed;
+        }
+        state.failed = true;
+        state.disposition = diagnostic.disposition;
         self.diagnostics.push(diagnostic);
     }
 
@@ -913,6 +1018,17 @@ impl ConnectorIngestRun {
     /// Stores that yielded conversations are not read again.
     #[must_use]
     pub fn finish(mut self) -> ConnectorIngestReport {
+        // Sources yielding no conversation or failure still need diagnostics.
+        // Reuse clears the flag only after the real ledger admission decided.
+        let pending: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| source.pending_jsonl)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in pending {
+            self.inspect_pending_jsonl_source(&path);
+        }
         self.inspect_unproductive_durable_stores();
         let mut summary = ProviderIngestSummary::default();
         for source in self.sources.values() {
@@ -984,18 +1100,16 @@ impl ConnectorIngestRun {
                 ObservedSource {
                     disposition: diagnostic.disposition,
                     malformed: false,
+                    failed: false,
+                    pending_jsonl: false,
                 },
             );
             self.diagnostics.push(diagnostic);
         }
     }
 
-    fn inspect_jsonl(&mut self, data_dir: &Path, path: &Path) {
-        let is_jsonl = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"));
-        if !is_jsonl {
+    fn inspect_jsonl(&mut self, data_dir: &Path, path: &Path, parser_provider: &str) {
+        if !is_jsonl_path(path) {
             return;
         }
         let file = match std::fs::File::open(path) {
@@ -1005,17 +1119,40 @@ impl ConnectorIngestRun {
                 return;
             }
         };
-        let mut reader = std::io::BufReader::new(file);
+        let read_bytes = if parser_provider == "codex" {
+            // Diagnostics may run before or after source admission. Do not
+            // read a body beyond the connector budget or invent corruption
+            // evidence when its policy is invalid. Its scan reports the cause.
+            let Ok(limit) = crate::connectors::codex::source_read_budget(path) else {
+                return;
+            };
+            let metadata = match file.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    self.observe_scan_error(path, error);
+                    return;
+                }
+            };
+            if !metadata.is_file() || metadata.len() > limit {
+                return;
+            }
+            // Do not follow an active writer past the admitted opened prefix.
+            // The connector separately checks source stability across parsing.
+            metadata.len()
+        } else {
+            u64::MAX
+        };
+        let mut reader = std::io::BufReader::new(file.take(read_bytes));
         let mut raw_line = Vec::new();
         let mut line_number = 0u64;
         let source_path = path.display().to_string();
         let supports_suffix_recovery = matches!(
-            self.provider.as_str(),
+            parser_provider,
             "pi_agent" | "pi_agent_rust" | "omp" | "codex" | "claude_code"
         );
         let accepts_leading_bom = supports_suffix_recovery
             || matches!(
-                self.provider.as_str(),
+                parser_provider,
                 "clawdbot"
                     | "factory"
                     | "gemini"
@@ -1050,12 +1187,9 @@ impl ConnectorIngestRun {
             // Match FAD's ordinary JSONL normalization without changing the raw
             // recovery budget or the bytes retained as quarantine evidence.
             let ordinary_text = text.map(|text| {
-                if self.provider == "gemini" {
+                if parser_provider == "gemini" {
                     text.trim().trim_start_matches('\u{feff}')
-                } else if matches!(
-                    self.provider.as_str(),
-                    "codex" | "pi_durable" | "prime_agent"
-                ) {
+                } else if matches!(parser_provider, "codex" | "pi_durable" | "prime_agent") {
                     text.trim_start_matches('\u{feff}').trim()
                 } else if accepts_leading_bom {
                     text.trim_start_matches('\u{feff}')
@@ -1179,6 +1313,8 @@ impl ConnectorIngestRun {
                         ObservedSource {
                             disposition: diagnostic.disposition,
                             malformed: false,
+                            failed: false,
+                            pending_jsonl: false,
                         },
                     );
                     self.diagnostics.push(diagnostic);
@@ -1540,6 +1676,9 @@ mod tests {
             IngestFailureKind::UnparseableSource,
             IngestFailureKind::TruncatedSession,
             IngestFailureKind::SourceOverReadBudget,
+            IngestFailureKind::SourceChanged,
+            IngestFailureKind::UnfinishedSource,
+            IngestFailureKind::SourceMissing,
         ];
         verify_eq!(
             serde_json::to_value(failure_kinds)?,
@@ -1553,7 +1692,10 @@ mod tests {
                 "unreadable-source",
                 "unparseable-source",
                 "truncated-session",
-                "source-over-read-budget"
+                "source-over-read-budget",
+                "source-changed",
+                "unfinished-source",
+                "source-missing"
             ])
         );
         for (k, w) in [
@@ -1578,6 +1720,9 @@ mod tests {
             (IngestFailureKind::UnreadableSource, "unreadable-source"),
             (IngestFailureKind::UnparseableSource, "unparseable-source"),
             (IngestFailureKind::TruncatedSession, "truncated-session"),
+            (IngestFailureKind::SourceChanged, "source-changed"),
+            (IngestFailureKind::UnfinishedSource, "unfinished-source"),
+            (IngestFailureKind::SourceMissing, "source-missing"),
             (
                 IngestFailureKind::SourceOverReadBudget,
                 "source-over-read-budget",
@@ -1641,6 +1786,7 @@ mod tests {
             "pi_agent_rust",
             "omp",
             "codex",
+            "claude",
             "claude_code",
             "clawdbot",
             "factory",
@@ -1843,6 +1989,295 @@ mod tests {
             std::fs::read_to_string(temp.path().join("quarantine/connector_ingest_lines.json"))?;
         verify!(!quarantine.contains("{broken}"), "payload must never leak");
         verify!(quarantine.contains("payload_blake3"));
+        Ok(())
+    }
+
+    #[test]
+    fn gh555_reused_jsonl_is_not_opened_but_unresolved_siblings_are_inspected() -> TestResult {
+        let temp = tempdir()?;
+        let reused = temp.path().join("not-opened.jsonl");
+        let unresolved = temp.path().join("unresolved.jsonl");
+        std::fs::write(&unresolved, b"{broken}\n")?;
+        let root = ScanRoot::local(temp.path().to_path_buf());
+        let sources: Vec<_> = [&reused, &unresolved]
+            .into_iter()
+            .map(|path| {
+                DiscoveredSourceFile::new(
+                    "claude_code",
+                    &root,
+                    path.to_path_buf(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+            })
+            .collect();
+        let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
+        let mut run = ConnectorIngestRun::begin_deferred_jsonl(
+            "claude",
+            temp.path(),
+            &ctx,
+            &sources,
+        );
+        // The absent path is an I/O sentinel for this observer test. The
+        // indexer integration tests separately exercise actual ledger reuse.
+        run.observe_reused_sources([reused.clone(), reused.clone()]);
+        let report = run.finish();
+        verify_eq!(report.summary.total(), 2);
+        verify_eq!(report.summary.indexed, 1);
+        verify_eq!(report.summary.quarantined, 1);
+        verify_eq!(report.diagnostics.len(), 1);
+        verify_eq!(
+            report.diagnostics[0].source_path,
+            unresolved.display().to_string()
+        );
+        verify_eq!(
+            report.diagnostics[0].failure_kind,
+            IngestFailureKind::MalformedJsonLine
+        );
+        let control =
+            ConnectorIngestRun::begin("claude", temp.path(), &ctx, &sources[..1]).finish();
+        verify_eq!(control.summary.skipped, 1);
+        verify_eq!(control.diagnostics.len(), 1);
+        verify_eq!(
+            control.diagnostics[0].failure_kind,
+            IngestFailureKind::UnreadableSource
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gh555_deferred_diagnostics_preserve_unreused_outcome_precedence() -> TestResult {
+        for outcome in [
+            "unproductive",
+            "productive",
+            "source_changed",
+            "scan_error",
+            "excluded",
+            "productive_then_failure",
+        ] {
+            let temp = tempdir()?;
+            let path = temp.path().join("mixed.jsonl");
+            std::fs::write(&path, b"{\"ok\":1}\n{broken}\n{\"ok\":2}\n")?;
+            let root = ScanRoot::local(temp.path().to_path_buf());
+            let source = DiscoveredSourceFile::new(
+                "claude_code",
+                &root,
+                path.clone(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            );
+            let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
+            let mut reports = Vec::new();
+            for deferred in [false, true] {
+                let mut run = if deferred {
+                    ConnectorIngestRun::begin_deferred_jsonl(
+                        "claude",
+                        temp.path(),
+                        &ctx,
+                        std::slice::from_ref(&source),
+                    )
+                } else {
+                    ConnectorIngestRun::begin(
+                        "claude",
+                        temp.path(),
+                        &ctx,
+                        std::slice::from_ref(&source),
+                    )
+                };
+                if matches!(outcome, "productive" | "productive_then_failure") {
+                    let mut conversation = NormalizedConversation {
+                        agent_slug: "claude_code".into(),
+                        external_id: Some("mixed".into()),
+                        title: None,
+                        workspace: None,
+                        source_path: path.clone(),
+                        started_at: None,
+                        ended_at: None,
+                        metadata: json!({}),
+                        messages: Vec::new(),
+                    };
+                    run.observe_conversation(&mut conversation);
+                }
+                match outcome {
+                    "source_changed" | "productive_then_failure" => {
+                        run.observe_source_failure(&path, IngestFailureKind::SourceChanged);
+                    }
+                    "scan_error" => run.observe_scan_error(&path, "source read failed"),
+                    "excluded" => run.observe_excluded_source(&path),
+                    _ => {}
+                }
+                reports.push(run.finish());
+            }
+            verify_eq!(
+                serde_json::to_value(&reports[0])?,
+                serde_json::to_value(&reports[1])?,
+                "deferred inspection changed the {outcome} report"
+            );
+            verify_eq!(reports[1].diagnostics[0].line_or_row, Some(2));
+            verify_eq!(
+                reports[1].diagnostics[0].failure_kind,
+                IngestFailureKind::MalformedJsonLine
+            );
+            let expected_findings =
+                if matches!(outcome, "source_changed" | "scan_error" | "productive_then_failure") {
+                    2
+                } else {
+                    1
+                };
+            verify_eq!(reports[1].diagnostics.len(), expected_findings);
+            if matches!(outcome, "productive" | "productive_then_failure") {
+                verify_eq!(reports[1].summary.partially_indexed, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh555_deferred_read_errors_do_not_recurse_or_replace_connector_failure() -> TestResult {
+        let temp = tempdir()?;
+        let path = temp.path().join("missing.jsonl");
+        let root = ScanRoot::local(temp.path().to_path_buf());
+        let source = DiscoveredSourceFile::new(
+            "codex",
+            &root,
+            path.clone(),
+            DiscoveredSourceRole::PrimarySessionLog,
+            true,
+        );
+        let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
+        let mut run =
+            ConnectorIngestRun::begin_deferred_jsonl("codex", temp.path(), &ctx, &[source]);
+        run.observe_source_failure(&path, IngestFailureKind::SourceMissing);
+        let report = run.finish();
+        verify_eq!(report.summary.total(), 1);
+        verify_eq!(report.summary.skipped, 1);
+        verify_eq!(report.diagnostics.len(), 2);
+        verify_eq!(
+            report.diagnostics[0].failure_kind,
+            IngestFailureKind::UnreadableSource
+        );
+        verify_eq!(
+            report.diagnostics[1].failure_kind,
+            IngestFailureKind::SourceMissing
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gh555_deferred_read_failure_keeps_delivered_batches_partial() -> TestResult {
+        let temp = tempdir()?;
+        let path = temp.path().join("disappeared.jsonl");
+        std::fs::write(&path, b"{\"ok\":1}\n")?;
+        let root = ScanRoot::local(temp.path().to_path_buf());
+        let source = DiscoveredSourceFile::new(
+            "codex",
+            &root,
+            path.clone(),
+            DiscoveredSourceRole::PrimarySessionLog,
+            true,
+        );
+        let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
+        let mut run =
+            ConnectorIngestRun::begin_deferred_jsonl("codex", temp.path(), &ctx, &[source]);
+        // The connector can have decoded content before diagnostics opens the
+        // file. Keep the original bytes while making that later open fail.
+        std::fs::rename(&path, temp.path().join("retained.jsonl"))?;
+        let mut conversation = NormalizedConversation {
+            agent_slug: "codex".into(),
+            external_id: Some("delivered-before-diagnostic-read".into()),
+            title: None,
+            workspace: None,
+            source_path: path,
+            started_at: None,
+            ended_at: None,
+            metadata: json!({}),
+            messages: Vec::new(),
+        };
+        run.observe_conversation(&mut conversation);
+        run.observe_conversation(&mut conversation);
+        let report = run.finish();
+        verify_eq!(report.summary.total(), 1);
+        verify_eq!(report.summary.partially_indexed, 1);
+        verify_eq!(report.summary.indexed, 0);
+        verify_eq!(report.summary.skipped, 0);
+        verify_eq!(report.diagnostics.len(), 1);
+        verify_eq!(
+            report.diagnostics[0].failure_kind,
+            IngestFailureKind::UnreadableSource
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gh555_scan_failure_keeps_coverage_partial_across_delivery_order() -> TestResult {
+        for typed in [false, true] {
+            for failure_before_delivery in [false, true] {
+                let temp = tempdir()?;
+                let path = temp.path().join("delivered.jsonl");
+                std::fs::write(&path, b"{\"ok\":1}\n")?;
+                let root = ScanRoot::local(temp.path().to_path_buf());
+                let source = DiscoveredSourceFile::new(
+                    "codex",
+                    &root,
+                    path.clone(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                );
+                let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
+                let mut run = ConnectorIngestRun::begin_deferred_jsonl(
+                    "codex",
+                    temp.path(),
+                    &ctx,
+                    &[source],
+                );
+                let mut conversation = NormalizedConversation {
+                    agent_slug: "codex".into(),
+                    external_id: Some("delivered-with-scan-failure".into()),
+                    title: None,
+                    workspace: None,
+                    source_path: path.clone(),
+                    started_at: None,
+                    ended_at: None,
+                    metadata: json!({}),
+                    messages: Vec::new(),
+                };
+                let record_failure = |run: &mut ConnectorIngestRun| {
+                    if typed {
+                        run.observe_source_failure(&path, IngestFailureKind::SourceChanged);
+                    } else {
+                        run.observe_scan_error(&path, "source read failed");
+                    }
+                };
+                if failure_before_delivery {
+                    record_failure(&mut run);
+                }
+                run.observe_conversation(&mut conversation);
+                if !failure_before_delivery {
+                    record_failure(&mut run);
+                }
+                run.observe_conversation(&mut conversation);
+                let report = run.finish();
+                verify_eq!(report.summary.total(), 1);
+                verify_eq!(report.summary.partially_indexed, 1);
+                verify_eq!(report.summary.indexed, 0);
+                verify_eq!(report.summary.skipped, 0);
+                verify_eq!(report.diagnostics.len(), 1);
+                verify_eq!(
+                    report.diagnostics[0].failure_kind,
+                    if typed {
+                        IngestFailureKind::SourceChanged
+                    } else {
+                        IngestFailureKind::UnreadableSource
+                    }
+                );
+                if !failure_before_delivery {
+                    verify_eq!(
+                        report.diagnostics[0].disposition,
+                        SourceIngestDisposition::PartiallyIndexed
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2059,6 +2494,129 @@ mod tests {
             IngestFailureKind::UnreadableSource
         );
         verify_eq!(report.diagnostics[0].source_path, "/data");
+        Ok(())
+    }
+
+    /// Exercise actual file changes through the pinned parser and snapshot
+    /// guards. The first error must not hide the other files' different causes
+    /// or turn the healthy sibling into a failure at the scan root.
+    #[test]
+    fn gh559_mixed_codex_read_failures_keep_source_identity_and_retry() -> TestResult {
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempdir()?;
+        let sessions = temp.path().join("sessions");
+        std::fs::create_dir(&sessions)?;
+        let moving = sessions.join("rollout-a-growing.jsonl");
+        let invalid = sessions.join("rollout-b-invalid.jsonl");
+        let missing = sessions.join("rollout-c-missing.jsonl");
+        let parked = sessions.join("retained-source.txt");
+        let healthy = sessions.join("rollout-d-healthy.jsonl");
+        let record = format!(
+            "{}\n",
+            json!({"type":"response_item","payload":{"role":"user","content":"gh559privatebody"}})
+        );
+        let appended_record = format!(
+            "{}\n",
+            json!({"type":"response_item","payload":{"role":"assistant","content":"gh559privatetail"}})
+        );
+        for path in [&moving, &missing, &healthy] {
+            std::fs::write(path, &record)?;
+        }
+        std::fs::write(&invalid, b"\xff\n")?;
+
+        let admitted = Arc::new(AtomicBool::new(false));
+        let appended = Arc::new(AtomicBool::new(false));
+        let ctx = ScanContext::with_roots(
+            temp.path().join("data"),
+            vec![ScanRoot::local(sessions.clone())],
+            None,
+        )
+        .with_progress_tick(Arc::new({
+            let admitted = Arc::clone(&admitted);
+            let appended = Arc::clone(&appended);
+            let moving = moving.clone();
+            move || {
+                // The primary reader's first progress tick runs after it has
+                // opened its bounded snapshot. No thread timing is required.
+                if admitted.swap(false, Ordering::SeqCst) {
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&moving)
+                        .expect("open growing fixture")
+                        .write_all(appended_record.as_bytes())
+                        .expect("append to admitted source");
+                    appended.store(true, Ordering::SeqCst);
+                }
+            }
+        }));
+        let connector = crate::connectors::codex::CodexConnector::new();
+        let mut run = ConnectorIngestRun::begin("codex", temp.path(), &ctx, &[]);
+        let mut should_scan = |source: &DiscoveredSourceFile| {
+            admitted.store(source.source_path == moving, Ordering::SeqCst);
+            if source.source_path == missing {
+                std::fs::rename(&missing, &parked).expect("park selected fixture");
+            }
+            true
+        };
+        let error = connector
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut franken_agent_detection::SourceScanHooks {
+                    should_scan_source: Some(&mut should_scan),
+                    on_source_complete: None,
+                },
+                &mut |mut conversation| {
+                    run.observe_conversation(&mut conversation);
+                    Ok(())
+                },
+            )
+            .expect_err("moving and invalid inputs must leave incomplete coverage")
+            .context("outer caller context");
+        verify!(appended.load(Ordering::SeqCst));
+        run.observe_connector_scan_error(&sessions, &error);
+        let report = run.finish();
+        verify_eq!(report.summary.indexed, 1);
+        verify_eq!(report.summary.skipped, 3);
+        verify_eq!(report.summary.discovered, 0);
+        verify_eq!(report.summary.total(), 4);
+        verify_eq!(report.diagnostics.len(), 3);
+        for (path, kind, retryable) in [
+            (&moving, IngestFailureKind::SourceChanged, true),
+            (&invalid, IngestFailureKind::UnparseableSource, false),
+            (&missing, IngestFailureKind::SourceMissing, true),
+        ] {
+            let diagnostic = report
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.source_path == path.to_string_lossy())
+                .ok_or("missing source-specific diagnostic")?;
+            verify_eq!(diagnostic.failure_kind, kind);
+            verify_eq!(diagnostic.retryable, retryable);
+            verify!(!diagnostic.safe_next_action.contains("check permissions"));
+            verify_eq!(diagnostic.disposition, SourceIngestDisposition::Skipped);
+        }
+        verify!(!serde_json::to_string(&report)?.contains("gh559private"));
+
+        // Settling the writer and restoring the bad sources clears the next
+        // invocation, while keeping all complete records from the append.
+        std::fs::write(&invalid, &record)?;
+        std::fs::rename(&parked, &missing)?;
+        let mut settled = ctx;
+        settled.progress_tick = None;
+        let conversations = connector.scan(&settled)?;
+        verify_eq!(conversations.len(), 4);
+        verify_eq!(
+            conversations
+                .iter()
+                .find(|conversation| conversation.source_path == moving)
+                .ok_or("growing source did not recover")?
+                .messages
+                .len(),
+            2
+        );
         Ok(())
     }
 

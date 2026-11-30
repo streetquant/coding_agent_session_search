@@ -3257,6 +3257,19 @@ cass completions bash > ~/.bash_completion.d/cass
 
 ### Core Commands
 
+`status` separates archive readiness from source currency. `healthy` and
+`index.fresh` describe the archive and its searchable index; they do not prove
+that session files have been checked recently. The JSON `source_scan` block
+reports `last_completed_at_ms`, `age_seconds`, `interval_seconds`, and `overdue`.
+The timestamp is the canonical watermark: the start time of the last successfully
+completed source scan. Age is measured from that start, rather than its finish.
+An overdue scan appears in human output and recommends `cass index` when the
+archive is otherwise healthy. The interval follows
+`CASS_AUTO_REFRESH_SOURCE_SCAN_SECS` (default 300 seconds; `0` disables the age
+check). A missing or invalid completed-scan watermark is unknown (`null`), not
+proof of a recent scan. Status reads the recorded metadata without scanning
+session files or starting maintenance.
+
 | Command | Purpose |
 |---------|---------|
 | `cass` (default) | Start TUI (a stale index triggers a detached low-priority catch-up; see *Keeping the Index Fresh*) |
@@ -3269,7 +3282,7 @@ cass completions bash > ~/.bash_completion.d/cass
 | `pack --robot` | Deterministic cited answer packs for agent/human handoffs; reports health, freshness, privacy, and warnings |
 | `triage` / `ready` / `preflight` | One-shot agent preflight: readiness, exact next command, docs, schemas, workflows, and recoveries |
 | `guide [INTENT]` | Intent-to-command planner (fix-ci, investigate-search-miss, prepare-release, repair-assets, export-session, onboard-source, support-capsule); dry-run by default. With `--apply`, read-only operations evaluate proofs, and guarded adapters can create a support bundle, repair the lexical index or incrementally index staged configured sources. Unsupported operations are reported without being executed |
-| `status` / `state` | Health snapshot: index freshness, DB stats, recommended action |
+| `status` / `state` | Health snapshot: index freshness, completed source-scan age and overdue state, DB stats, recommended action |
 | `health` | Minimal health check (<50ms on a healthy archive; the strict, mutation-free owner-thread probe shared with `status` has a 30 s hard deadline and never checkpoints a dirty WAL), exit 0=healthy, 1=unhealthy |
 | `selftest` | Archive-independent executable probe for installers and binary-promotion gates; exercises an in-memory FrankenSQLite write/read round-trip |
 | `capabilities` | First-stop agent self-description: workflow recipes, mistake recoveries, commands, global flags, exit codes, env vars, and limits |
@@ -3956,7 +3969,7 @@ uniform SQLite 0.4.13 versions, a single resolution per package, and registry so
 | Dependency | Pinned source |
 |------------|-----------------|
 | `frankensqlite` / `fsqlite-types` and the whole SQLite family | crates.io `=0.4.13`. Carries 0.4.13's durable-freelist integrity repair (58ddae0de, svhcf) and 0.4.12's fixes for explicit-transaction inserts corrupting a table b-tree (bd-obwsy, the 0.4.10 advisory), AUTOINCREMENT after ROLLBACK (bd-gwoit) and stock-truncated empty WALs (bd-yxqs9), plus 0.4.1's GH#462 reserved-page WAL repair, 0.4.2's derived WAL-index recovery for read-only opens (GH#477), 0.4.4's durable pending-freelist repairs, 0.4.6's page-referenced-twice (bd-b5vmw) and lost-index-entry (bd-11sz4) fixes, 0.4.7's large multi-row INSERT index fix (bd-2eebi), serialized-DDL race fix (bd-4iaoi), GH#503 shadow-autoindex repair open, bounded page plane and first-`sqlite_master` full-file read fix, and 0.4.9's prompt stale-WAL-index refusal for strict read-only opens (48c6cf6b2) and first-write recovery from stock SQLite's empty WAL index (GH#443 / cass GH#509). The whole family resolves from one exact registry version; `build.rs` rejects any fsqlite-family registry patch, duplicate package resolution, wrong version, or non-crates.io lockfile source. `src/franken_sync.rs` keeps cass's synchronous call shape through a current-thread asupersync `block_on` bridge. |
-| `franken-agent-detection` | git `2437e719dee7770de93eeb7931342bfa8b404e92` (package version 0.3.10; bounded complete-record recovery after torn Pi/OMP, Codex and Claude JSONL prefixes, GH#553; structured ChatGPT voice transcripts and stable message identities, GH#552; narrow OpenClaw explicit-file isolation, historical sessions, opaque mirror discovery, and physical-store migration backports; native qualification pending; `build.rs` checks the repository, revision and version), features `codex-zstd` (compressed Codex rollouts), `pi-durable` and `pi-sqlite` (Pi durable-harness stores, `pi_agent_rust` SQLite sessions) |
+| `franken-agent-detection` | git `830d9720d71372a2002a42d10431f2d75a0b16d0` (package version 0.3.10; host-approved inactive Codex tail recovery, GH#560; bounded complete-record recovery after torn Pi/OMP, Codex and Claude JSONL prefixes, GH#553; structured ChatGPT voice transcripts and stable message identities, GH#552; narrow OpenClaw explicit-file isolation, historical sessions, opaque mirror discovery, and physical-store migration backports; native qualification pending; `build.rs` checks the repository, revision and version), features `codex-zstd` (compressed Codex rollouts), `pi-durable` and `pi-sqlite` (Pi durable-harness stores, `pi_agent_rust` SQLite sessions) |
 | `asupersync` | crates.io `=0.5.0` (the line fsqlite 0.4.x names in its public API) |
 | `frankensearch` | `=0.7.1` at Git revision `e463dcadcbf2abd2ba9651bad3e2f7ad1bfa6965` (`streetquant/frankensearch`, branch `feat/tantivy-0.27-legacy-v9`), with the entire Frankensearch family from that revision. The revision is upstream `b103f2edb167d14e8eac9307a8b99432749acd10` plus tantivy `=0.27.0` (lru >= 0.18.2 clears RUSTSEC-2026-0253) and `frankensearch-lexical` 0.4.1. Carries GH #548 tokenizer-aligned queries, complete bounded positional prefixes and the explicit `cass::legacy_v9` adapter. CASS retains v9 paths, sentinels and every write/delete identity; upstream v10 defaults remain unchanged. Features remain `hash`, `cass-compat`, `quill`, `ann`, `native`; `cass-compat` enables `lexical-tantivy`, the retained Tantivy-backed differential oracle. The new APIs are not yet in a registry release. |
 | `frankentui` (`ftui`, `ftui-runtime`, `ftui-tty`, `ftui-extras`) | crates.io `=0.5.0` (2026-08-21; previously git `5f78cfa0` / 0.3.1 — the 0.5 API compiled with zero call-site changes) |

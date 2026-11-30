@@ -58,6 +58,7 @@ mod gh472 {
     struct Run {
         report: Value,
         events: Vec<Value>,
+        stderr: String,
     }
 
     impl Run {
@@ -329,6 +330,268 @@ mod gh472 {
         }
     }
 
+    #[test]
+    fn gh553_recovery_diagnostics_are_bounded_without_losing_records_or_totals() {
+        let prefix = r#"{"type":"message","message":{"content":[{"type":"thinking","thinkingSignature":"torn"#;
+        let invalid = "not json";
+        for recover in [false, true] {
+            for damaged_lines in [0_usize, 1, 5, 6, 64] {
+                let fixture = Fixture::new("gh553-warning-cap", "1");
+                let path = fixture.home.join("warning-cap.jsonl");
+                let mut body = String::from(
+                    "{\"type\":\"message\",\"id\":\"kept\",\"message\":{\"role\":\"user\",\"content\":\"intact warning control\"}}\n",
+                );
+                for index in 0..damaged_lines {
+                    if recover {
+                        let record = json!({"type":"message","id":format!("recovered-{index}"),
+                            "message":{"role":"toolResult","content":"recovered warning control"}});
+                        body.push_str(&format!("{prefix}{record}\n"));
+                    } else {
+                        body.push_str(invalid);
+                        body.push('\n');
+                    }
+                }
+                fs::write(&path, &body).unwrap();
+                let run = fixture.run(
+                    &[
+                        "export",
+                        path.to_str().unwrap(),
+                        "--format",
+                        "json",
+                        "--include-tools",
+                    ],
+                    &[],
+                );
+                let records = run.report.as_array().expect("actual JSON export");
+                assert_eq!(records.len(), 1 + if recover { damaged_lines } else { 0 });
+                assert_eq!(records[0]["id"], "kept");
+                if recover {
+                    for (index, record) in records.iter().skip(1).enumerate() {
+                        assert_eq!(record["id"], format!("recovered-{index}"));
+                        assert_eq!(record["message"]["content"], "recovered warning control");
+                    }
+                }
+                let warnings = run.events.iter().filter(|event| {
+                    event["fields"]["message"] == "session JSONL line failed to parse; retained complete records and skipped malformed bytes (GH #427 / GH #553)"
+                }).collect::<Vec<_>>();
+                assert_eq!(warnings.len(), damaged_lines.min(5), "{:?}", run.events);
+                for (index, warning) in warnings.iter().enumerate() {
+                    assert_eq!(warning["fields"]["line_no"], index + 2);
+                    let source = warning["fields"]["source_path"].as_str().unwrap();
+                    assert!(source.contains("[REDACTED_PATH]"), "{source}");
+                    assert!(!source.contains("warning-cap.jsonl"), "{source}");
+                    assert!(
+                        !source.contains(fixture.home.file_name().unwrap().to_str().unwrap()),
+                        "{source}"
+                    );
+                    assert_eq!(warning["fields"]["recovered_records"], usize::from(recover));
+                    assert_eq!(
+                        warning["fields"]["discarded_bytes"],
+                        if recover { prefix.len() } else { invalid.len() }
+                    );
+                    assert_eq!(warning["fields"]["recovery_limited"], false);
+                    assert_eq!(warning["fields"]["total_malformed_lines"], damaged_lines);
+                    assert_eq!(
+                        warning["fields"]["total_recovered_records"],
+                        if recover { damaged_lines } else { 0 }
+                    );
+                    assert_eq!(
+                        warning["fields"]["total_discarded_bytes"],
+                        (if recover { prefix.len() } else { invalid.len() }) * damaged_lines
+                    );
+                    assert_eq!(
+                        warning["fields"]["omitted_line_diagnostics"],
+                        damaged_lines.saturating_sub(5)
+                    );
+                }
+                assert_eq!(
+                    run.stderr
+                        .lines()
+                        .filter(|line| line.starts_with("warning:   line "))
+                        .count(),
+                    damaged_lines.min(5),
+                    "{}",
+                    run.stderr
+                );
+                if damaged_lines == 0 {
+                    assert!(!run.stderr.contains("warning: skipped"), "{}", run.stderr);
+                    assert!(!run.stderr.contains("warning: recovered"), "{}", run.stderr);
+                } else if recover {
+                    assert!(run.stderr.contains(&format!(
+                        "warning: recovered {damaged_lines} complete JSONL record(s) from {damaged_lines} malformed line(s)"
+                    )), "{}", run.stderr);
+                    assert!(
+                        run.stderr.contains(&format!(
+                            "skipped {} byte(s) and rendered {} record(s)",
+                            prefix.len() * damaged_lines,
+                            damaged_lines + 1
+                        )),
+                        "{}",
+                        run.stderr
+                    );
+                } else {
+                    assert!(
+                        run.stderr.contains(&format!(
+                            "warning: skipped {damaged_lines} malformed JSONL record(s)"
+                        )),
+                        "{}",
+                        run.stderr
+                    );
+                    assert!(
+                        run.stderr.contains("rendered the remaining 1 record(s)"),
+                        "{}",
+                        run.stderr
+                    );
+                }
+                if damaged_lines > 5 {
+                    assert!(
+                        run.stderr
+                            .contains(&format!("warning:   ... and {} more", damaged_lines - 5)),
+                        "{}",
+                        run.stderr
+                    );
+                } else {
+                    assert!(!run.stderr.contains("warning:   ... and"), "{}", run.stderr);
+                }
+                assert_eq!(fs::read_to_string(&path).unwrap(), body);
+                fixture.tracker.complete();
+            }
+        }
+    }
+
+    #[test]
+    fn gh553_export_keeps_valid_records_around_invalid_utf8_physical_lines() {
+        let corrupt = b"\xff{\"role\":\"user\",\"content\":\"phantom corrupt record\"}";
+        let first = "\u{feff}{\"type\":\"message\",\"id\":\"first\",\"message\":{\"role\":\"user\",\"content\":\"intact caf\u{e9}\"}}";
+        let last = "{\"type\":\"message\",\"id\":\"last\",\"message\":{\"role\":\"assistant\",\"content\":\"intact \u{6771}\u{4eac}\"}}";
+        for (ending, final_ending) in [("\n", "\n"), ("\r\n", "\r\n"), ("\r\n", ""), ("\n", "\r")] {
+            for position in 0..3 {
+                let fixture = Fixture::new("gh553-invalid-utf8", "1");
+                let path = fixture.home.join("invalid-utf8.jsonl");
+                // The empty first physical line must still count in warnings.
+                let mut body = ending.as_bytes().to_vec();
+                let mut valid = [first, last].into_iter();
+                for index in 0..3 {
+                    if index == position {
+                        body.extend_from_slice(corrupt);
+                    } else {
+                        body.extend_from_slice(valid.next().unwrap().as_bytes());
+                    }
+                    body.extend_from_slice(
+                        if index == 2 { final_ending } else { ending }.as_bytes(),
+                    );
+                }
+                fs::write(&path, &body).unwrap();
+                let run = fixture.run(
+                    &[
+                        "export",
+                        path.to_str().unwrap(),
+                        "--format",
+                        "json",
+                        "--include-tools",
+                    ],
+                    &[],
+                );
+                let records = run.report.as_array().expect("actual JSON export");
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[0]["id"], "first");
+                assert_eq!(records[0]["message"]["content"], "intact caf\u{e9}");
+                assert_eq!(records[1]["id"], "last");
+                assert_eq!(records[1]["message"]["content"], "intact \u{6771}\u{4eac}");
+                assert!(!run.report.to_string().contains("phantom corrupt record"));
+                let warnings = run.events.iter().filter(|event| {
+                    event["fields"]["message"] == "session JSONL line failed to parse; retained complete records and skipped malformed bytes (GH #427 / GH #553)"
+                }).collect::<Vec<_>>();
+                assert_eq!(warnings.len(), 1, "{:?}", run.events);
+                let fields = &warnings[0]["fields"];
+                let discarded = corrupt.len() + usize::from(position == 2 && final_ending == "\r");
+                assert_eq!(fields["line_no"], position + 2);
+                assert!(fields["error"].as_str().unwrap().contains("utf-8"));
+                assert_eq!(fields["recovered_records"], 0);
+                assert_eq!(fields["discarded_bytes"], discarded);
+                assert_eq!(fields["recovery_limited"], false);
+                assert_eq!(fields["total_malformed_lines"], 1);
+                assert_eq!(fields["total_recovered_records"], 0);
+                assert_eq!(fields["total_discarded_bytes"], discarded);
+                assert_eq!(fields["omitted_line_diagnostics"], 0);
+                assert!(!warnings[0].to_string().contains("phantom corrupt record"));
+                let source = fields["source_path"].as_str().unwrap();
+                assert!(source.contains("[REDACTED_PATH]"), "{source}");
+                assert!(!source.contains("invalid-utf8.jsonl"), "{source}");
+                assert!(run.stderr.contains("rendered the remaining 2 record(s)"));
+                assert!(
+                    run.stderr
+                        .contains(&format!("warning:   line {}:", position + 2))
+                );
+                assert_eq!(fs::read(&path).unwrap(), body);
+                fixture.tracker.complete();
+            }
+        }
+    }
+
+    #[test]
+    fn gh553_mixed_damage_keeps_totals_and_recovery_beyond_the_diagnostic_sample() {
+        let fixture = Fixture::new("gh553-retention", "1");
+        let path = fixture.home.join("mixed-damage.jsonl");
+        let first = json!({"type":"message","id":"kept","message":{"role":"user","content":"retained start"}});
+        let tool = json!({"type":"message","id":"tail-tool","message":{"role":"toolResult","content":"recovered tool"}});
+        let user = json!({"type":"message","id":"tail-user","message":{"role":"user","content":"recovered user"}});
+        let last = json!({"type":"message","id":"last","message":{"role":"assistant","content":"retained end"}});
+        let mut body = format!("{first}\n{}", "not json\n".repeat(64)).into_bytes();
+        body.extend_from_slice(b"\xff\xfe\ntorn");
+        body.extend_from_slice(format!("{tool}{user}\n{last}\n").as_bytes());
+        fs::write(&path, &body).unwrap();
+        let run = fixture.run(
+            &[
+                "export",
+                path.to_str().unwrap(),
+                "--format",
+                "json",
+                "--include-tools",
+            ],
+            &[],
+        );
+        let records = run.report.as_array().unwrap();
+        assert_eq!(records.len(), 4);
+        for (record, (id, content)) in records.iter().zip([
+            ("kept", "retained start"),
+            ("tail-tool", "recovered tool"),
+            ("tail-user", "recovered user"),
+            ("last", "retained end"),
+        ]) {
+            assert_eq!(record["id"], id);
+            assert_eq!(record["message"]["content"], content);
+        }
+        let warnings = run.events.iter().filter(|event| {
+            event["fields"]["message"] == "session JSONL line failed to parse; retained complete records and skipped malformed bytes (GH #427 / GH #553)"
+        }).collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 5);
+        for (index, warning) in warnings.iter().enumerate() {
+            let fields = &warning["fields"];
+            assert_eq!(fields["line_no"], index + 2);
+            assert_eq!(fields["recovered_records"], 0);
+            assert_eq!(fields["discarded_bytes"], 8);
+            assert_eq!(fields["total_malformed_lines"], 66);
+            assert_eq!(fields["total_recovered_records"], 2);
+            assert_eq!(fields["total_discarded_bytes"], 518);
+            assert_eq!(fields["omitted_line_diagnostics"], 61);
+            let source = fields["source_path"].as_str().unwrap();
+            assert!(source.contains("[REDACTED_PATH]"), "{source}");
+            assert!(!source.contains("mixed-damage.jsonl"), "{source}");
+        }
+        assert!(
+            run.stderr
+                .contains("recovered 2 complete JSONL record(s) from 66 malformed line(s)")
+        );
+        assert!(
+            run.stderr
+                .contains("skipped 518 byte(s) and rendered 4 record(s)")
+        );
+        assert!(run.stderr.contains("warning:   ... and 61 more"));
+        assert_eq!(fs::read(&path).unwrap(), body);
+        fixture.tracker.complete();
+    }
+
     impl Fixture {
         fn new(name: &str, streaming: &'static str) -> Self {
             let temp = tempfile::TempDir::new().expect("create isolated GH472 home");
@@ -477,7 +740,11 @@ mod gh472 {
                 })
                 .collect::<Vec<_>>();
             assert!(!events.is_empty(), "trace must contain real child events");
-            Run { report, events }
+            Run {
+                report,
+                events,
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
         }
 
         fn nightly(&self, overrides: &[(&str, &str)]) -> Run {

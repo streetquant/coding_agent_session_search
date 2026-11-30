@@ -258,6 +258,426 @@ fn seed_active_rebuild_runtime(data_dir: &Path) -> std::fs::File {
 }
 
 #[test]
+fn status_source_scan_currency_reports_overdue_disabled_unknown_and_noop() {
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+    use serde_json::Value;
+
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix("cass-source-currency-")
+        .disable_cleanup(true);
+    let tmp = builder.tempdir().unwrap();
+    let home = tmp.path();
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(home.join(".env"))
+        .unwrap();
+    let data = home.join("data");
+    let source = home.join(".codex/sessions/2025/11/25/rollout-test.jsonl");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let original = include_str!("fixtures/codex_real/sessions/2025/11/25/rollout-test.jsonl");
+    fs::write(&source, original).unwrap();
+    let cass = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
+            .env("FRANKENSEARCH_MODEL_DIR", "")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(Duration::from_secs(30));
+        cmd
+    };
+    cass()
+        .args(["index", "--full", "--json", "--no-progress-events"])
+        .assert()
+        .success();
+    let hits = cass()
+        .args([
+            "search",
+            "soldier",
+            "--json",
+            "--mode",
+            "lexical",
+            "--fields",
+            "content",
+            "--no-maintenance",
+            "--no-daemon",
+            "--limit",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(hits.status.success(), "{hits:?}");
+    let hits: Value = serde_json::from_slice(&hits.stdout).unwrap();
+    assert!(
+        hits["hits"].as_array().unwrap().iter().any(|hit| {
+            hit["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("soldier"))
+        }),
+        "populated archive control: {hits}"
+    );
+
+    let database = data.join("agent_search.db");
+    // Exercise consumption of a cached structural failure on a real readable,
+    // populated archive. Derive its wire shape and fingerprint from the actual
+    // full-index writer; this is not a physical-corruption detection fixture.
+    let attestation_path = data.join("integrity_attestation.json");
+    let original_attestation = fs::read(&attestation_path).unwrap();
+    let mut failed_attestation: Value = serde_json::from_slice(&original_attestation).unwrap();
+    assert_eq!(failed_attestation["version"], 1);
+    assert_eq!(failed_attestation["verdict"], "pass");
+    failed_attestation["verdict"] = json!("fail");
+    failed_attestation["detail"] = json!("fixture structural failure from a completed probe");
+    fs::write(
+        &attestation_path,
+        serde_json::to_vec(&failed_attestation).unwrap(),
+    )
+    .unwrap();
+    let failed = cass().args(["status", "--json"]).output().unwrap();
+    assert!(failed.status.success(), "{failed:?}");
+    let failed: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(failed["healthy"], false, "{failed}");
+    assert_eq!(failed["database"]["opened"], true, "{failed}");
+    assert_ne!(failed["database"]["integrity"], "corrupt", "{failed}");
+    assert_eq!(failed["storage_integrity"]["attestation_source"], "cached");
+    assert_eq!(
+        failed["storage_integrity"]["storage_state"],
+        "integrity_failed"
+    );
+    assert!(
+        failed["recommended_action"]
+            .as_str()
+            .unwrap()
+            .contains("do NOT run 'cass index'"),
+        "{failed}"
+    );
+    assert_eq!(failed["recommended_commands"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        failed["recommended_commands"][0]["id"],
+        "inspect-archive-health"
+    );
+    assert_eq!(failed["recommended_commands"][0]["safety"], "read-only");
+    let human = cass()
+        .args(["--color", "never", "status"])
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human.contains("MALFORMED (cached structural integrity probe)"),
+        "{human}"
+    );
+    assert!(human.contains("Do NOT run 'cass index'"), "{human}");
+    assert!(human.contains("db=corrupt"), "{human}");
+    assert!(!human.contains("cass index --full"), "{human}");
+
+    let assert_corruption_advice = |surface: &str| {
+        let output = cass().args([surface, "--json"]).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if surface == "health" { 1 } else { 0 }),
+            "{output:?}"
+        );
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["status"], "unhealthy", "{surface}: {payload}");
+        assert_eq!(payload["healthy"], false, "{surface}: {payload}");
+        assert!(
+            payload["recommended_action"]
+                .as_str()
+                .unwrap()
+                .contains("do NOT run 'cass index'"),
+            "{surface}: {payload}"
+        );
+        let commands = payload["recommended_commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 1, "{surface}: {payload}");
+        assert_eq!(
+            commands[0]["id"], "inspect-archive-health",
+            "{surface}: {payload}"
+        );
+        assert_eq!(commands[0]["safety"], "read-only");
+        if surface == "triage" {
+            assert_eq!(payload["next_command"], commands[0]["command"]);
+            assert_ne!(
+                payload["readiness"]["database"]["integrity"], "corrupt",
+                "cached evidence must not relabel the live probe"
+            );
+        }
+        let human = cass().args(["--color", "never", surface]).output().unwrap();
+        assert_eq!(human.status.code(), output.status.code(), "{human:?}");
+        let human = String::from_utf8(human.stdout).unwrap();
+        assert!(human.contains("db=corrupt"), "{surface}: {human}");
+        assert!(!human.contains("cass index --full"), "{surface}: {human}");
+    };
+    for surface in ["health", "triage"] {
+        assert_corruption_advice(surface);
+    }
+    let binary_only = cass()
+        .args(["health", "--binary-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(binary_only.status.success(), "{binary_only:?}");
+    let binary_only: Value = serde_json::from_slice(&binary_only.stdout).unwrap();
+    assert_eq!(binary_only["healthy"], false, "{binary_only}");
+    assert_eq!(binary_only["exit_policy"], "binary-only");
+
+    // Preserve the real derived asset while testing the tempting full-rebuild
+    // branch. An absent lexical index must never override known archive damage.
+    let index_path = expected_index_dir(&data);
+    let retained_index = home.join("retained-lexical-index");
+    fs::rename(&index_path, &retained_index).unwrap();
+    let missing = cass().args(["status", "--json"]).output().unwrap();
+    assert!(missing.status.success(), "{missing:?}");
+    let missing: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(missing["index"]["exists"], false);
+    assert_eq!(missing["healthy"], false);
+    assert_eq!(
+        missing["storage_integrity"]["storage_state"],
+        "integrity_failed"
+    );
+    assert_eq!(missing["recommended_commands"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        missing["recommended_commands"][0]["id"],
+        "inspect-archive-health"
+    );
+    let human = cass()
+        .args(["--color", "never", "status"])
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("Do NOT run 'cass index'"), "{human}");
+    assert!(!human.contains("run 'cass index --full'"), "{human}");
+    assert!(!human.contains("Run 'cass index --full'"), "{human}");
+    for surface in ["status", "health", "triage"] {
+        assert_corruption_advice(surface);
+    }
+    fs::rename(&retained_index, &index_path).unwrap();
+
+    for invalidation in ["expired", "fingerprint-mismatch"] {
+        let mut ignored = failed_attestation.clone();
+        if invalidation == "expired" {
+            ignored["checked_at_ms"] =
+                json!(chrono::Utc::now().timestamp_millis() - 8 * 86_400_000);
+        } else {
+            ignored["db_size_bytes"] = json!(fs::metadata(&database).unwrap().len() + 1);
+        }
+        fs::write(&attestation_path, serde_json::to_vec(&ignored).unwrap()).unwrap();
+        let output = cass().args(["status", "--json"]).output().unwrap();
+        assert!(output.status.success(), "{invalidation}: {output:?}");
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["healthy"], true, "{invalidation}: {payload}");
+        assert_eq!(payload["storage_integrity"]["attestation_source"], "none");
+        assert!(
+            payload["recommended_commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|command| command["id"] != "inspect-archive-health"),
+            "{invalidation}: {payload}"
+        );
+        for surface in ["health", "triage"] {
+            let output = cass().args([surface, "--json"]).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{invalidation} {surface}: {output:?}"
+            );
+            let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                payload["healthy"], true,
+                "{invalidation} {surface}: {payload}"
+            );
+            assert!(
+                payload["recommended_commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|command| command["id"] != "inspect-archive-health"),
+                "{invalidation} {surface}: {payload}"
+            );
+        }
+    }
+    fs::write(&attestation_path, original_attestation).unwrap();
+
+    let overdue_at = chrono::Utc::now().timestamp_millis() - 84 * 86_400_000;
+    FrankenStorage::open(&database)
+        .unwrap()
+        .set_last_scan_ts(overdue_at)
+        .unwrap();
+    // Backdating canonical metadata invalidates the lexical source-epoch
+    // proof. Rebuild only the derived asset so the archive is genuinely fresh
+    // against SQLite while its last completed source scan stays overdue.
+    cass()
+        .args(["index", "--force-rebuild", "--json", "--no-progress-events"])
+        .assert()
+        .success();
+    assert_eq!(
+        FrankenStorage::open_readonly(&database)
+            .unwrap()
+            .get_last_scan_ts()
+            .unwrap(),
+        Some(overdue_at),
+        "canonical-only repair must preserve the source-scan watermark"
+    );
+    let old = cass().args(["status", "--json"]).output().unwrap();
+    assert!(old.status.success(), "{old:?}");
+    let old: Value = serde_json::from_slice(&old.stdout).unwrap();
+    assert_eq!(old["healthy"], true, "{old}");
+    assert_eq!(old["index"]["fresh"], true, "{old}");
+    assert_eq!(old["source_scan"]["last_completed_at_ms"], overdue_at);
+    assert!(old["source_scan"]["age_seconds"].as_u64().unwrap() >= 84 * 86_400);
+    assert_eq!(old["source_scan"]["interval_seconds"], 300);
+    assert_eq!(old["source_scan"]["overdue"], true);
+    let triage = cass()
+        .args(["triage", "--json", "--timeout", "10000"])
+        .output()
+        .unwrap();
+    assert!(triage.status.success(), "{triage:?}");
+    let triage: Value = serde_json::from_slice(&triage.stdout).unwrap();
+    let scan = &triage["readiness"]["source_scan"];
+    assert_eq!(scan["last_completed_at_ms"], overdue_at, "{triage}");
+    assert_eq!(scan["interval_seconds"], 300, "{triage}");
+    assert_eq!(scan["overdue"], true, "{triage}");
+    assert!(scan["age_seconds"].as_u64().unwrap() >= 84 * 86_400);
+    assert!(
+        old["recommended_action"]
+            .as_str()
+            .unwrap()
+            .contains("scan sources"),
+        "{old}"
+    );
+    assert_eq!(old["recommended_commands"][0]["id"], "scan-sources");
+    assert!(
+        old["recommended_commands"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("cass index --json --no-progress-events --data-dir ")
+    );
+    assert_eq!(old["recommended_commands"][1]["id"], "verify-source-scan");
+    assert!(
+        old["recommended_commands"][1]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("cass status --json --data-dir ")
+    );
+    let human = cass()
+        .args(["--color", "never", "status"])
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("Healthy (source scan overdue)"), "{human}");
+    assert!(human.contains("Currency: OVERDUE"), "{human}");
+    assert!(human.contains("scan sources"), "{human}");
+    assert_eq!(
+        FrankenStorage::open_readonly(&database)
+            .unwrap()
+            .get_last_scan_ts()
+            .unwrap(),
+        Some(overdue_at),
+        "status must not update the scan clock or start indexing"
+    );
+
+    for interval in ["0", "10000000"] {
+        let output = cass()
+            .env("CASS_AUTO_REFRESH_SOURCE_SCAN_SECS", interval)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["source_scan"]["last_completed_at_ms"], overdue_at);
+        assert_eq!(
+            payload["source_scan"]["interval_seconds"],
+            interval.parse::<u64>().unwrap()
+        );
+        assert_eq!(payload["source_scan"]["overdue"], false);
+        assert!(
+            payload["recommended_commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|command| command["id"] != "scan-sources")
+        );
+        assert!(
+            !payload["recommended_action"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("scan sources")
+        );
+    }
+
+    FrankenStorage::open(&database)
+        .unwrap()
+        .set_last_scan_ts(0)
+        .unwrap();
+    let unknown = cass().args(["status", "--json"]).output().unwrap();
+    assert!(unknown.status.success(), "{unknown:?}");
+    let unknown: Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert!(unknown["source_scan"]["last_completed_at_ms"].is_null());
+    assert!(unknown["source_scan"]["age_seconds"].is_null());
+    assert!(unknown["source_scan"]["overdue"].is_null());
+    assert!(
+        unknown["recommended_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| command["id"] != "scan-sources")
+    );
+
+    cass()
+        .args(["index", "--json", "--no-progress-events"])
+        .assert()
+        .success();
+    let recent = cass().args(["status", "--json"]).output().unwrap();
+    assert!(recent.status.success(), "{recent:?}");
+    let recent: Value = serde_json::from_slice(&recent.stdout).unwrap();
+    assert_eq!(recent["healthy"], true, "{recent}");
+    assert_eq!(recent["index"]["fresh"], true, "{recent}");
+    assert_eq!(recent["source_scan"]["overdue"], false);
+    assert!(recent["source_scan"]["age_seconds"].as_u64().unwrap() < 300);
+    assert!(
+        recent["recommended_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| command["id"] != "scan-sources")
+    );
+    assert!(
+        !recent["recommended_action"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("scan sources")
+    );
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
+
+    let guide = cass().args(["robot-docs", "guide"]).output().unwrap();
+    assert!(guide.status.success(), "{guide:?}");
+    assert!(
+        String::from_utf8(guide.stdout)
+            .unwrap()
+            .contains("source_scan.overdue")
+    );
+}
+
+#[test]
 fn status_and_health_json_original_codex_full_plain_append_and_noop() {
     use serde_json::Value;
 
@@ -1058,11 +1478,56 @@ fn status_triage_doctor_emit_root_cause_attribution() {
 
 #[test]
 fn status_and_health_json_escalate_recent_ingest_quarantine_bursts() {
-    let test_home = tempfile::tempdir().expect("tempdir");
+    let test_home = tempfile::Builder::new()
+        .prefix("cass quarantine burst-")
+        .disable_cleanup(true)
+        .tempdir()
+        .expect("tempdir");
     let data_dir = test_home.path().join("cass-data");
     fs::create_dir_all(&data_dir).expect("create data dir");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(test_home.path().join(".env"))
+        .unwrap();
+    let source = test_home
+        .path()
+        .join(".codex/sessions/2025/11/25/rollout-test.jsonl");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(
+        &source,
+        include_str!("fixtures/codex_real/sessions/2025/11/25/rollout-test.jsonl"),
+    )
+    .unwrap();
+    let cass = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(test_home.path())
+            .env("HOME", test_home.path())
+            .env("USERPROFILE", test_home.path())
+            .env("XDG_DATA_HOME", test_home.path().join(".local/share"))
+            .env("XDG_CONFIG_HOME", test_home.path().join(".config"))
+            .env("CODEX_HOME", test_home.path().join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", test_home.path().join(".claude"))
+            .env("CASS_DATA_DIR", &data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
+            .env("FRANKENSEARCH_MODEL_DIR", "")
+            .env("CASS_INGEST_QUARANTINE_CIRCUIT_LIMIT", "3")
+            .env("CASS_INGEST_QUARANTINE_CIRCUIT_WINDOW_SECS", "3600")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(Duration::from_secs(30));
+        cmd
+    };
 
-    let index_out = isolated_cass_cmd(test_home.path())
+    let index_out = cass()
         .args([
             "index",
             "--data-dir",
@@ -1079,9 +1544,41 @@ fn status_and_health_json_escalate_recent_ingest_quarantine_bursts() {
         String::from_utf8_lossy(&index_out.stderr)
     );
 
+    let ready = cass().args(["triage", "--json"]).output().unwrap();
+    assert!(ready.status.success(), "{ready:?}");
+    let ready: serde_json::Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert_eq!(ready["healthy"], true, "{ready}");
+    assert_eq!(ready["readiness"]["index"]["fresh"], true, "{ready}");
+    let search = cass()
+        .args([
+            "search",
+            "soldier",
+            "--json",
+            "--mode",
+            "lexical",
+            "--fields",
+            "content",
+            "--no-maintenance",
+            "--no-daemon",
+        ])
+        .output()
+        .unwrap();
+    assert!(search.status.success(), "{search:?}");
+    let search: serde_json::Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert!(
+        search["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("soldier"))),
+        "{search}"
+    );
+
     write_ingest_quarantine_records(&data_dir, 3);
 
-    let status_out = isolated_cass_cmd(test_home.path())
+    let status_out = cass()
         .args([
             "status",
             "--data-dir",
@@ -1107,7 +1604,7 @@ fn status_and_health_json_escalate_recent_ingest_quarantine_bursts() {
         Some(true)
     );
 
-    let health_out = isolated_cass_cmd(test_home.path())
+    let health_out = cass()
         .args([
             "health",
             "--data-dir",
@@ -1136,6 +1633,120 @@ fn status_and_health_json_escalate_recent_ingest_quarantine_bursts() {
                 .is_some_and(|msg| msg.contains("quarantine circuit breaker")))),
         "health should expose the circuit breaker as an error: {health_payload}"
     );
+
+    // These records exercise persisted-policy consumption, not a real OOM.
+    // Every readiness consumer must inspect them before proposing more writes.
+    let assert_critical = |label: &str| {
+        for surface in ["status", "health", "triage"] {
+            let output = cass().args([surface, "--json"]).output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if surface == "health" { 1 } else { 0 }),
+                "{label} {surface}: {output:?}"
+            );
+            let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(payload["healthy"], false, "{label} {surface}: {payload}");
+            assert_eq!(
+                payload["search_completeness"]["coverage_suspect"], true,
+                "{payload}"
+            );
+            let commands = payload["recommended_commands"].as_array().unwrap();
+            assert_eq!(commands.len(), 1, "{label} {surface}: {payload}");
+            assert_eq!(commands[0]["id"], "inspect-ingest-quarantine", "{payload}");
+            assert_eq!(commands[0]["safety"], "read-only");
+            assert_eq!(
+                commands[0]["command"],
+                format!(
+                    "cass quarantine list --json --data-dir '{}'",
+                    data_dir.display()
+                )
+            );
+            assert!(
+                !payload["recommended_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cass index --full"),
+                "{payload}"
+            );
+            if surface == "triage" {
+                assert_eq!(payload["next_command"], commands[0]["command"]);
+            }
+            let output = cass().args(["--color", "never", surface]).output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if surface == "health" { 1 } else { 0 }),
+                "{output:?}"
+            );
+            let human = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                human.contains("cass quarantine list --json"),
+                "{label} {surface}: {human}"
+            );
+            assert!(
+                !human.contains("cass index --full"),
+                "{label} {surface}: {human}"
+            );
+        }
+    };
+    assert_critical("ready");
+    let listing = cass()
+        .args([
+            "quarantine",
+            "list",
+            "--json",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(listing.status.success(), "{listing:?}");
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    assert_eq!(listing["circuit_breaker_active"], true, "{listing}");
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 3, "{listing}");
+    for limit in ["4", "0"] {
+        for surface in ["status", "health", "triage"] {
+            let output = cass()
+                .env("CASS_INGEST_QUARANTINE_CIRCUIT_LIMIT", limit)
+                .args([surface, "--json"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "limit={limit} {surface}: {output:?}"
+            );
+            let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                payload["healthy"], true,
+                "limit={limit} {surface}: {payload}"
+            );
+            assert_eq!(
+                payload["search_completeness"]["coverage_suspect"], false,
+                "{payload}"
+            );
+        }
+    }
+    coding_agent_search::storage::sqlite::FrankenStorage::open(&data_dir.join("agent_search.db"))
+        .unwrap()
+        .set_last_scan_ts(1)
+        .unwrap();
+    let stale = cass().args(["status", "--json"]).output().unwrap();
+    let stale: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale["index"]["fresh"], false, "{stale}");
+    assert_critical("stale canonical epoch");
+    let index_path = expected_index_dir(&data_dir);
+    let retained = test_home.path().join("retained-real-index");
+    fs::rename(&index_path, &retained).unwrap();
+    assert_critical("missing index");
+    // This marker deliberately selects the legacy-layout detection branch;
+    // it is not proof of querying or rebuilding a historical Tantivy index.
+    fs::create_dir_all(&index_path).unwrap();
+    fs::write(index_path.join("meta.json"), b"{}").unwrap();
+    let legacy = cass().args(["status", "--json"]).output().unwrap();
+    let legacy: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert_eq!(legacy["index"]["engine_incompatible"], true, "{legacy}");
+    assert_critical("legacy marker");
+    fs::rename(&index_path, test_home.path().join("retained-legacy-marker")).unwrap();
+    fs::rename(&retained, &index_path).unwrap();
 }
 
 #[test]

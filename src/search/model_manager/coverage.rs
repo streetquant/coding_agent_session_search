@@ -19,6 +19,21 @@ pub fn covered_semantic_record(
     data_dir: &Path,
     embedder_id: &str,
 ) -> Result<Option<(ArtifactRecord, SemanticCoverageCertificate)>, String> {
+    Ok(select_covered_semantic_record(data_dir, embedder_id)?
+        .map(|selected| (selected.record, selected.certificate)))
+}
+
+struct CoveredSemanticSelection {
+    record: ArtifactRecord,
+    certificate: SemanticCoverageCertificate,
+    declared_ann_path: Option<PathBuf>,
+    ann_declared_ready: bool,
+}
+
+fn select_covered_semantic_record(
+    data_dir: &Path,
+    embedder_id: &str,
+) -> Result<Option<CoveredSemanticSelection>, String> {
     let Some(manifest) = SemanticManifest::load(data_dir)
         .map_err(|error| format!("semantic coverage ledger: {error}"))?
     else {
@@ -42,7 +57,23 @@ pub fn covered_semantic_record(
     {
         return Err("semantic coverage uses an incompatible producer contract".to_owned());
     }
-    Ok(Some((record.clone(), certificate.clone())))
+    // The optional accelerator must come from the SAME ledger read and tier
+    // as the certified vector owner. Never rediscover a conventional filename.
+    // Its native graph/source binding is still admitted by SearchClient.
+    let ann = manifest
+        .hnsw
+        .as_ref()
+        .filter(|ann| ann.base_tier == record.tier && ann.embedder_id == embedder_id);
+    // Revocation prevents serving, but does not remove the declared entry.
+    // Diagnostics must retain presence without advertising native readiness.
+    let declared_ann_path = ann.and_then(|ann| semantic_sidecar_path(data_dir, &ann.index_path));
+    let ann_declared_ready = ann.is_some_and(|ann| ann.ready);
+    Ok(Some(CoveredSemanticSelection {
+        record: record.clone(),
+        certificate: certificate.clone(),
+        declared_ann_path,
+        ann_declared_ready,
+    }))
 }
 
 fn archive_snapshot(
@@ -87,6 +118,7 @@ fn authenticate_artifact(
     certificate: SemanticCoverageCertificate,
     dimension: usize,
     snapshot: SemanticCoverageSnapshot,
+    ann_path: Option<PathBuf>,
 ) -> anyhow::Result<SemanticIndexArtifact> {
     anyhow::ensure!(
         record.dimension == dimension,
@@ -115,8 +147,9 @@ fn authenticate_artifact(
     // The legacy reader opens by path. Fence that open with descriptor and
     // pathname witnesses, and retain the authenticated descriptor with it.
     ensure_same_file_metadata(&metadata, &std::fs::symlink_metadata(&path)?)?;
-    let artifact = open_validated_semantic_artifact(&path, None, &record.embedder_id, dimension)
-        .map_err(anyhow::Error::msg)?;
+    let artifact =
+        open_validated_semantic_artifact(&path, ann_path, &record.embedder_id, dimension)
+            .map_err(anyhow::Error::msg)?;
     ensure_same_file_metadata(&metadata, &file.metadata()?)?;
     ensure_same_file_metadata(&metadata, &std::fs::symlink_metadata(&path)?)?;
     require_no_wal()?;
@@ -166,9 +199,15 @@ pub(super) fn load_context(
     strict_read_only: bool,
     embedder: impl FnOnce() -> Result<Arc<dyn Embedder>, String>,
 ) -> Result<Option<SemanticContext>, String> {
-    let Some((record, certificate)) = covered_semantic_record(data_dir, embedder_id)? else {
+    let Some(selected) = select_covered_semantic_record(data_dir, embedder_id)? else {
         return Ok(None);
     };
+    let CoveredSemanticSelection {
+        record,
+        certificate,
+        declared_ann_path,
+        ann_declared_ready,
+    } = selected;
     let storage = if strict_read_only {
         FrankenStorage::open_strict_readonly(db_path)
     } else {
@@ -176,8 +215,22 @@ pub(super) fn load_context(
     }
     .map_err(|error| format!("semantic archive: {error}"))?;
     let snapshot = archive_snapshot(&storage, &certificate)?;
-    let artifact = authenticate_artifact(data_dir, &record, certificate, dimension, snapshot)
-        .map_err(|error| format!("semantic coverage admission: {error:#}"))?;
+    let ann_path = if ann_declared_ready {
+        declared_ann_path.filter(|path| {
+            crate::search::semantic_manifest::selection::optional_ann_path_is_safe(data_dir, path)
+        })
+    } else {
+        None
+    };
+    let artifact = authenticate_artifact(
+        data_dir,
+        &record,
+        certificate,
+        dimension,
+        snapshot,
+        ann_path,
+    )
+    .map_err(|error| format!("semantic coverage admission: {error:#}"))?;
     let filter_maps = SemanticFilterMaps::from_storage(&storage)
         .map_err(|error| format!("semantic filter maps: {error}"))?;
     Ok(Some(SemanticContext {
@@ -199,19 +252,31 @@ pub(super) fn probe(data_dir: &Path, embedder_id: &str, dimension: usize) -> Res
         certificate.mutation_seq,
         certificate.max_message_id,
     );
-    authenticate_artifact(data_dir, &record, certificate, dimension, snapshot)
+    authenticate_artifact(data_dir, &record, certificate, dimension, snapshot, None)
         .map_err(|error| format!("semantic coverage admission: {error:#}"))?;
     Ok(true)
+}
+
+pub(crate) struct CoveredSemanticObservation {
+    pub(crate) record: ArtifactRecord,
+    pub(crate) coverage: SemanticCoverageSnapshot,
+    pub(crate) ann_path: Option<PathBuf>,
 }
 
 pub(crate) fn observe_covered_semantic_artifact(
     data_dir: &Path,
     storage: &FrankenStorage,
     embedder_id: &str,
-) -> Result<Option<(ArtifactRecord, SemanticCoverageSnapshot)>, String> {
-    let Some((record, certificate)) = covered_semantic_record(data_dir, embedder_id)? else {
+) -> Result<Option<CoveredSemanticObservation>, String> {
+    let Some(selected) = select_covered_semantic_record(data_dir, embedder_id)? else {
         return Ok(None);
     };
+    let CoveredSemanticSelection {
+        record,
+        certificate,
+        declared_ann_path,
+        ..
+    } = selected;
     let snapshot = archive_snapshot(storage, &certificate)?;
     authenticate_artifact(
         data_dir,
@@ -219,7 +284,12 @@ pub(crate) fn observe_covered_semantic_artifact(
         certificate,
         record.dimension,
         snapshot.clone(),
+        None,
     )
     .map_err(|error| format!("semantic coverage admission: {error:#}"))?;
-    Ok(Some((record, snapshot)))
+    Ok(Some(CoveredSemanticObservation {
+        record,
+        coverage: snapshot,
+        ann_path: declared_ann_path,
+    }))
 }

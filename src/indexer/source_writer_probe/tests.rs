@@ -26,6 +26,7 @@ mod linux {
     // test directory is removed by these tests.
     struct Fixture {
         root: PathBuf,
+        proc_root: PathBuf,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -47,16 +48,48 @@ mod linux {
                 NEXT.fetch_add(1, Ordering::Relaxed),
             ));
             fs::create_dir(&path)?;
-            Ok(Self {
+            let proc_root = path.join("proc");
+            fs::create_dir(&proc_root)?;
+            let fixture = Self {
                 root: path,
+                proc_root,
                 _guard: guard,
-            })
+            };
+            fixture.include_process(std::process::id())?;
+            Ok(fixture)
         }
 
         fn source(&self, name: &str) -> io::Result<PathBuf> {
             let path = self.root.join(format!("{name}.jsonl"));
             fs::write(&path, b"{\"complete\":\"durable session row\"}\n")?;
             Ok(path)
+        }
+
+        fn include_process(&self, pid: u32) -> io::Result<()> {
+            std::os::unix::fs::symlink(format!("/proc/{pid}"), self.proc_root.join(pid.to_string()))
+        }
+
+        fn probe(&self) -> SourceWriterProbe {
+            // z6ycn: unrelated processes can turn opaque during every one of
+            // twenty retries on a busy non-root host. Give refresh scenarios
+            // a fixed inventory of owned processes, with real kernel fdinfo,
+            // mountinfo and stat reads. A successor child is explicitly added
+            // after capture; its descriptors are never supplied by a fixture.
+            let census = collect_writers_in(&self.proc_root, session_source, &HashMap::new());
+            assert!(
+                census.complete && census.visibility_gaps.is_empty(),
+                "owned procfs inventory must be fully inspectable: {:?}",
+                census.visibility_gaps
+            );
+            SourceWriterProbe {
+                state: Mutex::new(ProbeState {
+                    initial_visibility_gaps: census.visibility_gaps.clone(),
+                    census,
+                    ..ProbeState::default()
+                }),
+                is_session_source: Some(session_source),
+                proc_root: Some(self.proc_root.clone()),
+            }
         }
     }
 
@@ -78,79 +111,29 @@ mod linux {
         probe.state.lock().unwrap().refresh_count
     }
 
-    /// z6ycn: as a non-root user every process whose descriptors this user
-    /// cannot list is a visibility gap, and one that appears during a census
-    /// (an sshd session on a build worker, for example) blocks the refresh.
-    /// Keeping the positive is then the probe's intended answer. True only when
-    /// the census was otherwise complete, every owner stayed visible, and every
-    /// new gap belongs to some other process.
-    fn refresh_blocked_only_by_foreign_opacity(probe: &SourceWriterProbe) -> bool {
-        let state = probe.state.lock().unwrap();
-        state.last_refresh_block.as_ref().is_some_and(|block| {
-            block.complete
-                && block.owners_visible
-                && !block.new_gap_pids.is_empty()
-                && !block.new_gap_pids.contains(&std::process::id())
-        })
-    }
-
-    /// Query a source whose answer depends on a refresh. `None` means that
-    /// refresh was blocked only by foreign opacity, after asserting the
-    /// conservative answer; the caller retries its whole scenario.
-    fn query_after_refresh(probe: &SourceWriterProbe, identity: FileIdentity) -> Option<bool> {
-        let deferred = probe.should_defer(identity);
-        if refresh_blocked_only_by_foreign_opacity(probe) {
-            assert!(deferred, "a blocked refresh must keep the cached positive");
-            return None;
-        }
-        Some(deferred)
-    }
-
-    /// Run a live-procfs scenario with fresh fixtures until one attempt's
-    /// refreshes all kept an unchanged visibility scope (`Ok(true)`). Every
-    /// assertion still runs on that attempt; a host where no attempt succeeds
-    /// fails the test rather than skipping it.
-    fn with_foreign_opacity_retries(
-        mut scenario: impl FnMut() -> io::Result<bool>,
-    ) -> io::Result<()> {
-        const ATTEMPTS: usize = 20;
-        for _ in 0..ATTEMPTS {
-            if scenario()? {
-                return Ok(());
-            }
-        }
-        Err(io::Error::other(format!(
-            "all {ATTEMPTS} attempts had a refresh blocked by newly opaque foreign processes"
-        )))
-    }
-
     #[test]
     fn cached_writer_is_rechecked_after_the_descriptor_closes() -> io::Result<()> {
-        with_foreign_opacity_retries(|| {
-            let fixture = Fixture::new()?;
-            let path = fixture.source("closed")?;
-            let identity = file_identity(&path)?;
-            let contents = fs::read(&path)?;
-            let modified = fs::metadata(&path)?.modified()?;
-            let held = writer(&path)?;
-            let probe = SourceWriterProbe::capture(session_source);
-            assert!(
-                captured(&probe, identity),
-                "the old immutable set would defer this source"
-            );
-            drop(held);
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(
-                !deferred,
-                "closed writer must not remain active for the scan"
-            );
-            assert_eq!(refresh_count(&probe), 1);
-            assert_eq!(fs::read(&path)?, contents);
-            assert_eq!(fs::metadata(&path)?.modified()?, modified);
-            Ok(true)
-        })
+        let fixture = Fixture::new()?;
+        let path = fixture.source("closed")?;
+        let identity = file_identity(&path)?;
+        let contents = fs::read(&path)?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let held = writer(&path)?;
+        let probe = fixture.probe();
+        assert!(
+            captured(&probe, identity),
+            "the old immutable set would defer this source"
+        );
+        drop(held);
+        let deferred = probe.should_defer(identity);
+        assert!(
+            !deferred,
+            "closed writer must not remain active for the scan"
+        );
+        assert_eq!(refresh_count(&probe), 1);
+        assert_eq!(fs::read(&path)?, contents);
+        assert_eq!(fs::metadata(&path)?.modified()?, modified);
+        Ok(())
     }
 
     #[test]
@@ -179,44 +162,34 @@ mod linux {
         assert!(!probe.should_defer(identity));
         assert_eq!(refresh_count(&probe), 0);
 
-        with_foreign_opacity_retries(|| {
-            let held = writer(&path)?;
-            let probe = SourceWriterProbe::capture(session_source);
-            assert!(captured(&probe, identity));
-            drop(held);
-            let _successor_reader = File::open(&path)?;
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(!deferred, "a read-only successor is not writer evidence");
-            Ok(true)
-        })
+        let held = writer(&path)?;
+        let probe = fixture.probe();
+        assert!(captured(&probe, identity));
+        drop(held);
+        let _successor_reader = File::open(&path)?;
+        let deferred = probe.should_defer(identity);
+        assert!(!deferred, "a read-only successor is not writer evidence");
+        Ok(())
     }
 
     #[test]
     fn a_successor_descriptor_is_found_after_the_original_closes() -> io::Result<()> {
-        with_foreign_opacity_retries(|| {
-            let fixture = Fixture::new()?;
-            let path = fixture.source("successor")?;
-            let identity = file_identity(&path)?;
-            let held = writer(&path)?;
-            let probe = SourceWriterProbe::capture(session_source);
-            assert!(captured(&probe, identity));
-            // This distinct descriptor did not exist during the original census.
-            let successor = writer(&path)?;
-            drop(held);
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(deferred);
-            assert_eq!(refresh_count(&probe), 1);
-            drop(successor);
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(!deferred);
-            Ok(true)
-        })
+        let fixture = Fixture::new()?;
+        let path = fixture.source("successor")?;
+        let identity = file_identity(&path)?;
+        let held = writer(&path)?;
+        let probe = fixture.probe();
+        assert!(captured(&probe, identity));
+        // This distinct descriptor did not exist during the original census.
+        let successor = writer(&path)?;
+        drop(held);
+        let deferred = probe.should_defer(identity);
+        assert!(deferred);
+        assert_eq!(refresh_count(&probe), 1);
+        drop(successor);
+        let deferred = probe.should_defer(identity);
+        assert!(!deferred);
+        Ok(())
     }
 
     #[test]
@@ -233,27 +206,21 @@ mod linux {
         assert!(!captured(&initial, identity));
         drop(held_alias);
 
-        with_foreign_opacity_retries(|| {
-            let held = writer(&path)?;
-            let probe = SourceWriterProbe::capture(session_source);
-            assert!(captured(&probe, identity));
-            let successor = writer(&alias)?;
-            drop(held);
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(
-                deferred,
-                "a known positive inode remains writable through another suffix"
-            );
-            assert_eq!(refresh_count(&probe), 1);
-            drop(successor);
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(!deferred);
-            Ok(true)
-        })
+        let held = writer(&path)?;
+        let probe = fixture.probe();
+        assert!(captured(&probe, identity));
+        let successor = writer(&alias)?;
+        drop(held);
+        let deferred = probe.should_defer(identity);
+        assert!(
+            deferred,
+            "a known positive inode remains writable through another suffix"
+        );
+        assert_eq!(refresh_count(&probe), 1);
+        drop(successor);
+        let deferred = probe.should_defer(identity);
+        assert!(!deferred);
+        Ok(())
     }
 
     #[test]
@@ -419,6 +386,154 @@ mod linux {
                 "pos:\t0\nflags:\t02100000\nmnt_id:\t412\nino:\t987654321\n",
             )?;
             assert_eq!(witness.observe(identity), DescriptorState::Closed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_non_session_successors_preserve_only_known_writer_identities() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for filesystem in ["fuse.sshfs", "nfs4", "cifs"] {
+            let fixture = Fixture::new()?;
+            let process = remote_process(&fixture, filesystem)?;
+            let identity = (61, 987_654_321);
+            symlink(
+                fixture.root.join("unrelated-writer.data"),
+                process.join("fd/9"),
+            )?;
+            fs::write(
+                process.join("fdinfo/9"),
+                "flags:\t02100001\nmnt_id:\t412\nino:\t123\n",
+            )?;
+            let initial = collect_writers_in(&fixture.root, session_source, &HashMap::new());
+            assert_eq!(initial.writers.len(), 1);
+            assert!(initial.writers.contains_key(&identity));
+            assert!(initial.complete && initial.visibility_gaps.is_empty());
+            let probe = SourceWriterProbe {
+                state: Mutex::new(ProbeState {
+                    initial_visibility_gaps: initial.visibility_gaps.clone(),
+                    census: initial,
+                    ..ProbeState::default()
+                }),
+                is_session_source: Some(session_source),
+                proc_root: Some(fixture.root.clone()),
+            };
+
+            // The original descriptor becomes read-only while a new alias
+            // retains its writable inode. Neither dangling target can supply
+            // metadata: identity must come from the owner's procfs records.
+            fs::write(
+                process.join("fdinfo/7"),
+                "flags:\t02100000\nmnt_id:\t412\nino:\t987654321\n",
+            )?;
+            symlink(
+                fixture.root.join("writer-handle.data"),
+                process.join("fd/8"),
+            )?;
+            fs::write(
+                process.join("fdinfo/8"),
+                "flags:\t02100001\nmnt_id:\t412\nino:\t987654321\n",
+            )?;
+            assert!(
+                probe.should_defer(identity),
+                "{filesystem}: a remote alias must preserve the known writable inode"
+            );
+            assert_eq!(refresh_count(&probe), 1);
+            {
+                let state = probe.state.lock().unwrap();
+                assert_eq!(state.census.writers.len(), 1);
+                assert!(!state.census.writers.contains_key(&(61, 123)));
+                assert!(state.census.followed.is_empty());
+                assert!(!state.refresh_blocked);
+            }
+
+            // Reuse of the alias for a different inode must release the old
+            // positive despite other writable remote files remaining open.
+            fs::write(
+                process.join("fdinfo/8"),
+                "flags:\t02100001\nmnt_id:\t412\nino:\t987654322\n",
+            )?;
+            assert!(!probe.should_defer(identity));
+            assert_eq!(refresh_count(&probe), 2);
+            let state = probe.state.lock().unwrap();
+            assert!(state.census.writers.is_empty());
+            assert!(state.census.followed.is_empty());
+            assert!(!state.refresh_blocked);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_mount_aliases_cannot_clear_known_writers_but_non_file_handles_can() -> io::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+
+        for (name, flags, inode_field, uncertain) in [
+            ("unknown-writer.data", "02100001", "ino:\t987654321\n", true),
+            ("other-writer.data", "02100001", "ino:\t123\n", false),
+            ("unknown-inode.data", "02100001", "", true),
+            (
+                "unknown-reader.data",
+                "02100000",
+                "ino:\t987654321\n",
+                false,
+            ),
+            ("socket:[424242]", "02100002", "ino:\t987654321\n", false),
+            ("pipe:[424242]", "02100001", "ino:\t987654321\n", false),
+            (
+                "anon_inode:[eventfd]",
+                "02000002",
+                "ino:\t987654321\n",
+                false,
+            ),
+        ] {
+            let fixture = Fixture::new()?;
+            let process = remote_process(&fixture, "nfs4")?;
+            let identity = (61, 987_654_321);
+            let initial = collect_writers_in(&fixture.root, session_source, &HashMap::new());
+            assert!(initial.complete && initial.visibility_gaps.is_empty());
+            assert!(initial.writers.contains_key(&identity));
+            let owners = initial.visible_processes.clone();
+            fs::write(
+                process.join("fdinfo/7"),
+                "flags:\t02100000\nmnt_id:\t412\nino:\t987654321\n",
+            )?;
+            let target = if name.ends_with(".data") {
+                fixture.root.join(name)
+            } else {
+                PathBuf::from(name)
+            };
+            symlink(target, process.join("fd/8"))?;
+            fs::write(
+                process.join("fdinfo/8"),
+                format!("flags:\t{flags}\nmnt_id:\t999\n{inode_field}"),
+            )?;
+
+            let fresh = collect_writers_in(&fixture.root, session_source, &initial.writers);
+            assert!(fresh.complete);
+            assert_eq!(fresh.visible_processes, owners);
+            assert!(fresh.followed.is_empty());
+            assert_eq!(
+                fresh.visibility_gaps.len(),
+                usize::from(uncertain),
+                "{name}"
+            );
+            assert!(fresh.visibility_gaps.iter().all(|gap| {
+                gap.inspection == Inspection::Identity
+                    && gap.error_kind == io::ErrorKind::InvalidData
+            }));
+            let mut state = ProbeState {
+                census: initial,
+                ..ProbeState::default()
+            };
+            state.apply_refresh(fresh);
+            assert_eq!(
+                state.census.writers.contains_key(&identity),
+                uncertain,
+                "{name}"
+            );
+            assert_eq!(state.refresh_blocked, uncertain, "{name}");
         }
         Ok(())
     }
@@ -603,85 +718,78 @@ mod linux {
 
     #[test]
     fn a_new_process_writer_cannot_be_missed_when_the_cached_owner_closes() -> io::Result<()> {
-        with_foreign_opacity_retries(|| {
-            let fixture = Fixture::new()?;
-            let path = fixture.source("new-process")?;
-            let identity = file_identity(&path)?;
-            let held = writer(&path)?;
-            let probe = SourceWriterProbe::capture(session_source);
-            assert!(captured(&probe, identity));
-            let module = module_path!().split_once("::").unwrap().1;
-            let mut command = Command::new(std::env::current_exe()?);
-            command
-                .args([
-                    "--ignored",
-                    "--exact",
-                    &format!("{module}::writer_holder_child"),
-                ])
-                .env("CASS_WRITER_PROBE_CHILD_ROOT", &fixture.root)
-                .stdin(Stdio::from(held))
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit());
-            let mut child = ChildGuard(command.spawn()?);
-            drop(command);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !fixture.root.join("ready").try_exists()? {
-                assert!(
-                    child.0.try_wait()?.is_none(),
-                    "holder exited before readiness"
-                );
-                assert!(Instant::now() < deadline, "holder did not become ready");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let Some(deferred) = query_after_refresh(&probe, identity) else {
-                return Ok(false);
-            };
-            assert!(deferred, "successor lives in a new process");
-            assert_eq!(refresh_count(&probe), 1);
-            fs::write(fixture.root.join("release"), b"release")?;
-            assert!(child.0.wait()?.success());
-            // Disappearance cannot distinguish a departed owner from a PID hidden
-            // by procfs policy. Preserve the positive until a new filter capture.
-            assert!(probe.should_defer(identity));
-            assert_eq!(refresh_count(&probe), 2);
-            assert!(probe.should_defer(identity));
-            assert_eq!(refresh_count(&probe), 2);
-            assert!(!SourceWriterProbe::capture(session_source).should_defer(identity));
-            Ok(true)
-        })
+        let fixture = Fixture::new()?;
+        let path = fixture.source("new-process")?;
+        let identity = file_identity(&path)?;
+        let held = writer(&path)?;
+        let probe = fixture.probe();
+        assert!(captured(&probe, identity));
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                &format!("{module}::writer_holder_child"),
+            ])
+            .env("CASS_WRITER_PROBE_CHILD_ROOT", &fixture.root)
+            .stdin(Stdio::from(held))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let mut child = ChildGuard(command.spawn()?);
+        drop(command);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fixture.root.join("ready").try_exists()? {
+            assert!(
+                child.0.try_wait()?.is_none(),
+                "holder exited before readiness"
+            );
+            assert!(Instant::now() < deadline, "holder did not become ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fixture.include_process(child.0.id())?;
+        let deferred = probe.should_defer(identity);
+        assert!(deferred, "successor lives in a new process");
+        assert_eq!(refresh_count(&probe), 1);
+        fs::write(fixture.root.join("release"), b"release")?;
+        assert!(child.0.wait()?.success());
+        // Disappearance cannot distinguish a departed owner from a PID hidden
+        // by procfs policy. Preserve the positive until a new filter capture.
+        assert!(probe.should_defer(identity));
+        assert_eq!(refresh_count(&probe), 2);
+        assert!(probe.should_defer(identity));
+        assert_eq!(refresh_count(&probe), 2);
+        assert!(!SourceWriterProbe::capture(session_source).should_defer(identity));
+        Ok(())
     }
 
     #[test]
     fn one_refresh_clears_twenty_already_closed_positive_sources() -> io::Result<()> {
-        with_foreign_opacity_retries(|| {
-            let fixture = Fixture::new()?;
-            let mut writers = Vec::new();
-            let mut identities = Vec::new();
-            for index in 0..20 {
-                let path = fixture.source(&format!("source-{index}"))?;
-                identities.push(file_identity(&path)?);
-                writers.push(writer(&path)?);
-            }
-            let probe = SourceWriterProbe::capture(session_source);
-            assert!(
-                identities
-                    .iter()
-                    .all(|&identity| captured(&probe, identity))
-            );
-            drop(writers);
-            for identity in identities {
-                let Some(deferred) = query_after_refresh(&probe, identity) else {
-                    return Ok(false);
-                };
-                assert!(!deferred);
-            }
-            assert_eq!(
-                refresh_count(&probe),
-                1,
-                "one shared census covers all closed sources"
-            );
-            Ok(true)
-        })
+        let fixture = Fixture::new()?;
+        let mut writers = Vec::new();
+        let mut identities = Vec::new();
+        for index in 0..20 {
+            let path = fixture.source(&format!("source-{index}"))?;
+            identities.push(file_identity(&path)?);
+            writers.push(writer(&path)?);
+        }
+        let probe = fixture.probe();
+        assert!(
+            identities
+                .iter()
+                .all(|&identity| captured(&probe, identity))
+        );
+        drop(writers);
+        for identity in identities {
+            let deferred = probe.should_defer(identity);
+            assert!(!deferred);
+        }
+        assert_eq!(
+            refresh_count(&probe),
+            1,
+            "one shared census covers all closed sources"
+        );
+        Ok(())
     }
 
     #[test]
@@ -793,6 +901,12 @@ mod linux {
             });
             assert!(state.refresh_blocked);
             assert!(state.census.writers.contains_key(&identity));
+            drop(state);
+            assert!(
+                probe.should_defer(identity),
+                "a blocked refresh must keep the cached positive"
+            );
+            assert_eq!(refresh_count(&probe), 0);
         }
         Ok(())
     }
