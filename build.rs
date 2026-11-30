@@ -200,9 +200,10 @@ const CONTRACTS: &[DependencyContract] = &[
         // message identity without taking unrelated newer connector changes.
         // GH#553 adds bounded complete-record recovery after torn JSONL prefixes.
         // GH#560 adds host-approved inactive-tail recovery to the primary Codex parser.
+        // GH#573 adds native ZCode SQLite sessions on the same runtime family.
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "830d9720d71372a2002a42d10431f2d75a0b16d0",
+        expected_rev: "a0dd013a8c1e374d6a80949637e5e51cbb45550b",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.
@@ -223,6 +224,7 @@ const CONTRACTS: &[DependencyContract] = &[
             "pi-durable",
             "pi-sqlite",
             "shelley",
+            "zcode",
         ],
         expected_default_features: None,
         repo_rel: "../franken_agent_detection",
@@ -375,15 +377,14 @@ const CONTRACTS: &[DependencyContract] = &[
         dep_key: "toon",
         crate_package_name: "tru",
         manifest_package_field: Some("tru"),
-        // GH#416: registry pin. crates.io 0.2.4 differs from the previously
-        // pinned git rev d7185c78 by exactly one TEST assertion line
-        // (src/decode/event_builder.rs); production sources are
-        // byte-identical (verified by tree diff, not the version field).
+        // GH#416: registry pin. 0.3.0 splits the crate into `lib`, `serde`
+        // and `cli` features; CASS needs only the serde_json conversions, so
+        // the CLI (clap) and the former vergen-gix build graph stay out.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.2.4",
-        expected_features: &[],
-        expected_default_features: None,
+        expected_version: "0.3.0",
+        expected_features: &["serde"],
+        expected_default_features: Some(false),
         repo_rel: "../toon_rust",
         manifest_rel: "Cargo.toml",
         patch_url: None,

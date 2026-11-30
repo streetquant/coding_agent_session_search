@@ -3,6 +3,7 @@ use super::sqlite_artifact_paths;
 use super::{
     sqlite_content_artifact_paths, sqlite_fixed_artifact_paths, sqlite_runtime_artifact_paths,
 };
+use crate::export::is_skill_injection;
 use crate::franken_sync::compat::{ConnectionExt, ParamValue, RowExt, Transaction, TransactionExt};
 use crate::franken_sync::{Connection, Row as FrankenRow, params};
 use crate::pages::profiles::ShareProfile;
@@ -67,14 +68,6 @@ pub struct ExportStats {
     pub messages_processed: usize,
 }
 
-type SnippetExportRow = (
-    Option<String>,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
-    String,
-);
-
 impl ExportEngine {
     pub fn new(source_db_path: &Path, output_path: &Path, filter: ExportFilter) -> Self {
         Self {
@@ -107,6 +100,12 @@ impl ExportEngine {
         self
     }
 
+    fn omits_injections(&self) -> bool {
+        self.share
+            .as_ref()
+            .is_some_and(|share| share.profile.omits_injections())
+    }
+
     fn share_redact<'a>(
         &self,
         value: &'a str,
@@ -116,6 +115,10 @@ impl ExportEngine {
         let Some(share) = &self.share else {
             return std::borrow::Cow::Borrowed(value);
         };
+        if share.profile.omits_injections() && is_skill_injection(value) {
+            *counts.entry("injected_text").or_default() += 1;
+            return std::borrow::Cow::Owned("[Injected content omitted]".to_string());
+        }
         let redacted = if workspace {
             share.engine.redact_workspace(value)
         } else {
@@ -130,20 +133,18 @@ impl ExportEngine {
         std::borrow::Cow::Owned(redacted.output)
     }
 
-    /// Redact the string values of a JSON document, keeping it valid JSON;
-    /// text that does not parse is redacted as plain text.
-    fn share_redact_json(&self, value: &str, counts: &mut RedactionCounts) -> String {
+    /// Apply the profile to JSON keys and string values. Keep clean JSON
+    /// byte-for-byte and retain all members when private keys redact alike.
+    fn share_redact_json(&self, value: &str, counts: &mut RedactionCounts) -> Result<String> {
         if self.share.is_none() {
-            return value.to_string();
+            return Ok(value.to_string());
         }
         fn walk(engine: &ExportEngine, node: &mut Value, counts: &mut RedactionCounts) {
             match node {
                 Value::String(text) => {
-                    let redacted = match engine.share_redact(text, false, counts) {
-                        std::borrow::Cow::Owned(redacted) => Some(redacted),
-                        std::borrow::Cow::Borrowed(_) => None,
-                    };
-                    if let Some(redacted) = redacted {
+                    if let std::borrow::Cow::Owned(redacted) =
+                        engine.share_redact(text, false, counts)
+                    {
                         *text = redacted;
                     }
                 }
@@ -153,8 +154,23 @@ impl ExportEngine {
                     }
                 }
                 Value::Object(map) => {
-                    for item in map.values_mut() {
+                    let mut renames = Vec::new();
+                    for (key, item) in map.iter_mut() {
                         walk(engine, item, counts);
+                        if let std::borrow::Cow::Owned(new_key) =
+                            engine.share_redact(key, false, counts)
+                            && new_key != *key
+                        {
+                            renames.push((key.clone(), new_key));
+                        }
+                    }
+                    let mut suffixes = std::collections::HashMap::new();
+                    for (key, new_key) in renames {
+                        if let Some(item) = map.remove(&key) {
+                            crate::indexer::redact_secrets::insert_redacted_json_entry(
+                                map, &mut suffixes, new_key, item,
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -162,15 +178,31 @@ impl ExportEngine {
         }
         match serde_json::from_str::<Value>(value) {
             Ok(mut document) => {
+                // Value keeps only the last duplicate. Returning the original
+                // bytes after inspecting that value can disclose an earlier one.
+                if crate::indexer::redact_secrets::json_has_duplicate_keys(value)? {
+                    bail!("ambiguous JSON with duplicate keys in Pages share metadata");
+                }
+                // A private value can be a sibling of a structured hook marker.
+                if self.omits_injections()
+                    && (is_skill_injection(value) || super::is_injected_json(&document))
+                {
+                    *counts.entry("injected_metadata").or_default() += 1;
+                    return Ok("null".to_string());
+                }
                 let before: u64 = counts.values().sum();
                 walk(self, &mut document, counts);
                 if counts.values().sum::<u64>() == before {
-                    value.to_string()
+                    Ok(value.to_string())
                 } else {
-                    document.to_string()
+                    Ok(document.to_string())
                 }
             }
-            Err(_) => self.share_redact(value, false, counts).into_owned(),
+            Err(_) if self.omits_injections() && is_skill_injection(value) => {
+                *counts.entry("injected_metadata").or_default() += 1;
+                Ok("null".to_string())
+            }
+            Err(_) => Ok(self.share_redact(value, false, counts).into_owned()),
         }
     }
 
@@ -284,6 +316,9 @@ impl ExportEngine {
             };
 
             let export_result = (|| -> Result<(usize, usize)> {
+                let conversation_cols = table_columns_in_transaction(&src_tx, "conversations")?;
+                let conversation_metadata =
+                    metadata_projection(&conversation_cols, "c", "metadata_json", "metadata_bin");
                 let message_cols = table_columns_in_transaction(&src_tx, "messages")?;
                 let has_snippets_table = table_exists_in_transaction(&src_tx, "snippets")?;
                 let msg_query = build_message_export_query(&message_cols);
@@ -415,78 +450,81 @@ impl ExportEngine {
                     params.push(ParamValue::from(until.timestamp_millis()));
                 }
 
-                let query = format!(
-                    "SELECT c.id, COALESCE(a.slug, 'unknown') as agent, w.path as workspace, c.title, c.source_path, c.started_at, c.ended_at,
-             (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count,
-             c.metadata_json
-             {from_where}
-             ORDER BY c.id"
-                );
-
-                // Execute Main Query - collect all conversation rows
-                type ConversationExportRow = (
-                    i64,
-                    String,
-                    Option<String>,
-                    Option<String>,
-                    String,
-                    Option<i64>,
-                    Option<i64>,
-                    i64,
-                    Option<String>,
-                );
-                let mut conv_rows: Vec<ConversationExportRow> =
-                    src_tx.query_map_collect(&query, &params, |row: &FrankenRow| {
-                        Ok((
-                            row.get_typed::<i64>(0)?,
-                            row.get_typed::<String>(1)?,
-                            row.get_typed::<Option<String>>(2)?,
-                            row.get_typed::<Option<String>>(3)?,
-                            row.get_typed::<String>(4)?,
-                            row.get_typed::<Option<i64>>(5)?,
-                            row.get_typed::<Option<i64>>(6)?,
-                            row.get_typed::<i64>(7)?,
-                            row.get_typed::<Option<String>>(8)?,
-                        ))
+                let running = running.as_deref();
+                ensure_export_running(running)?;
+                let total_convs = if self.exclusions.has_exclusions() {
+                    // Regex title exclusions are evaluated by Rust. Count using
+                    // just the review fields, in the same source transaction.
+                    let count_query = ExportPageQuery::new(
+                        &format!("SELECT c.id, w.path, c.title {from_where}"),
+                        &[("c.id", 0)],
+                    );
+                    let mut count = 0;
+                    count_query.visit(&src_tx, &params, running, |row| {
+                        let id = row.get_typed::<i64>(0)?;
+                        let workspace = row.get_typed::<Option<String>>(1)?;
+                        let title = row.get_typed::<Option<String>>(2)?;
+                        if !self.exclusions.should_exclude(
+                            workspace.as_deref(),
+                            id,
+                            title.as_deref().unwrap_or(""),
+                        ) {
+                            count += 1;
+                        }
+                        Ok(())
                     })?;
-                conv_rows.retain(|(id, _, workspace, title, _, _, _, _, _)| {
-                    !self.exclusions.should_exclude(
-                        workspace.as_deref(),
-                        *id,
-                        title.as_deref().unwrap_or(""),
-                    )
-                });
-                let total_convs = conv_rows.len();
+                    count
+                } else {
+                    let count: i64 = src_tx.query_row_map(
+                        &format!("SELECT COUNT(*) {from_where}"),
+                        &params,
+                        |row| row.get_typed(0),
+                    )?;
+                    usize::try_from(count).context("invalid Pages conversation count")?
+                };
 
+                let conversations = ExportPageQuery::new(
+                    &format!(
+                        "SELECT c.id, COALESCE(a.slug, 'unknown'), w.path, c.title, c.source_path,
+                                c.started_at, c.ended_at,
+                                {conversation_metadata} {from_where}"
+                    ),
+                    &[("c.id", 0)],
+                );
+                let snippets = ExportPageQuery::new(
+                    "SELECT rowid, file_path, start_line, end_line, language, snippet_text
+                     FROM snippets WHERE message_id = ?1",
+                    &[("rowid", 0)],
+                );
                 let mut processed = 0;
                 let mut msg_processed = 0;
                 let mut redactions = RedactionCounts::new();
 
-                for (
-                    id,
-                    agent,
-                    workspace,
-                    title,
-                    source_path,
-                    started_at,
-                    ended_at,
-                    message_count,
-                    metadata_json,
-                ) in &conv_rows
-                {
-                    if let Some(r) = &running
-                        && !r.load(Ordering::Relaxed)
-                    {
-                        return Err(anyhow::anyhow!("Export cancelled"));
+                conversations.visit(&src_tx, &params, running, |row| {
+                    let id = row.get_typed::<i64>(0)?;
+                    let workspace = row.get_typed::<Option<String>>(2)?;
+                    let title = row.get_typed::<Option<String>>(3)?;
+                    if self.exclusions.should_exclude(
+                        workspace.as_deref(),
+                        id,
+                        title.as_deref().unwrap_or(""),
+                    ) {
+                        return Ok(());
                     }
+                    let agent = row.get_typed::<String>(1)?;
+                    let source_path = row.get_typed::<String>(4)?;
+                    let started_at = row.get_typed::<Option<i64>>(5)?;
+                    let ended_at = row.get_typed::<Option<i64>>(6)?;
+                    let metadata_json = row.get_typed::<Option<String>>(7)?;
+                    let metadata_bin = row.get_typed::<Option<Vec<u8>>>(8)?;
 
                     // Transform Path
-                    let transformed_path = self.transform_path(source_path, workspace);
+                    let transformed_path = self.transform_path(&source_path, &workspace);
                     // 019i2: the workspace is a path too. Under the
                     // obfuscating modes (hash/basename) it must not survive
                     // verbatim — a "hidden metadata" bundle previously kept
                     // every exact local workspace path here.
-                    let transformed_workspace = self.transform_workspace(workspace);
+                    let transformed_workspace = self.transform_workspace(&workspace);
                     // 2l1b0.60: the share profile applies after the path
                     // policy, to every text the bundle carries.
                     let shared_workspace = transformed_workspace
@@ -495,83 +533,78 @@ impl ExportEngine {
                     let shared_path = self
                         .share_redact(&transformed_path, false, &mut redactions)
                         .into_owned();
-                    let shared_title = title.as_deref().map(|value| {
-                        self.share_redact(value, false, &mut redactions)
-                            .into_owned()
-                    });
-                    let shared_metadata = metadata_json
-                        .as_deref()
-                        .map(|value| self.share_redact_json(value, &mut redactions));
-
+                    // Defer title and metadata until all messages have been inspected.
+                    // Even a later UPDATE can leave old text in SQLite free space.
                     tx.execute_compat(
-                    "INSERT INTO conversations (id, agent, workspace, title, source_path, started_at, ended_at, message_count, metadata_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        *id,
-                        agent.as_str(),
-                        shared_workspace.as_deref(),
-                        shared_title.as_deref(),
-                        shared_path.as_str(),
-                        *started_at,
-                        *ended_at,
-                        *message_count,
-                        shared_metadata.as_deref()
-                    ],
-                )?;
-
-                    // Fetch messages for this conversation
-                    let msg_rows: Vec<MessageExportRow> = src_tx.query_map_collect(
-                        &msg_query,
-                        crate::franken_sync::params![*id],
-                        |row: &FrankenRow| {
-                            Ok((
-                                row.get_typed::<i64>(0)?,
-                                row.get_typed::<String>(1)?,
-                                row.get_typed::<String>(2)?,
-                                row.get_typed::<Option<i64>>(3)?,
-                                row.get_typed::<i64>(4)?,
-                                row.get_typed::<Option<i64>>(5)?,
-                                row.get_typed::<Option<String>>(6)?,
-                                row.get_typed::<Option<String>>(7)?,
-                                row.get_typed::<Option<String>>(8)?,
-                            ))
-                        },
+                        "INSERT INTO conversations (id, agent, workspace, source_path, started_at, ended_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            id,
+                            self.share_redact(&agent, false, &mut redactions).as_ref(),
+                            shared_workspace.as_deref(),
+                            shared_path.as_str(),
+                            started_at,
+                            ended_at
+                        ],
                     )?;
+                    let omit_injections = self.omits_injections();
+                    let mut omitted_records = false;
+                    let mut message_count = 0_i64;
 
-                    for (
-                        source_message_id,
-                        role,
-                        content,
-                        created_at,
-                        idx,
-                        updated_at,
-                        model,
-                        attachment_refs,
-                        extra_json,
-                    ) in &msg_rows
-                    {
-                        let resolved_model = normalize_optional_text(model.clone())
-                            .or_else(|| derive_message_model(extra_json.as_deref()));
+                    msg_query.visit(&src_tx, params![id], running, |row| {
+                        let source_message_id = row.get_typed::<i64>(0)?;
+                        let role = row.get_typed::<String>(1)?;
+                        let content = row.get_typed::<String>(2)?;
+                        let created_at = row.get_typed::<Option<i64>>(3)?;
+                        let idx = row.get_typed::<i64>(4)?;
+                        let updated_at = row.get_typed::<Option<i64>>(5)?;
+                        let model = row.get_typed::<Option<String>>(6)?;
+                        let attachment_refs = row.get_typed::<Option<String>>(7)?;
+                        let extra_json = row.get_typed::<Option<String>>(8)?;
+                        let extra_bin = row.get_typed::<Option<Vec<u8>>>(9)?;
+                        let extra = super::decode_metadata_blob(
+                            extra_bin.as_deref(),
+                            "messages.extra_bin",
+                            source_message_id,
+                        )?
+                        .or_else(|| serde_json::from_str(extra_json.as_deref()?).ok());
+                        // Normalized rows can carry a marker only in their provider
+                        // envelope. Exclude the row before deriving any projections.
+                        if omit_injections
+                            && (is_skill_injection(&content)
+                                || extra_json.as_deref().is_some_and(is_skill_injection)
+                                || extra.as_ref().is_some_and(super::is_injected_json))
+                        {
+                            omitted_records = true;
+                            *redactions.entry("injected_message").or_default() += 1;
+                            return Ok(());
+                        }
+                        let resolved_model = normalize_optional_text(model)
+                            .or_else(|| derive_message_model(extra.as_ref()?))
+                            .map(|value| {
+                                self.share_redact(&value, false, &mut redactions).into_owned()
+                            });
                         let resolved_attachment_refs =
-                            normalize_optional_text(attachment_refs.clone())
-                                .or_else(|| derive_attachment_refs(extra_json.as_deref()))
-                                .map(|refs| self.share_redact_json(&refs, &mut redactions));
+                            normalize_optional_text(attachment_refs)
+                                .or_else(|| derive_attachment_refs(extra.as_ref()?))
+                                .map(|refs| self.share_redact_json(&refs, &mut redactions))
+                                .transpose()?;
                         // The search indexes are built from the same redacted
                         // text, so the bundle's FTS cannot find what the
                         // message body no longer shows.
-                        let content = self.share_redact(content, false, &mut redactions);
+                        let content = self.share_redact(&content, false, &mut redactions);
 
                         tx.execute_compat(
                             "INSERT INTO messages (id, conversation_id, idx, role, content, created_at, updated_at, model, attachment_refs)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
-                                *source_message_id,
-                                *id,
-                                *idx,
-                                role.as_str(),
+                                source_message_id,
+                                id,
+                                idx,
+                                self.share_redact(&role, false, &mut redactions).as_ref(),
                                 &*content,
-                                *created_at,
-                                *updated_at,
+                                created_at,
+                                updated_at,
                                 resolved_model.as_deref(),
                                 resolved_attachment_refs.as_deref()
                             ],
@@ -580,54 +613,91 @@ impl ExportEngine {
                         // Populate FTS
                         tx.execute_compat(
                             "INSERT INTO messages_fts (rowid, content) VALUES (?1, ?2)",
-                            params![*source_message_id, &*content],
+                            params![source_message_id, &*content],
                         )?;
                         tx.execute_compat(
                             "INSERT INTO messages_code_fts (rowid, content) VALUES (?1, ?2)",
-                            params![*source_message_id, &*content],
+                            params![source_message_id, &*content],
                         )?;
 
-                        // 5. Migrate Snippets for this message (bd-4x92)
-                        let snip_rows: Vec<SnippetExportRow> = if has_snippets_table {
-                            src_tx.query_map_collect(
-                                "SELECT file_path, start_line, end_line, language, snippet_text FROM snippets WHERE message_id = ?1",
-                                params![*source_message_id],
-                                |row: &FrankenRow| {
-                                    Ok((
-                                        row.get_typed::<Option<String>>(0)?,
-                                        row.get_typed::<Option<i64>>(1)?,
-                                        row.get_typed::<Option<i64>>(2)?,
-                                        row.get_typed::<Option<String>>(3)?,
-                                        row.get_typed::<String>(4)?,
-                                    ))
-                                },
-                            )?
-                        } else {
-                            Vec::new()
-                        };
-
-                        for (fpath, start, end, lang, stext) in snip_rows {
-                            // 019i2: snippet file paths follow the same path
-                            // policy as source paths (relative strips the
-                            // workspace; hash/basename obfuscate).
-                            let fpath = fpath.as_deref().map(|path| {
-                                let path = self.transform_path(path, workspace);
-                                self.share_redact(&path, false, &mut redactions)
-                                    .into_owned()
-                            });
-                            let stext = self.share_redact(&stext, false, &mut redactions);
-                            tx.execute_compat(
-                                "INSERT INTO snippets (message_id, file_path, start_line, end_line, language, snippet_text)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                params![*source_message_id, fpath, start, end, lang, &*stext],
-                            )?;
+                        if has_snippets_table {
+                            snippets.visit(&src_tx, params![source_message_id], running, |row| {
+                                let fpath = row.get_typed::<Option<String>>(1)?;
+                                let start = row.get_typed::<Option<i64>>(2)?;
+                                let end = row.get_typed::<Option<i64>>(3)?;
+                                let lang = row.get_typed::<Option<String>>(4)?;
+                                let stext = row.get_typed::<String>(5)?;
+                                // 019i2: snippet file paths follow the same path
+                                // policy as source paths (relative strips the
+                                // workspace; hash/basename obfuscate).
+                                let fpath = fpath.as_deref().map(|path| {
+                                    let path = self.transform_path(path, &workspace);
+                                    self.share_redact(&path, false, &mut redactions)
+                                        .into_owned()
+                                });
+                                let lang = lang.as_deref().map(|value| {
+                                    self.share_redact(value, false, &mut redactions).into_owned()
+                                });
+                                let stext = self.share_redact(&stext, false, &mut redactions);
+                                tx.execute_compat(
+                                    "INSERT INTO snippets (message_id, file_path, start_line, end_line, language, snippet_text)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    params![source_message_id, fpath, start, end, lang, &*stext],
+                                )?;
+                                Ok(())
+                            })?;
                         }
 
+                        message_count += 1;
                         msg_processed += 1;
-                    }
+                        Ok(())
+                    })?;
 
+                    // Provider titles and summaries can quote an omitted message
+                    // without its identifying marker. Never stage those bytes.
+                    let canonical = super::decode_metadata_blob(
+                        metadata_bin.as_deref(),
+                        "conversations.metadata_bin",
+                        id,
+                    )?;
+                    let (shared_title, shared_metadata) = if omitted_records {
+                        (None, None)
+                    } else {
+                        let shared_title = title.as_deref().map(|value| {
+                            self.share_redact(value, false, &mut redactions).into_owned()
+                        });
+                        let canonical = canonical.map(|value| value.to_string());
+                        let shared_metadata = canonical.as_deref().or(metadata_json.as_deref())
+                            .map(|value| self.share_redact_json(value, &mut redactions))
+                            .transpose()?;
+                        (shared_title, shared_metadata)
+                    };
+                    tx.execute_compat(
+                        "UPDATE conversations SET title = ?1, metadata_json = ?2, message_count = ?3 WHERE id = ?4",
+                        params![shared_title.as_deref(), shared_metadata.as_deref(), message_count, id],
+                    )?;
                     processed += 1;
                     progress(processed, total_convs);
+                    Ok(())
+                })?;
+
+                // Build once after bulk insertion. INTEGER PRIMARY KEY aliases rowid,
+                // the final key in each ordinary SQLite index: equal idx values
+                // sort by id, and a reverse time scan breaks ties by id DESC.
+                for ddl in [
+                    "CREATE INDEX messages_conversation_order ON messages(conversation_id, idx)",
+                    "CREATE INDEX conversations_recent ON conversations(started_at)",
+                    "CREATE INDEX conversations_agent_recent ON conversations(agent, started_at)",
+                    "CREATE INDEX conversations_workspace_recent ON conversations(workspace, started_at)",
+                ] {
+                    if running
+                        .as_ref()
+                        .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+                    {
+                        bail!("Export cancelled");
+                    }
+                    tx.execute(ddl)
+                        .with_context(|| format!("Failed to build Pages viewer index: {ddl}"))?;
                 }
 
                 // Metadata
@@ -702,6 +772,7 @@ impl ExportEngine {
                 }
             };
 
+            ensure_export_running(running.as_deref())?;
             let candidate_path = temp_output_path.to_string_lossy();
             dest.execute_compat("VACUUM INTO ?1;", params![candidate_path.as_ref()])
                 .context("Failed to materialize self-contained Pages export candidate")?;
@@ -723,6 +794,7 @@ impl ExportEngine {
             reject_existing_sqlite_sidecars(&temp_output_path, "verified staged database")
                 .context("Staged Pages export verifier left an unbound SQLite sidecar")?;
 
+            ensure_export_running(running.as_deref())?;
             replace_file_from_temp(
                 &temp_output_path,
                 &output_path,
@@ -965,17 +1037,73 @@ fn existing_regular_files_share_identity(first: &Path, second: &Path) -> Result<
     Ok(first_identity.is_some() && first_identity == second_identity)
 }
 
-type MessageExportRow = (
-    i64,
-    String,
-    String,
-    Option<i64>,
-    i64,
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+// The source is held at one read snapshot. Page by stable integer order
+// keys so large metadata, message bodies and snippets do not accumulate for
+// the whole archive or transcript. One large row may still dominate memory.
+const EXPORT_PAGE_ROWS: usize = 32;
+
+fn ensure_export_running(running: Option<&AtomicBool>) -> Result<()> {
+    if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+        bail!("Export cancelled");
+    }
+    Ok(())
+}
+
+struct ExportPageQuery {
+    first: String,
+    next: String,
+    cursor_columns: Vec<usize>,
+}
+
+impl ExportPageQuery {
+    fn new(select: &str, keys: &[(&str, usize)]) -> Self {
+        let order = keys
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let seek = if keys.len() == 1 {
+            format!("{order} > ?")
+        } else {
+            let placeholders = vec!["?"; keys.len()].join(", ");
+            format!("({order}) > ({placeholders})")
+        };
+        let suffix = format!("ORDER BY {order} LIMIT {EXPORT_PAGE_ROWS}");
+        Self {
+            first: format!("{select} {suffix}"),
+            next: format!("{select} AND {seek} {suffix}"),
+            cursor_columns: keys.iter().map(|(_, position)| *position).collect(),
+        }
+    }
+
+    fn visit(
+        &self,
+        source: &Transaction<'_>,
+        params: &[ParamValue],
+        running: Option<&AtomicBool>,
+        mut visit: impl FnMut(&FrankenRow) -> Result<()>,
+    ) -> Result<()> {
+        let mut sql = &self.first;
+        let mut page_params = params.to_vec();
+        loop {
+            ensure_export_running(running)?;
+            let rows = source.query_params(sql, &page_params)?;
+            for row in &rows {
+                ensure_export_running(running)?;
+                visit(row)?;
+            }
+            if rows.len() < EXPORT_PAGE_ROWS {
+                return Ok(());
+            }
+            let last = &rows[rows.len() - 1];
+            page_params.truncate(params.len());
+            for &column in &self.cursor_columns {
+                page_params.push(ParamValue::from(last.get_typed::<i64>(column)?));
+            }
+            sql = &self.next;
+        }
+    }
+}
 
 fn table_columns_in_transaction(conn: &Transaction<'_>, table_name: &str) -> Result<Vec<String>> {
     let pragma = format!("PRAGMA table_info({table_name})");
@@ -998,33 +1126,43 @@ fn table_exists_in_transaction(conn: &Transaction<'_>, table_name: &str) -> Resu
         .with_context(|| format!("Failed to inspect source table {table_name}"))
 }
 
-fn build_message_export_query(columns: &[String]) -> String {
-    let has_updated_at = columns.iter().any(|col| col == "updated_at");
-    let has_model = columns.iter().any(|col| col == "model");
-    let has_attachment_refs = columns.iter().any(|col| col == "attachment_refs");
-    let has_extra_json = columns.iter().any(|col| col == "extra_json");
+fn optional_column<'a>(columns: &[String], name: &'a str) -> &'a str {
+    if columns.iter().any(|column| column == name) {
+        name
+    } else {
+        "NULL"
+    }
+}
 
-    format!(
-        "SELECT id, role, content, created_at, idx, {}, {}, {}, {}
-         FROM messages
-         WHERE conversation_id = ?1
-         ORDER BY idx ASC",
-        if has_updated_at {
-            "updated_at"
-        } else {
-            "NULL AS updated_at"
-        },
-        if has_model { "model" } else { "NULL AS model" },
-        if has_attachment_refs {
-            "attachment_refs"
-        } else {
-            "NULL AS attachment_refs"
-        },
-        if has_extra_json {
-            "extra_json"
-        } else {
-            "NULL AS extra_json"
-        }
+/// Select only the authoritative representation. A populated binary column
+/// must supersede even a stale or unreadable legacy shadow.
+fn metadata_projection(columns: &[String], table: &str, json: &str, binary: &str) -> String {
+    let legacy = if columns.iter().any(|column| column == json) {
+        format!("{table}.{json}")
+    } else {
+        String::from("NULL")
+    };
+    if columns.iter().any(|column| column == binary) {
+        format!(
+            "CASE WHEN length({table}.{binary}) > 0 THEN NULL ELSE {legacy} END, {table}.{binary}"
+        )
+    } else {
+        format!("{legacy}, NULL")
+    }
+}
+
+fn build_message_export_query(columns: &[String]) -> ExportPageQuery {
+    let updated_at = optional_column(columns, "updated_at");
+    let model = optional_column(columns, "model");
+    let attachment_refs = optional_column(columns, "attachment_refs");
+    let extra = metadata_projection(columns, "messages", "extra_json", "extra_bin");
+    ExportPageQuery::new(
+        &format!(
+            "SELECT id, role, content, created_at, idx, {updated_at}, {model},
+                    {attachment_refs}, {extra}
+             FROM messages WHERE conversation_id = ?1"
+        ),
+        &[("idx", 4), ("id", 0)],
     )
 }
 
@@ -1039,9 +1177,7 @@ fn normalize_optional_text(value: Option<String>) -> Option<String> {
     })
 }
 
-fn derive_message_model(extra_json: Option<&str>) -> Option<String> {
-    let value: Value = serde_json::from_str(extra_json?).ok()?;
-
+fn derive_message_model(value: &Value) -> Option<String> {
     [
         value.pointer("/model"),
         value.pointer("/cass/model"),
@@ -1058,9 +1194,7 @@ fn derive_message_model(extra_json: Option<&str>) -> Option<String> {
     .map(ToOwned::to_owned)
 }
 
-fn derive_attachment_refs(extra_json: Option<&str>) -> Option<String> {
-    let value: Value = serde_json::from_str(extra_json?).ok()?;
-
+fn derive_attachment_refs(value: &Value) -> Option<String> {
     [
         value.pointer("/attachment_refs"),
         value.pointer("/attachments"),

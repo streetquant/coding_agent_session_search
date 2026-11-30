@@ -1418,6 +1418,7 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
         .assert()
         .success();
     let mut cmd = isolated_cass_cmd(home);
+    cmd.env("CASS_SEMANTIC_EMBEDDER", "hash");
     cmd.args([command, "auth", "--json", "--data-dir"]);
     cmd.arg(&data_dir);
     cmd.args([
@@ -1452,9 +1453,9 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
     );
     assert_eq!(citation["verified"], true);
 
-    // GH #507: pack selects evidence lexically. A default (hybrid-preferred)
-    // request reports that fallback with its cause; an explicit lexical
-    // request is not a fallback at all.
+    // GH #507: this fixture has no semantic assets. A default hybrid request
+    // reports the actual missing-context fallback; explicit lexical mode is
+    // not a fallback at all.
     let warnings: Vec<&str> = json["_meta"]["warnings"]
         .as_array()
         .expect("pack warnings")
@@ -1478,7 +1479,7 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
     } else {
         assert_eq!(realized["fallback_mode"], "lexical", "{json}");
         assert_eq!(
-            realized["fallback_reason"], "pack_enrichment_unavailable",
+            realized["fallback_reason"], "semantic_context_unavailable",
             "{json}"
         );
         assert!(warnings.contains(&"semantic_fallback_lexical"), "{json}");
@@ -1487,6 +1488,145 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
             "{json}"
         );
     }
+}
+
+#[test]
+fn decision_lookup_returns_the_cited_answer_with_one_evidence_slot() -> Result<(), Box<dyn Error>> {
+    let question = "What did we decide about the CSV format for Excel?";
+    let answer = "We chose UTF-8 with a BOM because the customer opens the CSV in Excel.";
+    for answered_index in [0, 1] {
+        let home = TempDir::new()?;
+        let codex_home = home.path().join(".codex");
+        let data_dir = home.path().join("cass_data");
+        let files = [
+            "rollout-decision-older.jsonl",
+            "rollout-decision-newer.jsonl",
+        ];
+        let sessions = codex_home.join("sessions/2026/04/23");
+        fs::create_dir_all(&sessions)?;
+        for (i, name) in files.iter().enumerate() {
+            let day = if i == 0 { "2024-05-01" } else { "2024-05-02" };
+            let reply = if i == answered_index {
+                answer
+            } else {
+                "I'll check and get back to you."
+            };
+            let mut file = fs::File::create(sessions.join(name))?;
+            let meta = serde_json::json!({
+                "timestamp": format!("{day}T10:00:00Z"),
+                "type": "session_meta",
+                "payload": { "id": name, "cwd": home.path(), "cli_version": "0.42.0" }
+            });
+            writeln!(file, "{meta}")?;
+            for (second, role, kind, body) in [
+                (1, "user", "input_text", question),
+                (2, "assistant", "output_text", reply),
+            ] {
+                let message = serde_json::json!({
+                    "timestamp": format!("{day}T10:00:0{second}Z"),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message", "role": role,
+                        "phase": if role == "assistant" { Some("final_answer") } else { None },
+                        "content": [{"type": kind, "text": body}]
+                    }
+                });
+                writeln!(file, "{message}")?;
+            }
+        }
+        isolated_cass_cmd(home.path())
+            .env("CASS_AUTO_REFRESH", "0")
+            .args(["index", "--watch-once"])
+            .arg(sessions.join(files[0]))
+            .arg("--watch-once")
+            .arg(sessions.join(files[1]))
+            .args(["--json", "--data-dir"])
+            .arg(&data_dir)
+            .timeout(std::time::Duration::from_secs(120))
+            .assert()
+            .success();
+        // A strict phrase retrieves only the repeated question. The decision
+        // must come from canonical adjacent context, with its own citation.
+        let quoted_question = format!("\"{question}\"");
+        for query in [question, "CSV Excel", quoted_question.as_str()] {
+            let output = isolated_cass_cmd(home.path())
+                .env("CASS_AUTO_REFRESH", "0")
+                .args([
+                    "pack",
+                    query,
+                    "--mode",
+                    "lexical",
+                    "--robot",
+                    "--max-evidence",
+                    "1",
+                    "--require-evidence",
+                    "--data-dir",
+                ])
+                .arg(&data_dir)
+                .timeout(std::time::Duration::from_secs(60))
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            let json: Value = serde_json::from_slice(&output.stdout)?;
+            let evidence = json["evidence"].as_array().expect("evidence array");
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0]["excerpt"], answer, "{json}");
+            let citation = &evidence[0]["citation"];
+            assert_eq!(citation["verified"], true, "{json}");
+            assert_eq!(citation["message_index"], 2, "{json}");
+            assert_eq!(citation["line_start"], 3, "{json}");
+            if query == quoted_question {
+                assert_eq!(citation["match_type"], "answer_context", "{json}");
+            }
+            assert!(
+                citation["source_path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(files[answered_index]))
+            );
+        }
+
+        // Identical prompts in another session do not authorize crossing a
+        // caller's explicit session filter to recover the better answer.
+        let selected_sessions = home.path().join("selected-sessions.txt");
+        fs::write(
+            &selected_sessions,
+            format!("{}\n", sessions.join(files[1 - answered_index]).display()),
+        )?;
+        let output = isolated_cass_cmd(home.path())
+            .env("CASS_AUTO_REFRESH", "0")
+            .args([
+                "pack",
+                &quoted_question,
+                "--mode",
+                "lexical",
+                "--robot",
+                "--max-evidence",
+                "1",
+                "--require-evidence",
+                "--sessions-from",
+            ])
+            .arg(&selected_sessions)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .timeout(std::time::Duration::from_secs(60))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let scoped: Value = serde_json::from_slice(&output.stdout)?;
+        let evidence = scoped["evidence"]
+            .as_array()
+            .expect("scoped evidence array");
+        assert_eq!(evidence.len(), 1, "{scoped}");
+        assert_eq!(evidence[0]["excerpt"], question, "{scoped}");
+        assert!(
+            evidence[0]["citation"]["source_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(files[1 - answered_index]))
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -6990,6 +7130,89 @@ fn pack_timeout_budget_from_baseline(
     let baseline_ms = pack_unstalled_baseline_ms(data_dir)?;
     let budget_ms = (baseline_ms.saturating_mul(3)).max(2_000);
     Ok((budget_ms, budget_ms.saturating_mul(3)))
+}
+
+/// GH #568: Markdown packs must use the same bounded read-only stages as
+/// structured packs, but report an error instead of a partial evidence pack.
+#[test]
+fn human_pack_deadline_bounds_setup_search_planning_and_rendering() -> Result<(), Box<dyn Error>> {
+    let data_dir = isolated_search_demo_data()?;
+    util::prepare_copied_search_fixture(data_dir.path())?;
+    let (budget_ms, stall_ms) = pack_timeout_budget_from_baseline(data_dir.path())?;
+    for (hook, phase) in [
+        ("CASS_TEST_SEARCH_SETUP_SLOW_MS", "pack setup"),
+        ("CASS_TEST_PACK_SLOW_MS", "pack search"),
+        ("CASS_TEST_PACK_PLAN_SLOW_MS", "pack planning"),
+        ("CASS_TEST_PACK_RENDER_SLOW_MS", "pack rendering"),
+    ] {
+        let started = std::time::Instant::now();
+        let output = base_cmd()
+            .env_remove("CASS_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .env(hook, stall_ms.to_string())
+            .timeout(std::time::Duration::from_millis(stall_ms + budget_ms))
+            .args([
+                "--color=never",
+                "pack",
+                "hello",
+                "--mode",
+                "lexical",
+                "--timeout",
+                &budget_ms.to_string(),
+                "--data-dir",
+                data_dir.path().to_str().ok_or("non-utf8 data dir")?,
+            ])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(10), "{hook}: {stderr}");
+        assert!(
+            output.stdout.is_empty(),
+            "{hook}: timed-out Markdown invented output"
+        );
+        assert!(
+            stderr.contains("timed out") && stderr.contains(phase),
+            "{hook}: {stderr}"
+        );
+        assert!(
+            stderr.contains("Hint:") && stderr.contains("--timeout"),
+            "{hook}: {stderr}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(budget_ms * 2),
+            "{hook}: waited for the injected {stall_ms}ms stall"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn human_pack_zero_timeout_overrides_environment_deadline() -> Result<(), Box<dyn Error>> {
+    let data_dir = isolated_search_demo_data()?;
+    util::prepare_copied_search_fixture(data_dir.path())?;
+    let output = base_cmd()
+        .env_remove("CASS_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .env("CASS_SEARCH_TIMEOUT_MS", "1")
+        .env("CASS_TEST_PACK_SLOW_MS", "50")
+        .args([
+            "--color=never",
+            "pack",
+            "hello",
+            "--mode",
+            "lexical",
+            "--timeout",
+            "0",
+            "--data-dir",
+            data_dir.path().to_str().ok_or("non-utf8 data dir")?,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("# hello"));
+    Ok(())
 }
 
 /// Wall time of one unstalled `cass pack hello --mode lexical` on `data_dir`,

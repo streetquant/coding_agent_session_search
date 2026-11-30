@@ -646,7 +646,7 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
             context
                 .artifacts
                 .iter()
-                .map(|artifact| artifact.index().record_count())
+                .map(|artifact| artifact.record_count())
                 .sum::<usize>(),
             1
         );
@@ -737,7 +737,7 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
             context
                 .artifacts
                 .iter()
-                .map(|artifact| artifact.index().record_count())
+                .map(|artifact| artifact.record_count())
                 .sum::<usize>(),
             1
         );
@@ -845,7 +845,7 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
             context
                 .artifacts
                 .iter()
-                .map(|artifact| artifact.index().record_count())
+                .map(|artifact| artifact.record_count())
                 .sum::<usize>(),
             1
         );
@@ -1334,6 +1334,13 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
         "rollout-trace-ingest.jsonl",
         "trace_ingest_probe",
     );
+    fs::File::options()
+        .write(true)
+        .open(&session)?
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100)),
+        )?;
 
     let mut seed = base_cmd(home);
     seed.args([
@@ -1352,6 +1359,20 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
         String::from_utf8_lossy(&seed_output.stderr)
     );
 
+    let mut unchanged_cmd = base_cmd(home);
+    unchanged_cmd
+        .args([
+            "index",
+            "--json",
+            "--no-progress-events",
+            "--robot-trace-ingest",
+            "--data-dir",
+        ])
+        .arg(&data_dir);
+    // The source ledger reuses an unchanged completed file on incremental runs.
+    // That run must not invent an ingestion trace.
+    let unchanged_output = unchanged_cmd.output()?;
+
     let mut traced = base_cmd(home);
     traced
         .args([
@@ -1363,16 +1384,13 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
             "--data-dir",
         ])
         .arg(&data_dir);
-    // The source ledger reuses an unchanged completed file even during a full
-    // lexical rebuild. That run must not invent an ingestion trace.
-    let unchanged_output = traced.output()?;
     assert!(
         unchanged_output.status.success(),
         "unchanged index should succeed: {}",
         String::from_utf8_lossy(&unchanged_output.stderr)
     );
     let unchanged_payload: serde_json::Value = serde_json::from_slice(&unchanged_output.stdout)?;
-    assert_eq!(unchanged_payload["messages"], 2);
+    assert_eq!(unchanged_payload["messages"], 0);
     assert!(
         !String::from_utf8_lossy(&unchanged_output.stderr)
             .lines()
@@ -6072,6 +6090,8 @@ fn background_semantic_backlog_resumes_under_append_budget() {
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
             .env("CODEX_HOME", home.join(".codex"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", home.join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", home.join("no-openwebui"))
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
             .env("CASS_AUTO_REFRESH", "0")
             .env("CASS_IGNORE_SOURCES_CONFIG", "1")

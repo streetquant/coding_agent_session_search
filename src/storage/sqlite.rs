@@ -2,7 +2,8 @@
 
 use crate::connectors::omp::{PiFamilyOwner, PiFamilyOwnership};
 use crate::franken_sync::{
-    Connection as FrankenConnection, Row as FrankenRow, SqliteValue,
+    Connection as FrankenConnection, PreparedStatement as FrankenPreparedStatement,
+    Row as FrankenRow, SqliteValue,
     compat::{
         ConnectionExt as FrankenConnectionExt, OpenFlags as FrankenOpenFlags,
         OptionalExtension as FrankenOptionalExtension, ParamValue, RowExt as FrankenRowExt,
@@ -6166,6 +6167,79 @@ impl FrankenStorage {
         Ok(storage)
     }
 
+    /// Inspect selectors for an applied forget after acquiring both the
+    /// data-directory maintenance lease and the canonical archive writer lease.
+    ///
+    /// A healthy archive takes the same strict read-only lane as a preview. If
+    /// that lane reports exactly `BusyRecovery`, an interrupted writer may
+    /// have left the derived WAL index stale. Recover only that index through
+    /// the engine's read-only recovery API, under its native recovery locks
+    /// and the doctor admission guard. Database/WAL writes, checkpoints,
+    /// migrations, FTS repairs and forget-fence changes are not authorized by
+    /// this opener. The caller must close the inspection without checkpointing
+    /// before entering the existing bounded FTS preflight and deletion paths.
+    pub(crate) fn open_applied_forget_inspection(path: &Path) -> Result<Self> {
+        Self::open_applied_forget_inspection_with_timeout(
+            path,
+            DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT,
+        )
+    }
+
+    fn open_applied_forget_inspection_with_timeout(
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let path_str = path.to_string_lossy().to_string();
+        let deadline = Instant::now() + timeout;
+        // Waiting for an existing doctor owner remains part of the same
+        // deadline. A healthy no-op must not create a doctor lock directory.
+        let _strict_guard = acquire_existing_doctor_mutation_db_open_guard(path, timeout)?;
+        let mut recovery_guard = None;
+        let mut backoff = Duration::from_millis(4);
+        let conn = loop {
+            let opening = if recovery_guard.is_some() {
+                FrankenConnection::open_schema_only_with_wal_index_recovery(&path_str)
+            } else {
+                // One observation, with no BusyRecovery wait before the
+                // explicitly admitted recovery lane. Other transient errors
+                // still retry here and may subsequently become BusyRecovery.
+                open_franken_with_flags(&path_str, FrankenOpenFlags::SQLITE_OPEN_READ_ONLY)
+            };
+            match opening {
+                Ok(conn) => break conn,
+                Err(err) => {
+                    let now = Instant::now();
+                    let remaining = deadline.saturating_duration_since(now);
+                    if now < deadline
+                        && recovery_guard.is_none()
+                        && matches!(&err, crate::franken_sync::FrankenError::BusyRecovery)
+                    {
+                        recovery_guard =
+                            Some(acquire_doctor_mutation_db_open_guard(path, remaining)?);
+                        continue;
+                    }
+                    if now < deadline && retryable_franken_error(&err) {
+                        sleep_with_franken_retry_backoff(
+                            &mut backoff,
+                            remaining,
+                            Duration::from_millis(128),
+                        );
+                    } else {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "opening applied-forget inspection at {}",
+                                path.display()
+                            )
+                        });
+                    }
+                }
+            }
+        };
+        let storage = Self::new(conn, path.to_path_buf());
+        storage.apply_readonly_config()?;
+        Ok(storage)
+    }
+
     pub fn close(self) -> Result<()> {
         let mut this = self;
         this.close_cached_ephemeral_writer_best_effort_in_place();
@@ -8643,6 +8717,101 @@ fn franken_reconcile_native_snapshot_provenance(
     Ok(())
 }
 
+/// Delete bounded primary-key sets instead of letting the engine materialize
+/// every matching wide row before a predicate DELETE. The enclosing forget
+/// transaction is bounded separately by conversation count and payload size.
+fn delete_forget_rows_by_id_pages(
+    tx: &FrankenTransaction<'_>,
+    select_sql: &str,
+    delete_prefix: &'static str,
+    parameters: &[ParamValue],
+) -> Result<()> {
+    loop {
+        let ids: Vec<i64> = tx.query_map_collect(select_sql, parameters, |row| row.get_typed(0))?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let deleted = delete_rows_by_i64_chunks(tx, delete_prefix, &ids)?;
+        anyhow::ensure!(
+            deleted == ids.len(),
+            "forget child deletion lost selected primary keys"
+        );
+    }
+}
+
+fn delete_forgotten_conversation_rows(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+) -> Result<()> {
+    record_semantic_conversation_changes(tx, &[conversation_id], true)?;
+    for (select, delete) in [
+        (
+            "SELECT rowid FROM conversation_external_lookup WHERE conversation_id = ?1 ORDER BY rowid LIMIT 256",
+            "DELETE FROM conversation_external_lookup WHERE rowid IN",
+        ),
+        (
+            "SELECT rowid FROM conversation_external_tail_lookup WHERE conversation_id = ?1 ORDER BY rowid LIMIT 256",
+            "DELETE FROM conversation_external_tail_lookup WHERE rowid IN",
+        ),
+        (
+            "SELECT rowid FROM conversation_tags WHERE conversation_id = ?1 ORDER BY rowid LIMIT 256",
+            "DELETE FROM conversation_tags WHERE rowid IN",
+        ),
+        (
+            "SELECT id FROM token_usage INDEXED BY idx_token_usage_conv WHERE conversation_id = ?1 ORDER BY id LIMIT 256",
+            "DELETE FROM token_usage WHERE id IN",
+        ),
+    ] {
+        delete_forget_rows_by_id_pages(tx, select, delete, fparams![conversation_id])?;
+    }
+    loop {
+        // Taking the first remaining index run also covers negative idx/ids.
+        let ids: Vec<i64> = tx.query_map_collect(
+            "SELECT id FROM messages INDEXED BY sqlite_autoindex_messages_1
+             WHERE conversation_id = ?1 ORDER BY idx LIMIT 256",
+            fparams![conversation_id],
+            |row| row.get_typed(0),
+        )?;
+        if ids.is_empty() {
+            break;
+        }
+        let parameters: Vec<_> = ids.iter().map(|id| ParamValue::from(*id)).collect();
+        let placeholders = sql_placeholders(ids.len());
+        for (table, delete) in [
+            ("snippets", "DELETE FROM snippets WHERE id IN"),
+            ("token_usage", "DELETE FROM token_usage WHERE id IN"),
+        ] {
+            delete_forget_rows_by_id_pages(
+                tx,
+                &format!(
+                    "SELECT id FROM {table} WHERE message_id IN ({placeholders}) ORDER BY id LIMIT 256"
+                ),
+                delete,
+                &parameters,
+            )?;
+        }
+        delete_rows_by_i64_chunks(tx, "DELETE FROM message_metrics WHERE message_id IN", &ids)?;
+        let deleted = delete_rows_by_i64_chunks(tx, "DELETE FROM messages WHERE id IN", &ids)?;
+        anyhow::ensure!(
+            deleted == ids.len(),
+            "forget message deletion lost selected primary keys"
+        );
+    }
+    tx.execute_compat(
+        "DELETE FROM conversation_tail_state WHERE conversation_id = ?1",
+        fparams![conversation_id],
+    )?;
+    let deleted = tx.execute_compat(
+        "DELETE FROM conversations WHERE id = ?1",
+        fparams![conversation_id],
+    )?;
+    anyhow::ensure!(
+        deleted == 1,
+        "forget conversation {conversation_id} disappeared before deletion"
+    );
+    Ok(())
+}
+
 /// Reconcile only the provider-owned attribution fields. A missing workspace
 /// in an ordinary partial packet must never erase a known association.
 fn franken_reconcile_provider_workspace(
@@ -9157,6 +9326,7 @@ fn collect_new_messages_for_existing_conversation<'a>(
 
         let incoming_replay = replay_fingerprint_from_merge(&incoming_fingerprint);
         if !is_openwebui_saved_snapshot(conv)
+            && !source_prefix_packet(conv)
             && existing_replay_fingerprints.contains(&incoming_replay)
         {
             tracing::debug!(
@@ -10959,6 +11129,90 @@ pub struct MessageForEmbedding {
 // =========================================================================
 
 impl FrankenStorage {
+    /// Detect a known Codex history conflict before a watch batch writes any
+    /// canonical rows. The caller supplies the same normalized, redacted
+    /// projection used for persistence; this method never reads source bytes.
+    ///
+    /// None means no known refusal, never admission or publication authority.
+    /// Only the exact source/agent/external-ID identity can yield a conclusion.
+    /// A missing external ID is left to the existing authoritative write path;
+    /// no source-path, fuzzy, promotion or derived-cache repair is attempted.
+    /// The write transaction must always repeat its own overlap validation.
+    pub(crate) fn codex_canonical_preflight_refusal(
+        &self,
+        conv: &Conversation,
+    ) -> Result<Option<CodexCanonicalRefusal>> {
+        if conv.agent_slug != "codex" {
+            return Ok(None);
+        }
+        let normalized = normalized_conversation_for_storage(conv);
+        let conv = normalized.as_ref();
+        let receipt = source_prefix_receipt(conv)?;
+        let Some(external_id) = conv.external_id.as_deref() else {
+            return Ok(None);
+        };
+
+        let mut tx = self.conn.transaction()?;
+        let result = (|| -> Result<()> {
+            let agent_id: Option<i64> = tx
+                .query_row_map(
+                    "SELECT id FROM agents WHERE slug = 'codex' LIMIT 1",
+                    fparams![],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let Some(agent_id) = agent_id else {
+                return Ok(());
+            };
+            // Query the canonical UNIQUE(source_id, agent_id, external_id)
+            // identity directly, including archives with no derived lookup.
+            let existing: Option<i64> = tx
+                .query_row_map(
+                    "SELECT id FROM conversations
+                     WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
+                     LIMIT 1",
+                    fparams![conv.source_id.as_str(), agent_id, external_id],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let lookup_key =
+                conversation_external_lookup_key(&conv.source_id, agent_id, external_id);
+            if let Some(cached) = franken_find_external_conversation_lookup(&tx, &lookup_key)? {
+                anyhow::ensure!(
+                    existing == Some(cached),
+                    "Codex derived lookup disagrees with its exact canonical identity"
+                );
+            }
+            if let Some(conversation_id) = existing {
+                franken_check_source_canonical_identity(
+                    &tx,
+                    conversation_id,
+                    conv,
+                    crate::connectors::codex::StablePrefixProvider::Codex,
+                )?;
+                let metadata = franken_source_integrity_metadata(&tx, conversation_id)?;
+                if let Some(receipt) = &receipt {
+                    let _ = source_prefix_metadata_update(&metadata, receipt.provider)?;
+                }
+                let _ = franken_plan_source_prefix_overlap(&tx, conversation_id, conv, &metadata)?;
+            }
+            Ok(())
+        })();
+        // Cleanup failure is terminal even when the read found an isolatable
+        // history conflict. Never discard it through transaction Drop or keep
+        // a refusal in its downcast chain.
+        tx.rollback()
+            .context("roll back Codex canonical preflight read snapshot")?;
+        match result {
+            Ok(()) => Ok(None),
+            Err(error) => match error.downcast::<CodexCanonicalRefusal>() {
+                Ok(refusal) => Ok(Some(refusal)),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+
     /// Compare the normalized, redacted packet before the indexer admits a
     /// canonical write. Revisions need a durable lexical repair checkpoint:
     /// they leave both message count and the rowid watermark unchanged.
@@ -11733,6 +11987,15 @@ impl FrankenStorage {
                     LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY
                 ],
             )?;
+            // Receipts certify canonical provider/source identities. A migration
+            // invalidates that evidence even if ownership policy later returns
+            // to an earlier context. Source keys are hashed, so clear both
+            // receipt families atomically with the identity rewrite.
+            tx.execute(
+                "DELETE FROM meta
+                 WHERE (key >= 'source_ingest_v1:' AND key < 'source_ingest_v1;')
+                    OR (key >= 'mirror_scan_fp:' AND key < 'mirror_scan_fp;')",
+            )?;
             // Semantic doc ids embed both the numeric agent id and a hash of
             // source_id. Reclassification changes those filter identities in
             // place without changing message rowids, so neither the semantic
@@ -12021,7 +12284,7 @@ impl FrankenStorage {
         let track_a = self
             .rebuild_analytics_since_with_chunk_size_and_progress(
                 None,
-                LEGACY_OMP_ANALYTICS_CHUNK_SIZE,
+                ANALYTICS_REBUILD_MAX_PAGE_ROWS,
                 progress,
                 heartbeat,
                 Some(context.as_str()),
@@ -12178,6 +12441,7 @@ impl FrankenStorage {
 
         let mut tx = self.conn.transaction()?;
         let mut purge = AgentArchivePurgeResult::default();
+        let mut deleted_agent_ids = HashSet::new();
         for &agent_id in agent_ids {
             let deleted_conversation_ids: Vec<i64> = tx.query_map_collect(
                 "SELECT id FROM conversations WHERE agent_id = ?1 ORDER BY id",
@@ -12215,7 +12479,7 @@ impl FrankenStorage {
                 "DELETE FROM conversations WHERE agent_id = ?1",
                 fparams![agent_id],
             )?;
-            tx.execute_compat(
+            let deleted = tx.execute_compat(
                 "DELETE FROM agents
                  WHERE id = ?1
                    AND NOT EXISTS (
@@ -12223,6 +12487,9 @@ impl FrankenStorage {
                    )",
                 fparams![agent_id],
             )?;
+            if deleted > 0 {
+                deleted_agent_ids.insert(agent_id);
+            }
             purge.conversations_deleted += deleted_conversation_ids.len();
             purge.messages_deleted += messages_deleted.max(0) as usize;
         }
@@ -12230,6 +12497,14 @@ impl FrankenStorage {
             clear_semantic_embed_watermark_after_deletion(&tx)?;
         }
         tx.commit()?;
+        if !deleted_agent_ids.is_empty() {
+            // Every metadata variant can cache the same agent ID. Evict all
+            // of them only after deletion commits, including shared ephemeral
+            // writers, so a later ensure cannot return a missing or reused ID.
+            self.ensured_agents
+                .lock()
+                .retain(|_, id| !deleted_agent_ids.contains(id));
+        }
 
         Ok(purge)
     }
@@ -12673,14 +12948,20 @@ impl FrankenStorage {
     /// this marker until those assets have been published successfully, so an
     /// identical retry repairs them even when no canonical rows still match.
     pub fn forget_derived_rebuild_pending(&self) -> Result<bool> {
-        let pending: Option<String> = self
-            .conn
-            .query_row_map(
-                "SELECT value FROM meta WHERE key = 'forget_derived_rebuild_pending'",
-                fparams![],
-                |row| row.get_typed(0),
-            )
-            .optional()?;
+        // A valid nonempty SQLite file may still await its first CASS
+        // migration. Inspecting maintenance state must not block that normal
+        // initialization or create schema during a read-only probe.
+        let pending: Option<String> = if historical_table_exists(&self.conn, "meta")? {
+            self.conn
+                .query_row_map(
+                    "SELECT value FROM meta WHERE key = 'forget_derived_rebuild_pending'",
+                    fparams![],
+                    |row| row.get_typed(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         // The file is published before canonical mutation so database-free
         // search readers are fenced too. A crash (or transaction rollback)
         // between that publication and the SQL commit still requires repair:
@@ -12730,20 +13011,24 @@ impl FrankenStorage {
     }
 
     /// Select the union of source globs and literal paths, intersected with
-    /// workspace and age predicates. One snapshot covers the entire batch's
-    /// selection, tombstones and deletion;
-    /// a dry run uses only reads and explicitly releases its snapshot. The
-    /// caller rebuilds derived search/analytics assets after an applied change.
+    /// workspace and age predicates. One read snapshot validates the entire
+    /// selection before mutation. Apply spools compact intents beside the
+    /// archive, then commits pages of at most 256 conversations and a target
+    /// of 8 MiB estimated canonical payload. One oversized conversation stays
+    /// atomic and is committed alone. Completed pages survive interruption;
+    /// retrying the same selectors removes the untouched remainder.
     ///
-    /// Candidate envelopes and message aggregates are read in bounded pages.
-    /// No message body or metadata payload is hydrated for a preview, and no
-    /// SQL statement grows with the total number of selected conversations.
+    /// Candidate envelopes and message timestamps are read in bounded pages.
+    /// No message body or metadata payload is hydrated for a preview; previews
+    /// never create a spool or write the database. The caller holds the archive
+    /// maintenance lease through selection, deletion and derived rebuilding.
     pub fn forget_conversations(
         &self,
         filter: &ForgetConversationsFilter<'_>,
         dry_run: bool,
     ) -> Result<ForgetConversationsResult> {
-        const PAGE_SIZE: usize = 256;
+        use std::io::Seek as _;
+
         let parse_glob = |value: Option<&str>, label: &str| -> Result<Option<glob::Pattern>> {
             value
                 .map(|pattern| {
@@ -12790,236 +13075,278 @@ impl FrankenStorage {
             dry_run,
             ..Default::default()
         };
+        let selection = CompiledForgetSelection {
+            source_patterns: &source_patterns,
+            source_paths: &source_paths,
+            workspace_pattern: workspace_glob.as_ref(),
+            before_ms: filter.before_ms,
+        };
+        // A read-only v22 preview has no session tombstone table yet.
+        let has_session_tombstones = self.schema_version()? >= 23;
         let mut tx = self.conn.transaction()?;
+        // GH #565: an IN-list GROUP BY can materialize the entire messages
+        // table in FrankenSQLite before returning a small aggregate result.
+        // Reuse prepared, indexed timestamp pages throughout this snapshot.
+        // Only selected apply records use the separate payload-width query.
+        let message_statistics = ForgetMessageStatisticsReader::new(&self.conn, !dry_run)?;
         let mut next_id = i64::MIN;
-        let mut matched = Vec::new();
-        let mut selected_by_path: HashMap<String, usize> = HashMap::new();
+        let mut source_cache: HashMap<String, ForgetSourceSelection> = HashMap::new();
+        let mut plan: Option<std::io::BufWriter<fs::File>> = None;
         loop {
-            let page: Vec<ForgetCandidate> = tx.query_map_collect(
-                "SELECT c.id, c.source_id, a.slug, c.source_path, c.external_id, w.path
-                 FROM conversations c
-                 JOIN agents a ON a.id = c.agent_id
-                 LEFT JOIN workspaces w ON w.id = c.workspace_id
-                 WHERE c.id >= ?1 ORDER BY c.id LIMIT 256",
-                fparams![next_id],
-                |row| {
-                    Ok(ForgetCandidate {
-                        id: row.get_typed(0)?,
-                        source_id: row.get_typed(1)?,
-                        agent_slug: row.get_typed(2)?,
-                        source_path: row.get_typed(3)?,
-                        external_id: row.get_typed(4)?,
-                        workspace: row.get_typed(5)?,
-                    })
-                },
-            )?;
-            let Some(last) = page.last() else { break };
-            let following_id = last.id.checked_add(1);
-            let candidates: Vec<_> = page
-                .into_iter()
-                .filter(|candidate| {
-                    (!has_source_selector
-                        || candidate.source_path.as_deref().is_some_and(|path| {
-                            source_paths.contains(path)
-                                || source_patterns.iter().any(|pattern| pattern.matches(path))
-                        }))
-                        && workspace_glob.as_ref().is_none_or(|pattern| {
-                            candidate
-                                .workspace
-                                .as_deref()
-                                .is_some_and(|path| pattern.matches(path))
-                        })
-                })
-                .collect();
-            if !candidates.is_empty() {
-                let placeholders = vec!["?"; candidates.len()].join(",");
-                let parameters: Vec<_> = candidates
-                    .iter()
-                    .map(|candidate| ParamValue::from(candidate.id))
-                    .collect();
-                let statistics: HashMap<i64, (i64, i64, Option<i64>)> = tx
-                    .query_map_collect(
-                        &format!(
-                            "SELECT conversation_id, COUNT(*), COUNT(created_at), MAX(created_at)
-                             FROM messages WHERE conversation_id IN ({placeholders})
-                             GROUP BY conversation_id"
-                        ),
-                        &parameters,
-                        |row| {
-                            Ok((
-                                row.get_typed(0)?,
-                                (row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?),
-                            ))
-                        },
-                    )?
-                    .into_iter()
-                    .collect();
-                for candidate in candidates {
-                    let (message_count, dated_count, latest) =
-                        statistics.get(&candidate.id).copied().unwrap_or_default();
-                    if filter.before_ms.is_some_and(|cutoff| {
-                        message_count == 0
-                            || dated_count != message_count
-                            || latest.is_none_or(|timestamp| timestamp >= cutoff)
-                    }) {
-                        continue;
-                    }
-                    report.messages_matched = report
-                        .messages_matched
-                        .checked_add(
-                            usize::try_from(message_count)
-                                .context("invalid matched message count")?,
-                        )
-                        .context("matched message count overflow")?;
-                    if let Some(path) = &candidate.source_path {
-                        *selected_by_path.entry(path.clone()).or_default() += 1;
-                        if report.sample_source_paths.len() < 20 {
-                            report.sample_source_paths.push(path.clone());
+            let (last_id, candidates) = forget_candidate_page(&tx, next_id, None)?;
+            for mut candidate in candidates {
+                if !selection.matches_envelope(&candidate) {
+                    continue;
+                }
+                let mut statistics = message_statistics.read(candidate.id, false)?;
+                if !statistics.matches_before(filter.before_ms) {
+                    continue;
+                }
+                if !dry_run {
+                    statistics = message_statistics.read(candidate.id, true)?;
+                    candidate.payload_bytes = forget_conversation_payload_bytes(&tx, candidate.id)?;
+                }
+                let tombstone = if let Some(path) = candidate.source_path.as_deref() {
+                    let source = if let Some(source) = source_cache.get(path).copied() {
+                        source
+                    } else {
+                        if source_cache.len() >= FORGET_SOURCE_CACHE_CAPACITY {
+                            source_cache.clear();
                         }
+                        let source = classify_forget_source(
+                            &tx,
+                            &message_statistics,
+                            path,
+                            &selection,
+                            has_session_tombstones,
+                        )?;
+                        source_cache.insert(path.to_owned(), source);
+                        source
+                    };
+                    if source.shared
+                        && candidate
+                            .external_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                    {
+                        ForgetTombstone::Session {
+                            clear_source_stamp: !source.file_tombstone,
+                        }
+                    } else {
+                        ForgetTombstone::File
                     }
-                    if report.sample_sessions.len() < 20 {
-                        report.sample_sessions.push(ForgetSessionSample {
-                            source_path: candidate.source_path.clone(),
-                            external_id: candidate.external_id.clone(),
-                            workspace: candidate.workspace.clone(),
-                            last_message_at: latest,
-                        });
+                } else {
+                    ForgetTombstone::None
+                };
+                report.conversations_matched = report
+                    .conversations_matched
+                    .checked_add(1)
+                    .context("matched conversation count overflow")?;
+                report.messages_matched = report
+                    .messages_matched
+                    .checked_add(statistics.messages)
+                    .context("matched message count overflow")?;
+                if report.sample_source_paths.len() < 20
+                    && let Some(path) = &candidate.source_path
+                {
+                    report.sample_source_paths.push(path.clone());
+                }
+                if report.sample_sessions.len() < 20 {
+                    report.sample_sessions.push(ForgetSessionSample {
+                        source_path: candidate.source_path.clone(),
+                        external_id: candidate.external_id.clone(),
+                        workspace: candidate.workspace.clone(),
+                        last_message_at: statistics.last_message_at,
+                    });
+                }
+                if !dry_run {
+                    if plan.is_none() {
+                        let directory = self
+                            .db_path
+                            .parent()
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        // The archive's filesystem, not /tmp (often tmpfs).
+                        // Anonymous temporary storage is released even after a
+                        // crash; committed conversations are independently
+                        // tombstoned, so retries select only the remainder.
+                        plan = Some(std::io::BufWriter::with_capacity(
+                            64 * 1024,
+                            tempfile::tempfile_in(directory)
+                                .context("creating disk-backed forget plan")?,
+                        ));
                     }
-                    matched.push(candidate);
+                    let estimated_bytes =
+                        forget_estimated_conversation_bytes(&candidate, &statistics);
+                    let entry = ForgetDeletionPlanEntry {
+                        candidate,
+                        statistics,
+                        tombstone,
+                        estimated_bytes,
+                    };
+                    let writer = plan.as_mut().context("missing disk-backed forget plan")?;
+                    serde_json::to_writer(&mut *writer, &entry)
+                        .context("writing forget plan entry")?;
+                    writer
+                        .write_all(b"\n")
+                        .context("writing forget plan separator")?;
                 }
             }
-            let Some(following_id) = following_id else {
+            let Some(following_id) = last_id.and_then(|id| id.checked_add(1)) else {
                 break;
             };
             next_id = following_id;
         }
-        report.conversations_matched = matched.len();
-        if matched.is_empty() {
+        drop(message_statistics);
+        if dry_run || report.conversations_matched == 0 {
             tx.rollback()?;
             return Ok(report);
         }
+        let mut writer = plan.context("missing validated forget plan")?;
+        writer.flush().context("flushing validated forget plan")?;
+        let mut plan_file = writer.into_inner().map_err(|error| error.into_error())?;
+        // No canonical mutation or reader invalidation precedes full source
+        // validation and successful spooling. Release the selection snapshot
+        // so each write page can release its dirty pages after commit.
+        tx.rollback()?;
+        plan_file
+            .rewind()
+            .context("rewinding validated forget plan")?;
+        drop(source_cache);
 
-        // Source-wide stamps must never suppress unselected siblings. Count
-        // all rows for only the matched paths, using bounded parameter lists.
-        let paths: Vec<_> = selected_by_path.keys().map(String::as_str).collect();
-        let mut total_by_path: HashMap<String, usize> = HashMap::new();
-        for page in paths.chunks(PAGE_SIZE) {
-            let placeholders = vec!["?"; page.len()].join(",");
-            let parameters: Vec<_> = page.iter().map(|path| ParamValue::from(*path)).collect();
-            let counts: Vec<(String, i64)> = tx.query_map_collect(
-                &format!("SELECT source_path, COUNT(*) FROM conversations WHERE source_path IN ({placeholders}) GROUP BY source_path"),
-                &parameters,
-                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
-            )?;
-            for (path, count) in counts {
-                total_by_path.insert(
-                    path,
-                    usize::try_from(count).context("invalid source conversation count")?,
-                );
-            }
-        }
-        // A source remains shared even after earlier forgets removed all but
-        // one of its sessions. A read-only v22 preview has no session table yet.
-        let previously_shared: HashSet<String> = if self.schema_version()? >= 23 {
-            tx.query_map_collect(
-                "SELECT source_path FROM forgotten_conversations",
-                fparams![],
-                |row| row.get_typed(0),
-            )?
-            .into_iter()
-            .collect()
-        } else {
-            HashSet::new()
-        };
-        let mut session_tombstones = Vec::new();
-        let mut file_tombstones = BTreeSet::new();
-        let mut session_only_paths = BTreeSet::new();
-        for candidate in &matched {
-            let Some(path) = &candidate.source_path else {
-                continue;
-            };
-            let total = *total_by_path
-                .get(path)
-                .context("matched source lost its conversation count")?;
-            let shared =
-                total > 1 || source_path_is_shared_store(path) || previously_shared.contains(path);
-            let external_id = candidate
-                .external_id
-                .as_deref()
-                .filter(|id| !id.trim().is_empty());
-            if shared && let Some(external_id) = external_id {
-                session_tombstones.push(ForgottenConversationKey {
-                    source_id: candidate.source_id.clone(),
-                    agent_slug: candidate.agent_slug.clone(),
-                    source_path: path.clone(),
-                    external_id: external_id.to_owned(),
-                });
-                session_only_paths.insert(path.clone());
-            } else {
-                if selected_by_path.get(path).copied() != Some(total) {
-                    bail!(
-                        "cannot forget only part of shared source {path}: a selected conversation has no stable external ID; select the entire source with --source-glob"
-                    );
-                }
-                file_tombstones.insert(path.clone());
-            }
-        }
-        if dry_run {
-            tx.rollback()?;
-            return Ok(report);
-        }
-
-        // Invalidate every retained reader before deletion can commit, not
-        // after publication. The epoch survives the lexical directory swap
-        // and remains changed after repair, so pinned readers and their
-        // caches cannot resume serving a pre-forget generation.
         crate::search::privacy::begin_forget(&self.db_path)?;
+        let apply = (|| -> Result<()> {
+            let reader = BufReader::with_capacity(64 * 1024, plan_file);
+            let entries = serde_json::Deserializer::from_reader(reader)
+                .into_iter::<ForgetDeletionPlanEntry>();
+            let mut page = Vec::with_capacity(FORGET_DELETE_MAX_CONVERSATIONS);
+            let mut page_bytes = 0_u64;
+            for entry in entries {
+                let entry = entry.context("reading validated forget plan")?;
+                if !forget_delete_batch_fits(page.len(), page_bytes, entry.estimated_bytes) {
+                    self.commit_forget_delete_page(&page, &mut report)?;
+                    page.clear();
+                    page_bytes = 0;
+                }
+                page_bytes = page_bytes.saturating_add(entry.estimated_bytes);
+                page.push(entry);
+            }
+            if !page.is_empty() {
+                self.commit_forget_delete_page(&page, &mut report)?;
+            }
+            Ok(())
+        })();
+        apply.with_context(|| format!(
+            "forget stopped after committing {} conversation(s) in {} batch(es); \
+             those deletions and tombstones are durable, and search remains fenced; \
+             retry the same forget selectors with --apply to finish the remaining conversations and derived repair",
+            report.conversations_deleted, report.delete_batches_committed
+        ))?;
+        Ok(report)
+    }
+
+    fn commit_forget_delete_page(
+        &self,
+        page: &[ForgetDeletionPlanEntry],
+        report: &mut ForgetConversationsResult,
+    ) -> Result<()> {
+        let mut tx = self.conn.transaction()?;
+        let message_statistics = ForgetMessageStatisticsReader::new(&self.conn, true)?;
         tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('forget_derived_rebuild_pending', '1')",
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('forget_derived_rebuild_pending', '1')",
         )?;
         let forgotten_at_ms = Self::now_millis();
-        for key in &session_tombstones {
-            tx.execute_compat(
-                "INSERT OR REPLACE INTO forgotten_conversations
-                     (source_id, agent_slug, source_path, external_id, forgotten_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                fparams![
-                    key.source_id.as_str(),
-                    key.agent_slug.as_str(),
-                    key.source_path.as_str(),
-                    key.external_id.as_str(),
-                    forgotten_at_ms
-                ],
-            )?;
-        }
-        for path in session_only_paths.difference(&file_tombstones) {
-            tx.execute_compat(
-                "DELETE FROM forgotten_sources WHERE source_path = ?1",
-                fparams![path.as_str()],
-            )?;
-        }
-        for path in &file_tombstones {
-            let stamp = SourceFileStamp::of(Path::new(path));
-            tx.execute_compat(
-                "INSERT OR REPLACE INTO forgotten_sources
-                     (source_path, size_bytes, mtime_ms, forgotten_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                fparams![
-                    path.as_str(),
-                    stamp.size_bytes,
-                    stamp.mtime_ms,
-                    forgotten_at_ms
-                ],
-            )?;
-        }
-        for candidate in &matched {
-            delete_duplicate_conversation_rows(&tx, candidate.id)?;
+        for entry in page {
+            let candidate = &entry.candidate;
+            let mut current = tx
+                .query_row_map(
+                    &format!("{FORGET_CANDIDATE_PROJECTION} WHERE c.id = ?1"),
+                    fparams![candidate.id],
+                    decode_forget_candidate,
+                )
+                .optional()?
+                .and_then(|(_, candidate)| candidate);
+            if let Some(current) = &mut current {
+                current.payload_bytes = forget_conversation_payload_bytes(&tx, current.id)?;
+            }
+            anyhow::ensure!(
+                current.as_ref() == Some(candidate)
+                    && message_statistics.read(candidate.id, true)? == entry.statistics,
+                "canonical conversation {} changed after forget preflight; the current page was not committed",
+                candidate.id
+            );
+            match &entry.tombstone {
+                ForgetTombstone::None => {}
+                ForgetTombstone::File => {
+                    let path = candidate
+                        .source_path
+                        .as_deref()
+                        .context("file tombstone has no source path")?;
+                    let stamp = SourceFileStamp::of(Path::new(path));
+                    tx.execute_compat(
+                        "INSERT OR REPLACE INTO forgotten_sources
+                             (source_path, size_bytes, mtime_ms, forgotten_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        fparams![path, stamp.size_bytes, stamp.mtime_ms, forgotten_at_ms],
+                    )?;
+                }
+                ForgetTombstone::Session { clear_source_stamp } => {
+                    let path = candidate
+                        .source_path
+                        .as_deref()
+                        .context("session tombstone has no source path")?;
+                    let external_id = candidate
+                        .external_id
+                        .as_deref()
+                        .context("session tombstone has no external ID")?;
+                    tx.execute_compat(
+                        "INSERT OR REPLACE INTO forgotten_conversations
+                             (source_id, agent_slug, source_path, external_id, forgotten_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        fparams![
+                            candidate.source_id.as_str(),
+                            candidate.agent_slug.as_str(),
+                            path,
+                            external_id,
+                            forgotten_at_ms
+                        ],
+                    )?;
+                    if *clear_source_stamp {
+                        tx.execute_compat(
+                            "DELETE FROM forgotten_sources WHERE source_path = ?1",
+                            fparams![path],
+                        )?;
+                    }
+                }
+            }
+            delete_forgotten_conversation_rows(&tx, candidate.id)?;
         }
         clear_semantic_embed_watermark_after_deletion(&tx)?;
         tx.commit()?;
         self.invalidate_fts_messages_present_cache();
-        report.conversations_deleted = matched.len();
-        Ok(report)
+        let estimated_bytes = page.iter().fold(0_u64, |bytes, entry| {
+            bytes.saturating_add(entry.estimated_bytes)
+        });
+        report.conversations_deleted += page.len();
+        report.delete_batches_committed += 1;
+        report.max_delete_batch_conversations =
+            report.max_delete_batch_conversations.max(page.len());
+        report.max_delete_batch_estimated_bytes =
+            report.max_delete_batch_estimated_bytes.max(estimated_bytes);
+        report.oversized_conversations += page
+            .iter()
+            .filter(|entry| entry.estimated_bytes > FORGET_DELETE_TARGET_BYTES)
+            .count();
+        tracing::info!(
+            target: "cass::forget",
+            conversations_deleted = report.conversations_deleted,
+            conversations_matched = report.conversations_matched,
+            batches_committed = report.delete_batches_committed,
+            batch_conversations = page.len(),
+            estimated_bytes,
+            "forget canonical deletion page committed"
+        );
+        Ok(())
     }
 
     /// `coding_agent_session_search-uhhxy` (gh #302 ask #2): collapse
@@ -15714,22 +16041,28 @@ impl FrankenStorage {
         )? {
             ConversationInsertStatus::Inserted(conv_id) => conv_id,
             ConversationInsertStatus::Existing(existing_id) => {
-                let ExistingMessageLookup {
-                    by_idx: mut existing_messages,
-                    replay: mut existing_replay_fingerprints,
-                } = franken_existing_message_lookup(&tx, existing_id, &conv.messages)?;
                 let ExistingConversationNewMessages {
                     messages: new_messages,
                     new_chars: _planned_new_chars,
                     idx_collision_count,
                     first_collision_idx,
-                } = collect_new_messages_for_existing_conversation(
-                    existing_id,
-                    conv,
-                    &mut existing_messages,
-                    &mut existing_replay_fingerprints,
-                    "skipping replay-equivalent recovered message with shifted idx",
-                );
+                } = if let Some(plan) =
+                    franken_validate_source_prefix_overlap(&tx, existing_id, conv)?
+                {
+                    plan
+                } else {
+                    let ExistingMessageLookup {
+                        by_idx: mut existing_messages,
+                        replay: mut existing_replay_fingerprints,
+                    } = franken_existing_message_lookup(&tx, existing_id, &conv.messages)?;
+                    collect_new_messages_for_existing_conversation(
+                        existing_id,
+                        conv,
+                        &mut existing_messages,
+                        &mut existing_replay_fingerprints,
+                        "skipping replay-equivalent recovered message with shifted idx",
+                    )
+                };
                 let (inserted_last_idx, inserted_last_created_at) =
                     borrowed_messages_tail_state(&new_messages);
                 let mut inserted_indices = Vec::new();
@@ -15857,6 +16190,7 @@ impl FrankenStorage {
             let incoming_replay = message_replay_fingerprint(msg);
             if !is_openwebui_saved_snapshot(conv)
                 && conv.agent_slug != "grok_bot"
+                && !source_prefix_packet(conv)
                 && pending_replay_fingerprints.contains(&incoming_replay)
             {
                 tracing::debug!(
@@ -16013,6 +16347,7 @@ impl FrankenStorage {
             let incoming_replay = message_replay_fingerprint(msg);
             if !is_openwebui_saved_snapshot(conv)
                 && conv.agent_slug != "grok_bot"
+                && !source_prefix_packet(conv)
                 && pending_replay_fingerprints.contains(&incoming_replay)
             {
                 tracing::debug!(
@@ -16161,6 +16496,8 @@ impl FrankenStorage {
         })?;
         let existing_id = existing.id;
 
+        let prefix_plan = franken_validate_source_prefix_overlap(&tx, existing_id, conv)?;
+
         let existing_idx_lookup_start = Instant::now();
         let append_tail_state = existing.tail_state;
         let append_tail_ended_at = append_tail_state.and_then(|state| state.ended_at);
@@ -16171,7 +16508,7 @@ impl FrankenStorage {
                 state.last_message_created_at,
             )
         });
-        let used_append_tail_plan = existing_plan.is_some();
+        let used_append_tail_plan = prefix_plan.is_none() && existing_plan.is_some();
         profile.existing_idx_lookup_duration += existing_idx_lookup_start.elapsed();
 
         let dedupe_filter_start = Instant::now();
@@ -16180,7 +16517,9 @@ impl FrankenStorage {
             new_chars,
             idx_collision_count,
             first_collision_idx,
-        } = if let Some(existing_plan) = existing_plan {
+        } = if let Some(prefix_plan) = prefix_plan {
+            prefix_plan
+        } else if let Some(existing_plan) = existing_plan {
             existing_plan
         } else {
             let ExistingMessageLookup {
@@ -16355,6 +16694,7 @@ impl FrankenStorage {
         defer_lexical_updates: bool,
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
+        let prefix_plan = franken_validate_source_prefix_overlap(tx, conversation_id, conv)?;
         let append_tail_ended_at = append_tail_state.and_then(|state| state.ended_at);
         let append_plan = append_tail_state.as_ref().and_then(|state| {
             collect_append_only_tail_messages(
@@ -16363,13 +16703,15 @@ impl FrankenStorage {
                 state.last_message_created_at,
             )
         });
-        let used_append_tail_plan = append_plan.is_some();
+        let used_append_tail_plan = prefix_plan.is_none() && append_plan.is_some();
         let ExistingConversationNewMessages {
             messages: new_messages,
             new_chars: _planned_new_chars,
             idx_collision_count,
             first_collision_idx,
-        } = if let Some(append_plan) = append_plan {
+        } = if let Some(prefix_plan) = prefix_plan {
+            prefix_plan
+        } else if let Some(append_plan) = append_plan {
             append_plan
         } else {
             let ExistingMessageLookup {
@@ -16514,6 +16856,41 @@ impl FrankenStorage {
     /// rolls the create-or-clear operation and every insert back together.
     pub fn rebuild_fts(&self) -> Result<()> {
         self.rebuild_fts_via_frankensqlite().map(|_| ())
+    }
+
+    /// Remove forgotten rows from the optional SQLite fallback, respecting
+    /// the same corpus-size bound as index maintenance. An oversized shadow
+    /// must be retired, not recreated by a full-archive transaction after the
+    /// canonical deletion commits (GH #565). The caller still rebuilds the
+    /// authoritative lexical index before clearing the privacy fence.
+    pub(crate) fn rebuild_search_fallback_after_forget(&self) -> Result<ForgetFtsRebuildOutcome> {
+        self.rebuild_search_fallback_after_forget_with_bound(fts_shadow_max_messages())
+    }
+
+    fn rebuild_search_fallback_after_forget_with_bound(
+        &self,
+        bound_messages: Option<u64>,
+    ) -> Result<ForgetFtsRebuildOutcome> {
+        let corpus_messages = self.fts_shadow_corpus_messages()?;
+        if let Some(bound_messages) = bound_messages
+            && corpus_messages > bound_messages
+        {
+            let detail = fts_shadow_not_viable_detail(corpus_messages, bound_messages);
+            if !self.fts_shadow_retirement_matches(&detail)? {
+                self.drop_fts_shadow_as_not_viable(&detail)?;
+            }
+            return Ok(ForgetFtsRebuildOutcome::Retired {
+                corpus_messages,
+                bound_messages,
+            });
+        }
+
+        // A large forget can bring an archive back under the bound. Clear
+        // the obsolete retirement marker only after its replacement exists.
+        self.rebuild_fts()?;
+        self.clear_fts_shadow_not_viable_marker()?;
+        self.record_fallback_fts_repair_pending(None)?;
+        Ok(ForgetFtsRebuildOutcome::Rebuilt { corpus_messages })
     }
 
     /// Best-effort repair for the derived SQLite FTS fallback index.
@@ -19239,6 +19616,7 @@ impl FrankenStorage {
                             let incoming_replay = message_replay_fingerprint(msg);
                             if pending_messages.contains_key(&msg.idx)
                                 || (!native_messages_are_reconciled(conv)
+                                    && !source_prefix_packet(conv)
                                     && pending_replay_fingerprints.contains(&incoming_replay))
                             {
                                 continue;
@@ -20164,6 +20542,19 @@ pub(crate) enum FtsShadowViability {
     },
 }
 
+/// Truthful completion state for forget's optional in-database FTS fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum ForgetFtsRebuildOutcome {
+    Rebuilt {
+        corpus_messages: u64,
+    },
+    Retired {
+        corpus_messages: u64,
+        bound_messages: u64,
+    },
+}
+
 /// The one sentence every surface (index log, status marker, doctor) uses
 /// for a shadow the engine cannot materialize.
 /// GH #374: frankensqlite versions before its canonical-shadow fix created the
@@ -20837,7 +21228,18 @@ fn franken_insert_conversation(
     workspace_id: Option<i64>,
     conv: &Conversation,
 ) -> Result<Option<i64>> {
-    let (metadata_json_str, metadata_bin) = franken_metadata_insert_payload(&conv.metadata_json)?;
+    let prefix = source_prefix_receipt(conv)?;
+    let mut metadata = Cow::Borrowed(&conv.metadata_json);
+    if let Some(prefix) = &prefix {
+        set_source_prefix_requirement(metadata.to_mut(), prefix.provider)?;
+    }
+    let (metadata_json_str, metadata_bin) = franken_metadata_insert_payload(metadata.as_ref())?;
+    if prefix.is_some() {
+        ensure_source_prefix_metadata_budget(
+            metadata_json_str.as_deref(),
+            metadata_bin.as_deref(),
+        )?;
+    }
     let (last_message_idx, last_message_created_at) = conversation_tail_state(conv);
     let metadata_bin_bytes = metadata_bin.as_deref();
 
@@ -21067,10 +21469,12 @@ fn franken_append_insert_new_messages<'a>(
 ) -> Result<Vec<(i64, &'a Message)>> {
     let mut inserted = Vec::with_capacity(messages.len());
     for msg in messages {
-        if native_messages_are_reconciled(conv) {
+        if native_messages_are_reconciled(conv) || source_prefix_packet(conv) {
             // Native-ID reconciliation proved this index new in this
             // transaction. A conflicting writer must abort/retry the packet,
             // never silently discard its new native entry via OR IGNORE.
+            // Codex prefixes have likewise checked every occupied incoming
+            // index against canonical content in this transaction.
             inserted.push((franken_insert_new_message(tx, conversation_id, msg)?, *msg));
             continue;
         }
@@ -21517,6 +21921,375 @@ fn franken_existing_message_lookup_with_pending(
     Ok(lookup)
 }
 
+/// An expected disagreement between one source and retained canonical
+/// history. Only this typed domain refusal may be isolated by a source-scoped
+/// caller; malformed metadata, database failures and cleanup failures remain
+/// terminal. The identity never contains transcript payloads.
+#[derive(Debug, Error)]
+#[error("{reason}")]
+pub(crate) struct CodexCanonicalRefusal {
+    pub(crate) provider: crate::connectors::codex::StablePrefixProvider,
+    pub(crate) source_path: PathBuf,
+    pub(crate) external_id: Option<String>,
+    pub(crate) conversation_id: i64,
+    pub(crate) reason: CodexCanonicalRefusalReason,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum CodexCanonicalRefusalReason {
+    #[error("source canonical history requires prefix admission; parser-mode reconciliation is required")]
+    PrefixRequired,
+    #[error("source prefix is shorter than canonical history; reconciliation is required")]
+    HistoryBeyondPrefix,
+    #[error("source prefix differs from canonical message idx {0}; reconciliation is required")]
+    ProjectionMismatch(i64),
+}
+
+impl CodexCanonicalRefusal {
+    fn new(
+        provider: crate::connectors::codex::StablePrefixProvider,
+        conv: &Conversation,
+        conversation_id: i64,
+        reason: CodexCanonicalRefusalReason,
+    ) -> Self {
+        Self {
+            provider,
+            source_path: conv.source_path.clone(),
+            external_id: conv.external_id.clone(),
+            conversation_id,
+            reason,
+        }
+    }
+}
+
+fn source_prefix_packet(conv: &Conversation) -> bool {
+    conv.metadata_json.pointer("/cass").is_some_and(|cass| {
+        crate::connectors::codex::StablePrefixProvider::ALL
+            .iter()
+            .any(|provider| cass.get(provider.metadata_key()).is_some())
+    })
+}
+
+fn source_prefix_receipt(
+    conv: &Conversation,
+) -> Result<Option<crate::connectors::codex::StablePrefixReceipt>> {
+    if !source_prefix_packet(conv) {
+        return Ok(None);
+    }
+    let metadata_context = match conv.agent_slug.as_str() {
+        "codex" => "invalid Codex prefix metadata at canonical admission",
+        "claude_code" => "invalid Claude prefix metadata at canonical admission",
+        _ => "invalid source prefix metadata at canonical admission",
+    };
+    let receipt = crate::connectors::codex::metadata_receipt(&conv.metadata_json)
+        .context(metadata_context)?
+        .context("missing source prefix metadata at canonical admission")?;
+    let projection_len = i64::try_from(receipt.message_count)
+        .context("source prefix message count exceeds canonical index range")?;
+    anyhow::ensure!(
+        conv.agent_slug == receipt.provider.slug()
+            && conv.source_path == receipt.source_path
+            && receipt.schema_version == 1
+            && receipt.committed_bytes > 0
+            && receipt.committed_bytes <= receipt.admitted_bytes
+            && projection_len > 0
+            && conv.messages.len() <= receipt.message_count,
+        "invalid source prefix provider, path or projection at canonical admission"
+    );
+    let mut previous_idx = None;
+    for message in &conv.messages {
+        anyhow::ensure!(
+            message.idx >= 0
+                && message.idx < projection_len
+                && previous_idx.is_none_or(|previous| message.idx > previous),
+            "source prefix slice has invalid or repeated message indices"
+        );
+        previous_idx = Some(message.idx);
+    }
+    Ok(Some(receipt))
+}
+
+const MAX_SOURCE_PREFIX_METADATA_BYTES: usize = 256 * 1024;
+
+fn ensure_source_prefix_metadata_budget(json: Option<&str>, binary: Option<&[u8]>) -> Result<()> {
+    anyhow::ensure!(
+        json.map_or(0, str::len)
+            .saturating_add(binary.map_or(0, <[u8]>::len))
+            <= MAX_SOURCE_PREFIX_METADATA_BYTES,
+        "source canonical integrity metadata exceeds its byte budget; reconciliation is required"
+    );
+    Ok(())
+}
+
+/// A canonical protocol requirement, not a source or publication receipt. It
+/// survives a later parser mode or source-ledger-key change, including a
+/// regular source becoming an explicitly selected symlink or compressed file.
+fn set_source_prefix_requirement(
+    metadata: &mut serde_json::Value,
+    provider: crate::connectors::codex::StablePrefixProvider,
+) -> Result<bool> {
+    if metadata.is_null() {
+        *metadata = serde_json::json!({});
+    }
+    let object = metadata.as_object_mut().context(
+        "cannot preserve non-object source metadata while requiring prefix admission",
+    )?;
+    let cass = object.entry("cass").or_insert_with(|| serde_json::json!({}));
+    if cass.is_null() {
+        *cass = serde_json::json!({});
+    }
+    let cass = cass.as_object_mut().context(
+        "cannot preserve non-object CASS metadata while requiring source prefix admission",
+    )?;
+    if cass.get(provider.requirement_key()) == Some(&serde_json::Value::Bool(true)) {
+        return Ok(false);
+    }
+    cass.insert(
+        provider.requirement_key().to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    Ok(true)
+}
+
+/// Bound both stored representations before returning either from SQLite.
+/// Unlike display-oriented compatibility readers, corruption must not become
+/// empty metadata and thereby erase an existing integrity requirement.
+fn franken_source_integrity_metadata(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+) -> Result<serde_json::Value> {
+    let (encoded_bytes, json, binary): (i64, Option<String>, Option<Vec<u8>>) = tx.query_row_map(
+        "SELECT COALESCE(length(CAST(metadata_json AS BLOB)), 0) + \
+                       COALESCE(length(CAST(metadata_bin AS BLOB)), 0), \
+                CASE WHEN COALESCE(length(CAST(metadata_json AS BLOB)), 0) + \
+                               COALESCE(length(CAST(metadata_bin AS BLOB)), 0) <= ?2 \
+                     THEN metadata_json ELSE NULL END, \
+                CASE WHEN COALESCE(length(CAST(metadata_json AS BLOB)), 0) + \
+                               COALESCE(length(CAST(metadata_bin AS BLOB)), 0) <= ?2 \
+                     THEN metadata_bin ELSE NULL END \
+         FROM conversations WHERE id = ?1",
+        fparams![conversation_id, MAX_SOURCE_PREFIX_METADATA_BYTES as i64],
+        |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+    )?;
+    anyhow::ensure!(
+        (0..=MAX_SOURCE_PREFIX_METADATA_BYTES as i64).contains(&encoded_bytes),
+        "source canonical integrity metadata exceeds its byte budget; reconciliation is required"
+    );
+    if let Some(bytes) = binary.as_deref().filter(|bytes| !bytes.is_empty()) {
+        rmp_serde::from_slice(bytes).context("invalid canonical source MessagePack metadata")
+    } else if let Some(json) = json.as_deref() {
+        serde_json::from_str(json).context("invalid canonical source JSON metadata")
+    } else {
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// The external key is the canonical identity; source-path aliases are valid.
+/// A stale or misbound derived lookup must never direct a prefix append at a
+/// foreign canonical row after a successful earlier preflight.
+fn franken_check_source_canonical_identity(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &Conversation,
+    provider: crate::connectors::codex::StablePrefixProvider,
+) -> Result<()> {
+    let Some(external_id) = conv.external_id.as_deref() else {
+        return Ok(());
+    };
+    let matches: Option<i64> = tx
+        .query_row_map(
+            "SELECT 1 FROM conversations
+             WHERE id = ?1 AND source_id = ?2 AND external_id = ?3
+               AND agent_id = (SELECT id FROM agents WHERE slug = ?4)
+             LIMIT 1",
+            fparams![
+                conversation_id,
+                conv.source_id.as_str(),
+                external_id,
+                provider.slug()
+            ],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    anyhow::ensure!(
+        matches == Some(1),
+        "source canonical target disagrees with its exact external identity"
+    );
+    Ok(())
+}
+
+/// A source receipt proves the parser's bytes, not that an older archive used
+/// the same message projection. Check actual canonical rows before any append
+/// or replay shortcut, including archives created before prefix receipts.
+///
+/// The caller has resolved the real conversation ID inside this transaction
+/// and supplied normalized, already-redacted messages. Do not re-read source
+/// text or compare against the unredacted parser digest here. Each indexed
+/// equality query returns at most one integer; stored transcript bodies are
+/// never materialized into a second, unbounded in-memory collection.
+/// Identity has already been checked before the bounded metadata read. This
+/// planner is read-only; the write wrapper alone persists the protocol marker.
+fn franken_plan_source_prefix_overlap<'a>(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &'a Conversation,
+    canonical_metadata: &serde_json::Value,
+) -> Result<Option<ExistingConversationNewMessages<'a>>> {
+    use crate::connectors::codex::StablePrefixProvider;
+    let receipt = source_prefix_receipt(conv)?;
+    let Some(provider) = StablePrefixProvider::from_slug(&conv.agent_slug) else {
+        return Ok(None);
+    };
+    let requires_prefix = |candidate: StablePrefixProvider| {
+        canonical_metadata.get("cass").is_some_and(|cass| {
+            cass.get(candidate.requirement_key()).is_some()
+                || cass.get(candidate.metadata_key()).is_some()
+        })
+    };
+    let providers = StablePrefixProvider::ALL;
+    anyhow::ensure!(
+        !providers
+            .iter()
+            .any(|candidate| *candidate != provider && requires_prefix(*candidate)),
+        "canonical source prefix provider differs; reconciliation is required"
+    );
+    let Some(receipt) = receipt else {
+        if requires_prefix(provider) {
+            return Err(CodexCanonicalRefusal::new(
+                provider,
+                conv,
+                conversation_id,
+                CodexCanonicalRefusalReason::PrefixRequired,
+            )
+            .into());
+        }
+        return Ok(None);
+    };
+    let projection_len = i64::try_from(receipt.message_count)
+        .context("source prefix message count exceeds canonical index range")?;
+    // A packet may be one bounded slice of a larger admitted projection. Its
+    // final idx is not the source boundary; the unchanged receipt carries it.
+    for direction in ["ASC", "DESC"] {
+        let sql = format!(
+            "SELECT idx FROM messages INDEXED BY sqlite_autoindex_messages_1 \
+             WHERE conversation_id = ?1 ORDER BY idx {direction} LIMIT 1"
+        );
+        let canonical_idx = tx
+            .query_row_map(&sql, fparams![conversation_id], |row| {
+                row.get_typed::<i64>(0)
+            })
+            .optional()?;
+        if canonical_idx.is_some_and(|idx| idx < 0 || idx >= projection_len) {
+            return Err(CodexCanonicalRefusal::new(
+                provider,
+                conv,
+                conversation_id,
+                CodexCanonicalRefusalReason::HistoryBeyondPrefix,
+            )
+            .into());
+        }
+    }
+    let mut messages = Vec::new();
+    let mut new_chars = 0_i64;
+    for message in &conv.messages {
+        let matches = tx
+            .query_row_map(
+                "SELECT CASE WHEN \
+                 (CASE WHEN role = 'assistant' THEN 'agent' ELSE role END) IS ?3 \
+                 AND author IS ?4 AND created_at IS ?5 AND content IS ?6 \
+                 THEN 1 ELSE 0 END \
+             FROM messages INDEXED BY sqlite_autoindex_messages_1 \
+             WHERE conversation_id = ?1 AND idx = ?2 LIMIT 1",
+                fparams![
+                    conversation_id,
+                    message.idx,
+                    role_as_str(&message.role),
+                    message.author.as_deref(),
+                    message.created_at,
+                    message.content.as_str()
+                ],
+                |row| row.get_typed::<i64>(0),
+            )
+            .optional()?;
+        if matches == Some(0) {
+            return Err(CodexCanonicalRefusal::new(
+                provider,
+                conv,
+                conversation_id,
+                CodexCanonicalRefusalReason::ProjectionMismatch(message.idx),
+            )
+            .into());
+        }
+        if matches.is_none() {
+            messages.push(message);
+            new_chars = new_chars.saturating_add(i64::try_from(message.content.len())?);
+        }
+    }
+    Ok(Some(ExistingConversationNewMessages {
+        messages,
+        new_chars,
+        idx_collision_count: 0,
+        first_collision_idx: None,
+    }))
+}
+
+/// Prepare the prospective protocol marker entirely in memory. Both read
+/// preflight and the write transaction validate the same metadata shape and
+/// encoded budget; only the write wrapper publishes these bytes.
+fn source_prefix_metadata_update(
+    metadata: &serde_json::Value,
+    provider: crate::connectors::codex::StablePrefixProvider,
+) -> Result<Option<MetadataInsertPayload<'static>>> {
+    let mut metadata = metadata.clone();
+    if !set_source_prefix_requirement(&mut metadata, provider)? {
+        return Ok(None);
+    }
+    let (json, binary) = franken_metadata_insert_payload(&metadata)?;
+    ensure_source_prefix_metadata_budget(json.as_deref(), binary.as_deref())?;
+    Ok(Some((
+        json.map(|text| Cow::Owned(text.into_owned())),
+        binary,
+    )))
+}
+
+/// Repeat identity and overlap checks inside the canonical write transaction,
+/// then persist the protocol requirement with its rows and completion receipt.
+fn franken_validate_source_prefix_overlap<'a>(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &'a Conversation,
+) -> Result<Option<ExistingConversationNewMessages<'a>>> {
+    use crate::connectors::codex::StablePrefixProvider;
+    // Validate foreign/malformed prefix evidence before skipping unsupported
+    // agents, as required by the shared Codex/Claude admission contract.
+    let receipt = source_prefix_receipt(conv)?;
+    let Some(provider) = StablePrefixProvider::from_slug(&conv.agent_slug) else {
+        return Ok(None);
+    };
+    franken_check_source_canonical_identity(tx, conversation_id, conv, provider)?;
+    let canonical_metadata = franken_source_integrity_metadata(tx, conversation_id)?;
+    // Structural/encoded-budget failures are terminal, even when the same
+    // source would also disagree with retained canonical messages.
+    let metadata_update = if receipt.is_some() {
+        source_prefix_metadata_update(&canonical_metadata, provider)?
+    } else {
+        None
+    };
+    let plan =
+        franken_plan_source_prefix_overlap(tx, conversation_id, conv, &canonical_metadata)?;
+    if let Some((json, binary)) = metadata_update {
+        let updated = tx.execute_compat(
+            "UPDATE conversations SET metadata_json = ?1, metadata_bin = ?2 WHERE id = ?3",
+            fparams![json.as_deref(), binary.as_deref(), conversation_id],
+        )?;
+        anyhow::ensure!(
+            updated == 1,
+            "canonical source metadata disappeared during prefix admission"
+        );
+    }
+    Ok(plan)
+}
+
 fn franken_collect_batched_existing_new_messages<'a>(
     tx: &FrankenTransaction<'_>,
     conversation_id: i64,
@@ -21529,6 +22302,9 @@ fn franken_collect_batched_existing_new_messages<'a>(
     HashMap<i64, MessageMergeFingerprint>,
     HashSet<MessageReplayFingerprint>,
 )> {
+    if let Some(plan) = franken_validate_source_prefix_overlap(tx, conversation_id, conv)? {
+        return Ok((plan, HashMap::new(), HashSet::new()));
+    }
     if native_messages_are_reconciled(conv) {
         return Ok((
             reconciled_native_messages(conv),
@@ -22191,6 +22967,29 @@ const TOKEN_DAILY_STATS_REBUILD_STAGE_TABLE: &str = "token_daily_stats_rebuild_s
 const TOKEN_DAILY_STATS_REBUILD_CURSOR_KEY: &str = "token_daily_stats_rebuild_cursor";
 /// Same-row ledger revisions must invalidate both resumed and active rebuilds.
 const TOKEN_USAGE_REVISION_GENERATION_META_KEY: &str = "token_usage_revision_generation";
+
+/// Seek the conversation index once for scalar bounds and cardinality. A
+/// fresh unbounded rowid scan otherwise visits the archive for every
+/// conversation, even when the returned page is tiny. Cardinality limits the
+/// final page to the remaining matches, so its LIMIT stops at the last row
+/// without depending on an upper-bound predicate becoming a range exit.
+const FORGET_TOKEN_USAGE_BOUNDS_SQL: &str =
+    "SELECT MIN(id), MAX(id), COUNT(*) FROM token_usage INDEXED BY idx_token_usage_conv
+     WHERE conversation_id = ?1";
+const FORGET_TOKEN_USAGE_PAGE_SIZE: usize = 128;
+
+/// The pinned engine cannot stream ORDER BY id from the conversation index's
+/// implicit rowid suffix. Keep the ordered rowid lane inside the indexed
+/// bounds, with an early LIMIT and no sorter (GH #565). Interleaved ledger
+/// IDs can still require reading unrelated rows within that span; these
+/// bounds remove unrelated prefixes and tails, not every intervening row.
+const FORGET_TOKEN_USAGE_PAGE_SQL: &str =
+    "SELECT id, day_id, role, COALESCE(model_family, 'unknown'),
+            input_tokens, output_tokens, cache_read_tokens,
+            cache_creation_tokens, thinking_tokens,
+            has_tool_calls, tool_call_count, content_chars, estimated_cost_usd
+     FROM token_usage NOT INDEXED
+     WHERE conversation_id = ?1 AND id >= ?2 AND id <= ?3 ORDER BY id LIMIT ?4";
 
 /// Same upsert as the live-table writer, addressed to `table` — which must be
 /// one of the two compile-time table-name constants above (never caller
@@ -22920,6 +23719,245 @@ impl FrankenStorage {
         self.rebuild_token_daily_stats_with_progress(None, None)
     }
 
+    /// Rebuild the Track B rollup behind forget's durable reader fence. The
+    /// normal staged rebuild preserves a readable last-good generation; forget
+    /// must keep that generation unreadable anyway, so it can clear and refill
+    /// the live table in fixed pages without an archive-sized final publish.
+    pub(crate) fn rebuild_token_daily_stats_after_forget(&self) -> Result<usize> {
+        self.rebuild_token_daily_stats_after_forget_with_control(None, None)
+    }
+
+    fn rebuild_token_daily_stats_after_forget_with_control(
+        &self,
+        heartbeat: Option<&dyn Fn()>,
+        control: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<usize> {
+        self.require_forget_derived_repair()?;
+        if let Some(control) = control {
+            control()?;
+        }
+        let ledger = token_daily_stats_ledger_fingerprint(&self.conn)?;
+        // A previous ordinary staged rebuild cannot certify this replacement.
+        // Its disk stage may remain, but without its cursor the next ordinary
+        // rebuild will reset it instead of adding deltas to the wrong prefix.
+        self.conn.execute_compat(
+            "DELETE FROM meta WHERE key = ?1",
+            fparams![TOKEN_DAILY_STATS_REBUILD_CURSOR_KEY],
+        )?;
+        self.delete_derived_rows_in_pages(
+            "SELECT rowid FROM token_daily_stats NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+            "DELETE FROM token_daily_stats WHERE rowid IN",
+            fparams![],
+            heartbeat,
+            control,
+        )?;
+
+        let usage_bounds_statement = self.conn.prepare(FORGET_TOKEN_USAGE_BOUNDS_SQL)?;
+        let mut next_conversation_id = Some(i64::MIN);
+        let mut processed_conversations = 0_usize;
+        let mut processed_usage_rows = 0_usize;
+        while let Some(lower) = next_conversation_id {
+            if let Some(control) = control {
+                control()?;
+            }
+            let conversations = self.conn.query_map_collect(
+                "SELECT c.id, c.started_at, c.source_id,
+                        COALESCE((SELECT a.slug FROM agents a WHERE a.id = c.agent_id), 'unknown')
+                 FROM conversations c WHERE c.id >= ?1 ORDER BY c.id LIMIT 128",
+                fparams![lower],
+                |row| {
+                    Ok((
+                        row.get_typed::<i64>(0)?,
+                        row.get_typed::<Option<i64>>(1)?,
+                        row.get_typed::<String>(2)?,
+                        row.get_typed::<String>(3)?,
+                    ))
+                },
+            )?;
+            let Some(last) = conversations.last() else {
+                break;
+            };
+            next_conversation_id = last.0.checked_add(1);
+
+            for (conversation_id, started_at, source_id, agent_slug) in conversations {
+                if let Some(control) = control {
+                    control()?;
+                }
+                let bounds = usage_bounds_statement
+                    .query_row_with_params(&[SqliteValue::Integer(conversation_id)])?;
+                let (mut next_usage_id, upper_usage_id, mut remaining_usage_rows) = match (
+                    bounds.get_typed::<Option<i64>>(0)?,
+                    bounds.get_typed::<Option<i64>>(1)?,
+                    bounds.get_typed::<i64>(2)?,
+                ) {
+                    (Some(lower), Some(upper), count) if lower <= upper && count > 0 => {
+                        (Some(lower), upper, count)
+                    }
+                    (None, None, 0) => (None, i64::MIN, 0),
+                    _ => bail!("inconsistent token_usage bounds for conversation {conversation_id}"),
+                };
+                let mut session_model_family = String::from("unknown");
+                while let Some(lower) = next_usage_id {
+                    if let Some(control) = control {
+                        control()?;
+                    }
+                    let requested_rows =
+                        remaining_usage_rows.min(FORGET_TOKEN_USAGE_PAGE_SIZE as i64);
+                    let usage_rows = self.conn.query_map_collect(
+                        FORGET_TOKEN_USAGE_PAGE_SQL,
+                        fparams![conversation_id, lower, upper_usage_id, requested_rows],
+                        |row| {
+                            Ok((
+                                row.get_typed::<i64>(0)?,
+                                row.get_typed::<i64>(1)?,
+                                row.get_typed::<String>(2)?,
+                                row.get_typed::<String>(3)?,
+                                row.get_typed::<Option<i64>>(4)?,
+                                row.get_typed::<Option<i64>>(5)?,
+                                row.get_typed::<Option<i64>>(6)?,
+                                row.get_typed::<Option<i64>>(7)?,
+                                row.get_typed::<Option<i64>>(8)?,
+                                row.get_typed::<i64>(9)?,
+                                row.get_typed::<i64>(10)?,
+                                row.get_typed::<i64>(11)?,
+                                row.get_typed::<Option<f64>>(12)?,
+                            ))
+                        },
+                    )?;
+                    anyhow::ensure!(
+                        usage_rows.len() == usize::try_from(requested_rows)?,
+                        "token_usage changed during bounded forget repair for conversation {conversation_id}: expected {requested_rows} rows, got {}",
+                        usage_rows.len()
+                    );
+                    let last = usage_rows.last().context("missing bounded token_usage page")?;
+                    anyhow::ensure!(
+                        last.0 >= lower && last.0 <= upper_usage_id,
+                        "token_usage page left its indexed bounds for conversation {conversation_id}"
+                    );
+                    remaining_usage_rows -= requested_rows;
+                    next_usage_id = if remaining_usage_rows == 0 {
+                        anyhow::ensure!(
+                            last.0 == upper_usage_id,
+                            "token_usage ended before its indexed maximum for conversation {conversation_id}"
+                        );
+                        None
+                    } else {
+                        Some(
+                            last.0
+                                .checked_add(1)
+                                .filter(|next| *next <= upper_usage_id)
+                                .context("token_usage ended before its indexed row count")?,
+                        )
+                    };
+                    processed_usage_rows = processed_usage_rows.saturating_add(usage_rows.len());
+                    // The aggregate is flushed per ledger page, never per
+                    // conversation: one long session can span arbitrarily
+                    // many days/model families without growing this map.
+                    let mut aggregate = TokenStatsAggregator::new();
+                    for (
+                        _,
+                        day_id,
+                        role,
+                        model_family,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_creation_tokens,
+                        thinking_tokens,
+                        has_tool_calls,
+                        tool_call_count,
+                        content_chars,
+                        estimated_cost_usd,
+                    ) in usage_rows
+                    {
+                        if model_family != "unknown" {
+                            session_model_family = model_family.clone();
+                        }
+                        let usage = crate::connectors::ExtractedTokenUsage {
+                            model_name: None,
+                            provider: None,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_creation_tokens,
+                            thinking_tokens,
+                            service_tier: None,
+                            has_tool_calls: has_tool_calls != 0,
+                            tool_call_count: u32::try_from(tool_call_count.max(0)).unwrap_or(0),
+                            data_source: franken_agent_detection::TokenDataSource::Api,
+                        };
+                        aggregate.record(
+                            &agent_slug,
+                            &source_id,
+                            day_id,
+                            &model_family,
+                            &role,
+                            &usage,
+                            content_chars,
+                            estimated_cost_usd.unwrap_or(0.0),
+                        );
+                    }
+                    let entries = aggregate.expand();
+                    let mut tx = self.conn.transaction()?;
+                    franken_update_token_daily_stats_batched_in_tx(&tx, &entries)?;
+                    if let Some(control) = control {
+                        control()?;
+                    }
+                    tx.commit()?;
+                    if let Some(heartbeat) = heartbeat {
+                        heartbeat();
+                    }
+                }
+
+                let mut sessions = TokenStatsAggregator::new();
+                sessions.record_session(
+                    &agent_slug,
+                    &source_id,
+                    started_at.map(Self::day_id_from_millis).unwrap_or(0),
+                    &session_model_family,
+                );
+                if let Some(control) = control {
+                    control()?;
+                }
+                let mut tx = self.conn.transaction()?;
+                franken_update_token_daily_stats_batched_in_tx(&tx, &sessions.expand())?;
+                if let Some(control) = control {
+                    control()?;
+                }
+                tx.commit()?;
+                processed_conversations += 1;
+                if let Some(heartbeat) = heartbeat {
+                    heartbeat();
+                }
+            }
+            tracing::info!(
+                target: "cass::analytics",
+                processed_conversations,
+                processed_usage_rows,
+                "forget token_daily_stats rebuild progress"
+            );
+        }
+
+        // Keep the privacy fence pending if a writer outside maintenance
+        // ownership changed the ledger. A retry clears this partial rollup.
+        if let Some(control) = control {
+            control()?;
+        }
+        let mut tx = self.conn.transaction()?;
+        let ledger_after = token_daily_stats_ledger_fingerprint(&self.conn)?;
+        anyhow::ensure!(
+            ledger_after.fingerprint() == ledger.fingerprint(),
+            "token_usage ledger changed during bounded forget repair; retry the forget to rebuild its rollup"
+        );
+        let rows: i64 = tx.query_row_map(
+            "SELECT COUNT(*) FROM token_daily_stats",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        tx.commit()?;
+        usize::try_from(rows).context("invalid rebuilt token_daily_stats row count")
+    }
+
     fn rebuild_token_daily_stats_with_progress(
         &self,
         heartbeat: Option<&dyn Fn()>,
@@ -23242,6 +24280,159 @@ impl FrankenStorage {
         Ok(rows_created)
     }
 
+    /// Delete only the next fixed page of derived rowids in each transaction.
+    /// The select must use `rowid >= ?1 ORDER BY rowid LIMIT 128`; deleting by explicit
+    /// rowids avoids the engine's whole-table mutation materialization path.
+    /// The local keyset includes negative and maximum ids and never revisits
+    /// an out-of-scope prefix. Retrying starts from the first remaining row.
+    fn delete_derived_rows_in_pages(
+        &self,
+        select_sql: &'static str,
+        delete_prefix: &'static str,
+        parameters: &[ParamValue],
+        heartbeat: Option<&dyn Fn()>,
+        control: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<()> {
+        let mut next_id = Some(i64::MIN);
+        while let Some(lower) = next_id {
+            if let Some(control) = control {
+                control()?;
+            }
+            let mut tx = self.conn.transaction()?;
+            let mut page_parameters = vec![ParamValue::from(lower)];
+            page_parameters.extend_from_slice(parameters);
+            let ids: Vec<i64> =
+                tx.query_map_collect(select_sql, &page_parameters, |row| row.get_typed(0))?;
+            anyhow::ensure!(ids.len() <= 128, "derived reset exceeded its row budget");
+            if ids.is_empty() {
+                tx.rollback()?;
+                break;
+            }
+            next_id = ids.last().and_then(|id| id.checked_add(1));
+            let deleted = delete_rows_by_i64_chunks(&tx, delete_prefix, &ids)?;
+            anyhow::ensure!(deleted == ids.len(), "derived reset lost selected rows");
+            if let Some(control) = control {
+                control()?;
+            }
+            tx.commit()?;
+            if let Some(heartbeat) = heartbeat {
+                heartbeat();
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_analytics_in_bounded_pages(
+        &self,
+        cutoff: Option<(i64, i64)>,
+        heartbeat: Option<&dyn Fn()>,
+        control: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<()> {
+        if let Some(control) = control {
+            control()?;
+        }
+        // No later OMP repair may resume additive deltas over a reset prefix,
+        // including a reset interrupted between two page commits.
+        let mut tx = self.conn.transaction()?;
+        tx.execute_compat(
+            "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
+            fparams![
+                LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
+                LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY,
+                LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY
+            ],
+        )?;
+        tx.commit()?;
+
+        for (whole_table, recent_rows, delete_prefix, hourly) in [
+            (
+                "SELECT rowid FROM message_metrics NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+                "SELECT rowid FROM message_metrics NOT INDEXED WHERE rowid >= ?1 AND day_id >= ?2 ORDER BY rowid LIMIT 128",
+                "DELETE FROM message_metrics WHERE rowid IN",
+                false,
+            ),
+            (
+                "SELECT rowid FROM usage_hourly NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+                "SELECT rowid FROM usage_hourly NOT INDEXED WHERE rowid >= ?1 AND hour_id >= ?2 ORDER BY rowid LIMIT 128",
+                "DELETE FROM usage_hourly WHERE rowid IN",
+                true,
+            ),
+            (
+                "SELECT rowid FROM usage_daily NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+                "SELECT rowid FROM usage_daily NOT INDEXED WHERE rowid >= ?1 AND day_id >= ?2 ORDER BY rowid LIMIT 128",
+                "DELETE FROM usage_daily WHERE rowid IN",
+                false,
+            ),
+            (
+                "SELECT rowid FROM usage_models_daily NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+                "SELECT rowid FROM usage_models_daily NOT INDEXED WHERE rowid >= ?1 AND day_id >= ?2 ORDER BY rowid LIMIT 128",
+                "DELETE FROM usage_models_daily WHERE rowid IN",
+                false,
+            ),
+        ] {
+            if let Some((day, hour)) = cutoff {
+                self.delete_derived_rows_in_pages(
+                    recent_rows,
+                    delete_prefix,
+                    fparams![if hourly { hour } else { day }],
+                    heartbeat,
+                    control,
+                )?;
+            } else {
+                self.delete_derived_rows_in_pages(
+                    whole_table,
+                    delete_prefix,
+                    fparams![],
+                    heartbeat,
+                    control,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve dimensions only for the current payload page, using bounded
+    /// primary-key probes. A joined LIMIT can materialize the entire archive
+    /// in FrankenSQLite; an archive-wide dimensions map also defeats a page
+    /// bound when many short conversations are retained (GH #565).
+    fn analytics_dimensions_for_page(
+        &self,
+        rows: &[AnalyticsMessageRow],
+    ) -> Result<HashMap<i64, AnalyticsConversationDim>> {
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|row| row.conversation_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut dimensions = HashMap::with_capacity(ids.len());
+        for page in ids.chunks(128) {
+            let parameters: Vec<_> = page.iter().copied().map(ParamValue::from).collect();
+            let values = self.conn.query_map_collect(
+                &format!(
+                    "SELECT c.id, c.started_at, c.source_id, c.workspace_id,
+                            COALESCE((SELECT a.slug FROM agents a WHERE a.id = c.agent_id), 'unknown')
+                     FROM conversations c WHERE c.id IN ({})",
+                    sql_placeholders(page.len())
+                ),
+                &parameters,
+                |row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        AnalyticsConversationDim {
+                            started_at: row.get_typed(1)?,
+                            source_id: row.get_typed(2)?,
+                            workspace_id: row.get_typed(3)?,
+                            agent_slug: row.get_typed(4)?,
+                        },
+                    ))
+                },
+            )?;
+            dimensions.extend(values);
+        }
+        Ok(dimensions)
+    }
+
     /// Rebuild analytics tables (message_metrics + rollups) from existing
     /// messages in the database. Does NOT re-parse raw agent session files.
     ///
@@ -23271,9 +24462,11 @@ impl FrankenStorage {
     /// the number of rescanned rows rather than quadratic as the previous
     /// `LIMIT/OFFSET` form was. A progress event is logged per chunk.
     ///
-    /// GH #424: the keyset runs over `messages` alone and resolves the
-    /// `conversations` / `agents` dimensions from in-memory maps; every chunk
-    /// commits on its own. See [`Self::rebuild_analytics_since_with_chunk_size`].
+    /// The keyset runs over `messages` alone and resolves only each page's
+    /// conversation/agent dimensions. Reset and insert pages commit separately;
+    /// each payload page holds at most 128 rows and 8 MiB of stored content and
+    /// metadata, except that one oversized message is processed alone intact.
+    /// See [`Self::rebuild_analytics_since_with_chunk_size`].
     pub fn rebuild_analytics_since(&self, since_ms: Option<i64>) -> Result<AnalyticsRebuildResult> {
         self.rebuild_analytics_since_with_chunk_size(since_ms, ANALYTICS_REBUILD_CHUNK_SIZE)
     }
@@ -23290,9 +24483,9 @@ impl FrankenStorage {
         )
     }
 
-    fn reset_legacy_omp_analytics(
+    fn reset_analytics_for_full_rebuild(
         &self,
-        context: &str,
+        resume_context: Option<&str>,
         progress: Option<&dyn Fn(i64, i64)>,
         heartbeat: Option<&dyn Fn()>,
         control: Option<&dyn Fn() -> Result<()>>,
@@ -23351,28 +24544,37 @@ impl FrankenStorage {
                 schema == "main" && name == table && kind == "table"
             });
             let Some((_, _, _, without_rowid)) = layout else {
-                bail!("cannot reset legacy OMP analytics: missing ordinary table {table}");
+                bail!("cannot reset analytics: missing ordinary table {table}");
             };
             if *without_rowid != 0 {
+                anyhow::ensure!(
+                    resume_context.is_some() && !self.forget_derived_rebuild_pending()?,
+                    "cannot reset analytics table {table}: WITHOUT ROWID does not support bounded reset; refusing an unbounded ordinary or pending-forget rebuild"
+                );
                 bounded = false;
                 tracing::warn!(
                     target: "cass::analytics",
                     table,
-                    "legacy OMP analytics table is WITHOUT ROWID; retaining the unbounded transactional reset because fsqlite 0.3.18 lacks bounded primary-key delete seeks"
+                    "legacy analytics table is WITHOUT ROWID; retaining the migration-only transactional reset because bounded rowid delete seeks are unavailable"
                 );
             }
         }
         checkpoint()?;
         let mut tx = self.conn.transaction()?;
         tx.execute_compat(
-            "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4)",
+            "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
             fparams![
                 LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
                 LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY,
-                LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY,
-                LEGACY_OMP_ANALYTICS_REBUILT_META_KEY
+                LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY
             ],
         )?;
+        if resume_context.is_some() {
+            tx.execute_compat(
+                "DELETE FROM meta WHERE key = ?1",
+                fparams![LEGACY_OMP_ANALYTICS_REBUILT_META_KEY],
+            )?;
+        }
         if let Some(control) = control {
             control()?;
         }
@@ -23381,8 +24583,9 @@ impl FrankenStorage {
 
         if bounded {
             // Always take the first remaining keys, including negative IDs.
-            // Missing cursor authority makes interruption during clearing
-            // idempotent: reopen clears the remainder before rebuilding.
+            // Invalidate cursor authority before the first reset commit.
+            // Ordinary full rebuilds and interrupted migrations both clear
+            // the remainder before adding any new rollup deltas on restart.
             for (_, select_sql, delete_prefix) in TABLES {
                 loop {
                     checkpoint()?;
@@ -23394,10 +24597,7 @@ impl FrankenStorage {
                         break;
                     }
                     let deleted = delete_rows_by_i64_chunks(&tx, delete_prefix, &ids)?;
-                    anyhow::ensure!(
-                        deleted == ids.len(),
-                        "legacy OMP analytics reset lost selected rows"
-                    );
+                    anyhow::ensure!(deleted == ids.len(), "analytics reset lost selected rows");
                     if let Some(control) = control {
                         control()?;
                     }
@@ -23410,8 +24610,9 @@ impl FrankenStorage {
         checkpoint()?;
         let mut tx = self.conn.transaction()?;
         if !bounded {
-            // Preserve the previous all-table reset for unexpected layouts.
-            // This fallback deliberately carries no row-count/RSS bound.
+            // Preserve the previous migration-only reset for historical
+            // layouts. Ordinary rebuilds and pending forget repairs are
+            // rejected before mutation because this fallback is unbounded.
             for (table, _, _) in TABLES {
                 tx.execute(&format!("DELETE FROM {table}"))?;
                 if let Some(control) = control {
@@ -23425,20 +24626,19 @@ impl FrankenStorage {
                 fparams![],
                 |row| row.get_typed(0),
             )?;
-            anyhow::ensure!(
-                remaining.is_empty(),
-                "legacy OMP analytics reset left rows in {table}"
-            );
+            anyhow::ensure!(remaining.is_empty(), "analytics reset left rows in {table}");
         }
-        for (key, value) in [
-            (LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY, context),
-            (LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY, "start"),
-            (LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY, "0"),
-        ] {
-            tx.execute_compat(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-                fparams![key, value],
-            )?;
+        if let Some(context) = resume_context {
+            for (key, value) in [
+                (LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY, context),
+                (LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY, "start"),
+                (LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY, "0"),
+            ] {
+                tx.execute_compat(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                    fparams![key, value],
+                )?;
+            }
         }
         if let Some(control) = control {
             control()?;
@@ -23497,59 +24697,6 @@ impl FrankenStorage {
         if let Some(progress) = progress {
             progress(0, total_messages);
         }
-        if let Some(heartbeat) = heartbeat {
-            heartbeat();
-        }
-
-        // GH #424: resolve the dimension tables once, in memory, instead of
-        // JOINing `conversations` (plus the agents subquery) into every
-        // chunk. frankensqlite 0.3.8 materializes `JOIN ... ORDER BY ...
-        // LIMIT` in full before applying the limit, which measured ~635 s per
-        // 10k-row chunk on a 652k-message archive; the single-table keyset
-        // costs ~0.2 s. Both maps are tiny next to `messages`: one entry per
-        // conversation and one per agent.
-        if let Some(control) = control {
-            control()?;
-        }
-        let agent_slugs: HashMap<i64, String> = self
-            .conn
-            .query_map_collect("SELECT id, slug FROM agents", fparams![], |row| {
-                Ok((row.get_typed(0)?, row.get_typed(1)?))
-            })?
-            .into_iter()
-            .collect();
-        if let Some(heartbeat) = heartbeat {
-            heartbeat();
-        }
-        if let Some(control) = control {
-            control()?;
-        }
-        let conversation_dims: HashMap<i64, AnalyticsConversationDim> = self
-            .conn
-            .query_map_collect(
-                "SELECT id, started_at, source_id, workspace_id, agent_id FROM conversations",
-                fparams![],
-                |row| {
-                    let id: i64 = row.get_typed(0)?;
-                    let agent_id: Option<i64> = row.get_typed(4)?;
-                    Ok((
-                        id,
-                        AnalyticsConversationDim {
-                            started_at: row.get_typed(1)?,
-                            source_id: row.get_typed(2)?,
-                            workspace_id: row.get_typed(3)?,
-                            // Same degradation as the former correlated
-                            // subquery: NULL or dangling agent_id -> 'unknown',
-                            // matching the FTS / lexical rebuild paths.
-                            agent_slug: agent_id
-                                .and_then(|agent_id| agent_slugs.get(&agent_id).cloned())
-                                .unwrap_or_else(|| "unknown".to_string()),
-                        },
-                    ))
-                },
-            )?
-            .into_iter()
-            .collect();
         if let Some(heartbeat) = heartbeat {
             heartbeat();
         }
@@ -23686,57 +24833,15 @@ impl FrankenStorage {
         // the rebuild sees a partially rebuilt rollup instead of the old one;
         // an interrupted run leaves a prefix that the next full rebuild
         // simply re-derives.
-        if resume_cursor.is_none()
-            && let Some(context) = resume_context
-        {
-            self.reset_legacy_omp_analytics(context, progress, heartbeat, control)?;
+        if resume_cursor.is_none() && scope.is_none() {
+            self.reset_analytics_for_full_rebuild(resume_context, progress, heartbeat, control)?;
         }
-        if resume_cursor.is_none() && resume_context.is_none() {
-            if let Some(control) = control {
-                control()?;
-            }
-            let mut tx = self.conn.transaction()?;
-            match scope {
-                None => {
-                    tx.execute("DELETE FROM message_metrics")?;
-                    tx.execute("DELETE FROM usage_hourly")?;
-                    tx.execute("DELETE FROM usage_daily")?;
-                    tx.execute("DELETE FROM usage_models_daily")?;
-                }
-                Some((cutoff_day, cutoff_hour, _)) => {
-                    tx.execute_compat(
-                        "DELETE FROM message_metrics WHERE day_id >= ?1",
-                        fparams![cutoff_day],
-                    )?;
-                    tx.execute_compat(
-                        "DELETE FROM usage_hourly WHERE hour_id >= ?1",
-                        fparams![cutoff_hour],
-                    )?;
-                    tx.execute_compat(
-                        "DELETE FROM usage_daily WHERE day_id >= ?1",
-                        fparams![cutoff_day],
-                    )?;
-                    tx.execute_compat(
-                        "DELETE FROM usage_models_daily WHERE day_id >= ?1",
-                        fparams![cutoff_day],
-                    )?;
-                }
-            }
-            // Any ordinary full or scoped rebuild changes the live
-            // message-metrics/usage surfaces outside the OMP cursor's
-            // transaction chain. Retaining that cursor would make a later
-            // migration resume add already-rebuilt rollup deltas again.
-            // Invalidate it atomically with this reset; the migration then
-            // restarts from a known-empty scope instead of double-counting.
-            tx.execute_compat(
-                "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
-                fparams![
-                    LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
-                    LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY,
-                    LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY
-                ],
+        if let Some((cutoff_day, cutoff_hour, _)) = scope {
+            self.reset_analytics_in_bounded_pages(
+                Some((cutoff_day, cutoff_hour)),
+                heartbeat,
+                control,
             )?;
-            tx.commit()?;
         }
 
         // Keyset cursor: the largest message id fetched so far. The first
@@ -23769,7 +24874,7 @@ impl FrankenStorage {
             }
             // Plan with byte lengths before hydrating raw payloads. A single
             // oversized native message is processed alone without truncation.
-            let fetch_limit = if resume_context.is_some() {
+            let fetch_limit = {
                 let lower = if first_page {
                     i64::MIN
                 } else {
@@ -23785,7 +24890,7 @@ impl FrankenStorage {
                      FROM messages WHERE id >= ?1 ORDER BY id LIMIT ?2",
                     fparams![
                         lower,
-                        chunk_size.min(LEGACY_OMP_ANALYTICS_CHUNK_SIZE as i64)
+                        chunk_size.min(ANALYTICS_REBUILD_MAX_PAGE_ROWS as i64)
                     ],
                     |row| row.get_typed(0),
                 )?;
@@ -23793,7 +24898,7 @@ impl FrankenStorage {
                 let mut count = 0_i64;
                 for length in lengths {
                     let next = bytes.saturating_add(length.max(0));
-                    if count > 0 && next > LEGACY_OMP_ANALYTICS_PAGE_BYTES {
+                    if count > 0 && next > ANALYTICS_REBUILD_PAGE_BYTES {
                         break;
                     }
                     bytes = next;
@@ -23803,8 +24908,6 @@ impl FrankenStorage {
                     break;
                 }
                 count
-            } else {
-                chunk_size
             };
             if let Some(control) = control {
                 control()?;
@@ -23861,6 +24964,7 @@ impl FrankenStorage {
             last_id = last_row.id;
             first_page = false;
 
+            let conversation_dims = self.analytics_dimensions_for_page(&rows)?;
             let mut entries = Vec::with_capacity(fetched);
             let mut rollup_agg = AnalyticsRollupAggregator::new();
 
@@ -23948,6 +25052,7 @@ impl FrankenStorage {
             // Extraction has copied only compact metrics into `entries`.
             // Do not retain raw content/JSON beside the writer's dirty pages.
             drop(rows);
+            drop(conversation_dims);
 
             kept += entries.len() as i64;
             let next_processed = processed.saturating_add(fetched as i64);
@@ -24071,10 +25176,40 @@ impl FrankenStorage {
         self.rebuild_daily_stats_with_progress(None, None)
     }
 
+    /// Forget already fences analytics readers until all derived repairs are
+    /// complete. Build directly into the live rollup in that interval instead
+    /// of keeping a TEMP copy of every aggregate and publishing one large
+    /// DELETE/INSERT transaction (GH #565). A failed run is cleared and replayed
+    /// on retry while reader admission remains closed.
+    pub(crate) fn rebuild_daily_stats_after_forget(&self) -> Result<DailyStatsRebuildResult> {
+        self.rebuild_daily_stats_with_target(None, None, DailyStatsBatchTarget::Canonical)
+    }
+
+    fn require_forget_derived_repair(&self) -> Result<()> {
+        anyhow::ensure!(
+            crate::search::privacy::repair_pending(&self.db_path)?,
+            "bounded forget rollup repair requires the durable reader privacy fence"
+        );
+        Ok(())
+    }
+
     fn rebuild_daily_stats_with_progress(
         &self,
         heartbeat: Option<&dyn Fn()>,
         control: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<DailyStatsRebuildResult> {
+        self.rebuild_daily_stats_with_target(
+            heartbeat,
+            control,
+            DailyStatsBatchTarget::RebuildStage,
+        )
+    }
+
+    fn rebuild_daily_stats_with_target(
+        &self,
+        heartbeat: Option<&dyn Fn()>,
+        control: Option<&dyn Fn() -> Result<()>>,
+        target: DailyStatsBatchTarget,
     ) -> Result<DailyStatsRebuildResult> {
         if let Some(control) = control {
             control()?;
@@ -24090,6 +25225,12 @@ impl FrankenStorage {
             "CASS_DAILY_STATS_REBUILD_MESSAGE_BATCH_SIZE",
             DAILY_STATS_REBUILD_MESSAGE_BATCH_SIZE,
         );
+        let direct = matches!(target, DailyStatsBatchTarget::Canonical);
+        if direct {
+            self.require_forget_derived_repair()?;
+            conversation_batch_size = conversation_batch_size.min(128);
+            message_batch_size = message_batch_size.min(DAILY_STATS_REBUILD_MESSAGE_BATCH_SIZE);
+        }
 
         if let Some(heartbeat) = heartbeat {
             heartbeat();
@@ -24104,9 +25245,22 @@ impl FrankenStorage {
         if let Some(control) = control {
             control()?;
         }
-        self.conn
-            .execute(
-                "CREATE TEMP TABLE IF NOT EXISTS daily_stats_rebuild_stage (
+        if direct {
+            self.conn.execute_compat(
+                "DELETE FROM meta WHERE key = ?1",
+                fparams![DAILY_STATS_HEALTH_GENERATION_META_KEY],
+            )?;
+            self.delete_derived_rows_in_pages(
+                "SELECT rowid FROM daily_stats NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+                "DELETE FROM daily_stats WHERE rowid IN",
+                fparams![],
+                heartbeat,
+                control,
+            )?;
+        } else {
+            self.conn
+                .execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS daily_stats_rebuild_stage (
                 day_id INTEGER NOT NULL,
                 agent_slug TEXT NOT NULL,
                 source_id TEXT NOT NULL,
@@ -24116,11 +25270,12 @@ impl FrankenStorage {
                 last_updated INTEGER NOT NULL,
                 PRIMARY KEY (day_id, agent_slug, source_id)
             )",
-            )
-            .with_context(|| "daily_stats phase=create_stage")?;
-        self.conn
-            .execute("DELETE FROM daily_stats_rebuild_stage")
-            .with_context(|| "daily_stats phase=clear_stage")?;
+                )
+                .with_context(|| "daily_stats phase=create_stage")?;
+            self.conn
+                .execute("DELETE FROM daily_stats_rebuild_stage")
+                .with_context(|| "daily_stats phase=clear_stage")?;
+        }
 
         let mut last_conversation_id = 0_i64;
         let mut conversation_batch_count = 0_usize;
@@ -24240,7 +25395,7 @@ impl FrankenStorage {
                 franken_update_daily_stats_batched_in_tx_for_target(
                     &batch_tx,
                     &entries,
-                    DailyStatsBatchTarget::RebuildStage,
+                    target,
                 )
                 .with_context(|| {
                     format!(
@@ -24360,7 +25515,7 @@ impl FrankenStorage {
                         franken_update_daily_stats_batched_in_tx_for_target(
                             &batch_tx,
                             &entries,
-                            DailyStatsBatchTarget::RebuildStage,
+                            target,
                         )
                         .with_context(|| {
                             format!(
@@ -24401,7 +25556,11 @@ impl FrankenStorage {
         let rows_created: i64 = self
             .conn
             .query_row_map(
-                "SELECT COUNT(*) FROM daily_stats_rebuild_stage",
+                if direct {
+                    "SELECT COUNT(*) FROM daily_stats"
+                } else {
+                    "SELECT COUNT(*) FROM daily_stats_rebuild_stage"
+                },
                 fparams![],
                 |row| row.get_typed(0),
             )
@@ -24409,7 +25568,11 @@ impl FrankenStorage {
         let total_sessions: i64 = self
             .conn
             .query_row_map(
-                "SELECT COALESCE(SUM(session_count), 0) FROM daily_stats_rebuild_stage WHERE agent_slug = 'all' AND source_id = 'all'",
+                if direct {
+                    "SELECT COALESCE(SUM(session_count), 0) FROM daily_stats WHERE agent_slug = 'all' AND source_id = 'all'"
+                } else {
+                    "SELECT COALESCE(SUM(session_count), 0) FROM daily_stats_rebuild_stage WHERE agent_slug = 'all' AND source_id = 'all'"
+                },
                 fparams![],
                 |row| row.get_typed(0),
             )
@@ -24422,18 +25585,19 @@ impl FrankenStorage {
             .conn
             .transaction()
             .with_context(|| "daily_stats phase=publish_begin")?;
-        publish_tx
-            .execute("DELETE FROM daily_stats")
-            .with_context(|| "daily_stats phase=publish_delete")?;
-        publish_tx
-            .execute(
+        if !direct {
+            publish_tx
+                .execute("DELETE FROM daily_stats")
+                .with_context(|| "daily_stats phase=publish_delete")?;
+            publish_tx.execute(
                 "INSERT INTO daily_stats (
                 day_id, agent_slug, source_id, session_count, message_count, total_chars, last_updated
              )
              SELECT day_id, agent_slug, source_id, session_count, message_count, total_chars, last_updated
              FROM daily_stats_rebuild_stage",
             )
-            .with_context(|| "daily_stats phase=publish_insert")?;
+                .with_context(|| "daily_stats phase=publish_insert")?;
+        }
         publish_tx.execute_compat(
             "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
             fparams![
@@ -24450,9 +25614,11 @@ impl FrankenStorage {
         if let Some(heartbeat) = heartbeat {
             heartbeat();
         }
-        self.conn
-            .execute("DELETE FROM daily_stats_rebuild_stage")
-            .with_context(|| "daily_stats phase=clear_stage_after_publish")?;
+        if !direct {
+            self.conn
+                .execute("DELETE FROM daily_stats_rebuild_stage")
+                .with_context(|| "daily_stats phase=clear_stage_after_publish")?;
+        }
 
         tracing::info!(
             target: "cass::perf::daily_stats",
@@ -25487,15 +26653,15 @@ fn sql_like_match_bytes(val: &[u8], pat: &[u8]) -> bool {
     }
 }
 
-/// Default keyset chunk for `rebuild_analytics_since`: rows fetched per
-/// `SELECT` and committed per transaction (GH #424).
+/// Requested default keyset chunk; the payload planner applies the hard
+/// per-page row and byte ceilings below to every analytics rebuild (GH #565).
 const ANALYTICS_REBUILD_CHUNK_SIZE: usize = 10_000;
-/// Bound legacy repair's transaction and simultaneously materialized payloads.
-const LEGACY_OMP_ANALYTICS_CHUNK_SIZE: usize = 128;
-const LEGACY_OMP_ANALYTICS_PAGE_BYTES: i64 = 8 * 1024 * 1024;
+/// Bound dirty transactions, dimension maps and simultaneously held payloads.
+const ANALYTICS_REBUILD_MAX_PAGE_ROWS: usize = 128;
+const ANALYTICS_REBUILD_PAGE_BYTES: i64 = 8 * 1024 * 1024;
 
-/// Per-conversation dimensions resolved once per analytics rebuild instead
-/// of being JOINed into every keyset chunk (GH #424).
+/// Per-conversation dimensions resolved only for the current message page,
+/// without a joined archive materialization or an archive-sized map.
 struct AnalyticsConversationDim {
     started_at: Option<i64>,
     source_id: String,
@@ -25787,6 +26953,15 @@ pub struct ForgetConversationsResult {
     pub conversations_matched: usize,
     pub messages_matched: usize,
     pub conversations_deleted: usize,
+    /// Canonical write transactions durably committed by this invocation.
+    pub delete_batches_committed: usize,
+    /// Largest committed page, with at most 256 conversations.
+    pub max_delete_batch_conversations: usize,
+    /// Estimated canonical payload and row overhead of the largest page.
+    /// One oversized conversation remains atomic and is committed alone.
+    pub max_delete_batch_estimated_bytes: u64,
+    /// Conversations committed alone because they exceed the byte target.
+    pub oversized_conversations: usize,
     /// Bounded (<= 20) sample of matched source paths, for operator review.
     pub sample_source_paths: Vec<String>,
     /// Bounded (<= 20) sample of the actual sessions selected for deletion.
@@ -25795,6 +26970,7 @@ pub struct ForgetConversationsResult {
 
 /// Only the narrow envelope needed to select and tombstone a conversation.
 /// Message bodies and wide metadata never enter a forget preview.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ForgetCandidate {
     id: i64,
     source_id: String,
@@ -25802,7 +26978,353 @@ struct ForgetCandidate {
     source_path: Option<String>,
     external_id: Option<String>,
     workspace: Option<String>,
+    /// Canonical title/metadata width, without loading their payloads.
+    payload_bytes: u64,
 }
+
+const FORGET_DELETE_MAX_CONVERSATIONS: usize = 256;
+const FORGET_DELETE_TARGET_BYTES: u64 = 8 * 1024 * 1024;
+const FORGET_SOURCE_CACHE_CAPACITY: usize = 256;
+const FORGET_ROW_OVERHEAD_BYTES: u64 = 256;
+
+struct CompiledForgetSelection<'a> {
+    source_patterns: &'a [glob::Pattern],
+    source_paths: &'a BTreeSet<&'a str>,
+    workspace_pattern: Option<&'a glob::Pattern>,
+    before_ms: Option<i64>,
+}
+
+impl CompiledForgetSelection<'_> {
+    fn matches_envelope(&self, candidate: &ForgetCandidate) -> bool {
+        (self.source_patterns.is_empty() && self.source_paths.is_empty()
+            || candidate.source_path.as_deref().is_some_and(|path| {
+                self.source_paths.contains(path)
+                    || self
+                        .source_patterns
+                        .iter()
+                        .any(|pattern| pattern.matches(path))
+            }))
+            && self.workspace_pattern.is_none_or(|pattern| {
+                candidate
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|path| pattern.matches(path))
+            })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ForgetMessageStatistics {
+    messages: usize,
+    dated_messages: usize,
+    last_message_at: Option<i64>,
+    payload_bytes: u64,
+}
+
+impl ForgetMessageStatistics {
+    fn matches_before(&self, cutoff: Option<i64>) -> bool {
+        cutoff.is_none_or(|cutoff| {
+            self.messages > 0
+                && self.dated_messages == self.messages
+                && self
+                    .last_message_at
+                    .is_some_and(|timestamp| timestamp < cutoff)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ForgetSourceSelection {
+    shared: bool,
+    file_tombstone: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ForgetTombstone {
+    None,
+    File,
+    Session { clear_source_stamp: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ForgetDeletionPlanEntry {
+    candidate: ForgetCandidate,
+    statistics: ForgetMessageStatistics,
+    tombstone: ForgetTombstone,
+    estimated_bytes: u64,
+}
+
+const FORGET_CANDIDATE_PROJECTION: &str = "SELECT c.id, c.source_id,
+            (SELECT a.slug FROM agents a WHERE a.id = c.agent_id),
+            c.source_path, c.external_id,
+            (SELECT w.path FROM workspaces w WHERE w.id = c.workspace_id), 0
+     FROM conversations c";
+
+fn decode_forget_candidate(
+    row: &FrankenRow,
+) -> std::result::Result<(i64, Option<ForgetCandidate>), crate::franken_sync::FrankenError> {
+    let id = row.get_typed(0)?;
+    let agent_slug: Option<String> = row.get_typed(2)?;
+    // Preserve the former inner join's exclusion of orphan agent identities,
+    // while still advancing the keyset past every envelope read.
+    let candidate = if let Some(agent_slug) = agent_slug {
+        Some(ForgetCandidate {
+            id,
+            source_id: row.get_typed(1)?,
+            agent_slug,
+            source_path: row.get_typed(3)?,
+            external_id: row.get_typed(4)?,
+            workspace: row.get_typed(5)?,
+            payload_bytes: row.get_typed::<i64>(6)?.max(0) as u64,
+        })
+    } else {
+        None
+    };
+    Ok((id, candidate))
+}
+
+fn forget_candidate_page(
+    tx: &FrankenTransaction<'_>,
+    next_id: i64,
+    source_path: Option<&str>,
+) -> Result<(Option<i64>, Vec<ForgetCandidate>)> {
+    // JOIN + ORDER BY + LIMIT can materialize the whole archive in fsqlite
+    // before applying LIMIT. Keep both the engine input and result bounded.
+    let (sql, parameters) = if let Some(path) = source_path {
+        (
+            format!(
+                "{FORGET_CANDIDATE_PROJECTION} INDEXED BY idx_conversations_source_path
+                 WHERE c.source_path = ?1 AND c.id >= ?2 ORDER BY c.id LIMIT 256"
+            ),
+            vec![ParamValue::from(path), ParamValue::from(next_id)],
+        )
+    } else {
+        (
+            format!(
+                "{FORGET_CANDIDATE_PROJECTION}
+                 WHERE c.id >= ?1 ORDER BY c.id LIMIT 256"
+            ),
+            vec![ParamValue::from(next_id)],
+        )
+    };
+    let rows = tx.query_map_collect(&sql, &parameters, decode_forget_candidate)?;
+    let last_id = rows.last().map(|(id, _)| *id);
+    Ok((
+        last_id,
+        rows.into_iter()
+            .filter_map(|(_, candidate)| candidate)
+            .collect(),
+    ))
+}
+
+struct ForgetMessageStatisticsReader<'conn> {
+    timestamps: FrankenPreparedStatement<'conn>,
+    payloads: Option<FrankenPreparedStatement<'conn>>,
+}
+
+impl<'conn> ForgetMessageStatisticsReader<'conn> {
+    fn new(conn: &'conn FrankenConnection, include_payload_size: bool) -> Result<Self> {
+        Ok(Self {
+            timestamps: conn.prepare(FORGET_MESSAGE_STATISTICS_PAGE_SQL)?,
+            payloads: include_payload_size
+                .then(|| conn.prepare(FORGET_MESSAGE_PAYLOAD_STATISTICS_PAGE_SQL))
+                .transpose()?,
+        })
+    }
+
+    fn read(
+        &self,
+        conversation_id: i64,
+        include_payload_size: bool,
+    ) -> Result<ForgetMessageStatistics> {
+        // No aggregate or GROUP BY can materialize an archive-sized input.
+        // The unique (conversation_id, idx) index seeks directly to each
+        // bounded page, including negative and maximum message indices.
+        let statement = if include_payload_size {
+            self.payloads
+                .as_ref()
+                .context("forget payload statistics were not prepared for this preview")?
+        } else {
+            &self.timestamps
+        };
+        let mut statistics = ForgetMessageStatistics {
+            messages: 0,
+            dated_messages: 0,
+            last_message_at: None,
+            payload_bytes: 0,
+        };
+        let mut next_idx = i64::MIN;
+        loop {
+            let mut page_count = 0_usize;
+            let mut page_dated_count = 0_usize;
+            let mut page_payload_bytes = 0_u64;
+            let mut last_idx = None;
+            statement.query_with_params_for_each(
+                &[
+                    SqliteValue::Integer(conversation_id),
+                    SqliteValue::Integer(next_idx),
+                    SqliteValue::Integer(FORGET_MESSAGE_STATISTICS_PAGE_SIZE as i64),
+                ],
+                |row| {
+                    last_idx = Some(row.get_typed::<i64>(0)?);
+                    page_count += 1;
+                    if let Some(timestamp) = row.get_typed::<Option<i64>>(1)? {
+                        page_dated_count += 1;
+                        statistics.last_message_at = Some(
+                            statistics
+                                .last_message_at
+                                .map_or(timestamp, |value| value.max(timestamp)),
+                        );
+                    }
+                    if include_payload_size {
+                        page_payload_bytes = page_payload_bytes
+                            .saturating_add(row.get_typed::<i64>(2)?.max(0) as u64);
+                    }
+                    Ok(())
+                },
+            )?;
+            statistics.messages = statistics
+                .messages
+                .checked_add(page_count)
+                .context("matched message count overflow")?;
+            statistics.dated_messages = statistics
+                .dated_messages
+                .checked_add(page_dated_count)
+                .context("dated message count overflow")?;
+            statistics.payload_bytes = statistics.payload_bytes.saturating_add(page_payload_bytes);
+            if page_count < FORGET_MESSAGE_STATISTICS_PAGE_SIZE {
+                break;
+            }
+            let Some(following_idx) = last_idx.and_then(|idx| idx.checked_add(1)) else {
+                break;
+            };
+            next_idx = following_idx;
+        }
+        Ok(statistics)
+    }
+}
+
+fn forget_conversation_payload_bytes(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+) -> Result<u64> {
+    // Wide metadata is never inspected by previews or by the archive scan.
+    // Only selected apply intents need a point-read estimate for batching.
+    let bytes: i64 = tx.query_row_map(
+        "SELECT COALESCE(LENGTH(CAST(title AS BLOB)), 0)
+                + COALESCE(LENGTH(CAST(metadata_json AS BLOB)), 0)
+                + COALESCE(LENGTH(metadata_bin), 0)
+         FROM conversations WHERE id = ?1",
+        fparams![conversation_id],
+        |row| row.get_typed(0),
+    )?;
+    u64::try_from(bytes).context("invalid forget conversation payload size")
+}
+
+fn classify_forget_source(
+    tx: &FrankenTransaction<'_>,
+    message_statistics: &ForgetMessageStatisticsReader<'_>,
+    path: &str,
+    selection: &CompiledForgetSelection<'_>,
+    has_session_tombstones: bool,
+) -> Result<ForgetSourceSelection> {
+    let total: i64 = tx.query_row_map(
+        "SELECT COUNT(*) FROM conversations INDEXED BY idx_conversations_source_path
+         WHERE source_path = ?1",
+        fparams![path],
+        |row| row.get_typed(0),
+    )?;
+    anyhow::ensure!(total > 0, "matched source lost its conversation count");
+    let previously_shared = has_session_tombstones
+        && !tx
+            .query_params(
+                "SELECT 1 FROM forgotten_conversations WHERE source_path = ?1 LIMIT 1",
+                fparams![path],
+            )?
+            .is_empty();
+    let shared = total > 1 || source_path_is_shared_store(path) || previously_shared;
+    if !shared {
+        return Ok(ForgetSourceSelection {
+            shared: false,
+            file_tombstone: true,
+        });
+    }
+    // A whole-file stamp is allowed only if every sibling is selected.
+    // Later session pages must preserve a stamp an earlier file page wrote.
+    let mut selected = 0_i64;
+    let mut file_tombstone = false;
+    let mut next_id = i64::MIN;
+    loop {
+        let (last_id, candidates) = forget_candidate_page(tx, next_id, Some(path))?;
+        for candidate in candidates {
+            if !selection.matches_envelope(&candidate) {
+                continue;
+            }
+            if selection.before_ms.is_some()
+                && !message_statistics
+                    .read(candidate.id, false)?
+                    .matches_before(selection.before_ms)
+            {
+                continue;
+            }
+            selected += 1;
+            file_tombstone |= candidate
+                .external_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty());
+        }
+        let Some(following_id) = last_id.and_then(|id| id.checked_add(1)) else {
+            break;
+        };
+        next_id = following_id;
+    }
+    if file_tombstone && selected != total {
+        bail!(
+            "cannot forget only part of shared source {path}: a selected conversation has no stable external ID; select the entire source with --source-glob"
+        );
+    }
+    Ok(ForgetSourceSelection {
+        shared,
+        file_tombstone,
+    })
+}
+
+fn forget_estimated_conversation_bytes(
+    candidate: &ForgetCandidate,
+    statistics: &ForgetMessageStatistics,
+) -> u64 {
+    let envelope_bytes = candidate.source_id.len()
+        + candidate.agent_slug.len()
+        + candidate.source_path.as_ref().map_or(0, String::len)
+        + candidate.external_id.as_ref().map_or(0, String::len)
+        + candidate.workspace.as_ref().map_or(0, String::len);
+    statistics
+        .payload_bytes
+        .saturating_add(candidate.payload_bytes)
+        .saturating_add(u64::try_from(envelope_bytes).unwrap_or(u64::MAX))
+        .saturating_add(
+            u64::try_from(statistics.messages)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1)
+                .saturating_mul(FORGET_ROW_OVERHEAD_BYTES),
+        )
+}
+
+fn forget_delete_batch_fits(count: usize, bytes: u64, next_bytes: u64) -> bool {
+    count == 0
+        || (count < FORGET_DELETE_MAX_CONVERSATIONS
+            && bytes.saturating_add(next_bytes) <= FORGET_DELETE_TARGET_BYTES)
+}
+
+const FORGET_MESSAGE_STATISTICS_PAGE_SIZE: usize = 256;
+const FORGET_MESSAGE_STATISTICS_PAGE_SQL: &str = "SELECT idx, created_at FROM messages INDEXED BY sqlite_autoindex_messages_1 \
+     WHERE conversation_id = ?1 AND idx >= ?2 ORDER BY idx LIMIT ?3";
+const FORGET_MESSAGE_PAYLOAD_STATISTICS_PAGE_SQL: &str = "SELECT idx, created_at,
+     COALESCE(LENGTH(CAST(content AS BLOB)), 0)
+     + COALESCE(LENGTH(CAST(extra_json AS BLOB)), 0)
+     + COALESCE(LENGTH(extra_bin), 0)
+     FROM messages INDEXED BY sqlite_autoindex_messages_1
+     WHERE conversation_id = ?1 AND idx >= ?2 ORDER BY idx LIMIT ?3";
 
 fn source_path_is_shared_store(path: &str) -> bool {
     use std::io::Read as _;
@@ -26308,6 +27830,10 @@ fn agent_kind_str(kind: AgentKind) -> String {
 #[cfg(test)]
 #[path = "sqlite/semantic_coverage_tests.rs"]
 mod semantic_coverage_tests;
+
+#[cfg(test)]
+#[path = "sqlite/codex_prefix_tests.rs"]
+mod codex_prefix_tests;
 
 #[cfg(test)]
 mod tests {
@@ -30461,7 +31987,7 @@ if sys.argv[2] == 'writer':
         const FIXTURE_WAIT: Duration = Duration::from_secs(120);
 
         let dir = TempDir::new().unwrap();
-        for opener in ["raw", "storage", "owner"] {
+        for opener in ["raw", "storage", "owner", "applied-forget"] {
             for header_only in [false, true] {
                 for writer in [false, true] {
                     let case_dir = dir.path().join(format!("{opener}-{header_only}-{writer}"));
@@ -30565,10 +32091,16 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                             assert_eq!(rows[0].get_typed::<i64>(0)?, 30);
                             assert!(conn.execute_sync("INSERT INTO t VALUES(99)").is_err());
                             conn.close_without_checkpoint_sync()?;
-                        } else if opener == "storage" {
-                            let storage = FrankenStorage::open_readonly_with_doctor_lock_timeout(
-                                &path, timeout,
-                            )?;
+                        } else if matches!(opener, "storage" | "applied-forget") {
+                            let storage = if opener == "applied-forget" {
+                                FrankenStorage::open_applied_forget_inspection_with_timeout(
+                                    &path, timeout,
+                                )?
+                            } else {
+                                FrankenStorage::open_readonly_with_doctor_lock_timeout(
+                                    &path, timeout,
+                                )?
+                            };
                             let rows = storage.raw().query("SELECT sum(n) FROM t")?;
                             assert_eq!(rows[0].get_typed::<i64>(0)?, 30);
                             assert!(storage.raw().execute("INSERT INTO t VALUES(99)").is_err());
@@ -31580,6 +33112,617 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     }
 
     #[test]
+    #[serial]
+    fn forget_derived_fts_retirement_is_complete_and_recreation_obeys_the_bound() -> Result<()> {
+        let _bound = set_env_var("CASS_FTS_SHADOW_MAX_MESSAGES", "1");
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("forget-fts-bound.db"))?;
+        seed_atomic_fts_rebuild_fixture(&storage);
+        storage.raw().execute(
+            "INSERT INTO messages(conversation_id, idx, role, content)
+             SELECT id, 1, 'user', 'second canonical message' FROM conversations LIMIT 1",
+        )?;
+        let retired = ForgetFtsRebuildOutcome::Retired {
+            corpus_messages: 2,
+            bound_messages: 1,
+        };
+        assert_eq!(storage.rebuild_search_fallback_after_forget()?, retired);
+        assert!(!storage.fts_shadow_registered()?);
+        assert!(storage.fts_shadow_retirement_is_recorded()?);
+        assert_eq!(storage.fts_shadow_corpus_messages()?, 2);
+        assert_eq!(storage.rebuild_search_fallback_after_forget()?, retired);
+        assert!(
+            !storage.fts_shadow_registered()?,
+            "retry must not recreate a retired shadow"
+        );
+
+        storage
+            .raw()
+            .execute("DELETE FROM messages WHERE idx = 1")?;
+        assert_eq!(
+            storage.rebuild_search_fallback_after_forget()?,
+            ForgetFtsRebuildOutcome::Rebuilt { corpus_messages: 1 }
+        );
+        assert_eq!(
+            storage.inspect_search_fallback_fts_parity()?.status,
+            FtsShadowParityStatus::Healthy
+        );
+        assert!(storage.fts_shadow_not_viable_marker()?.is_none());
+        assert!(storage.read_fallback_fts_repair_pending()?.is_none());
+        let hits: i64 = storage.raw().query_row_map(
+            "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'survives'",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        assert_eq!(hits, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn forget_derived_token_pages_stream_without_a_sorter() -> Result<()> {
+        type Opcode = (i64, String, i64, i64, i64);
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("forget-token-page-plan.db"))?;
+        let explain = |sql: &str, parameters: &[ParamValue]| -> Result<Vec<Opcode>> {
+            Ok(storage.raw().query_map_collect(
+                &format!("EXPLAIN {sql}"),
+                parameters,
+                |row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                    ))
+                },
+            )?)
+        };
+        let rootpage: i64 = storage.raw().query_row_map(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'token_usage'",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        let cursor_for = |program: &[Opcode], root: i64| {
+            program.iter().find_map(|(_, op, p1, p2, _)| {
+                (op == "OpenRead" && *p2 == root).then_some(*p1)
+            })
+        };
+        let starts_at_lower_bound = |program: &[Opcode]| {
+            let Some(cursor) = cursor_for(program, rootpage) else {
+                return false;
+            };
+            !program.iter().any(|(_, op, p1, _, _)| {
+                matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor
+            }) && program.iter().any(|(_, op, p1, _, p3)| {
+                op == "SeekGE"
+                    && *p1 == cursor
+                    && program.iter().any(|(_, op, parameter, register, _)| {
+                        op == "Variable" && *parameter == 2 && register == p3
+                    })
+            })
+        };
+        let stops_at_counted_limit = |program: &[Opcode]| {
+            let Some(cursor) = cursor_for(program, rootpage) else {
+                return false;
+            };
+            program.iter().any(|(address, op, register, exit, _)| {
+                op == "DecrJumpZero"
+                    && program.iter().any(|(_, op, parameter, target, _)| {
+                        op == "Variable" && *parameter == 4 && target == register
+                    })
+                    && program.iter().any(|(next_address, op, p1, _, _)| {
+                        op == "Next" && *p1 == cursor
+                            && next_address > address && next_address < exit
+                    })
+            })
+        };
+        let page = explain(
+            FORGET_TOKEN_USAGE_PAGE_SQL,
+            fparams![42_i64, -1_000_i64, 1_000_i64, 7_i64],
+        )?;
+        assert!(
+            starts_at_lower_bound(&page),
+            "token pages must seek their scalar lower bound, not scan the archive prefix: {page:?}"
+        );
+        assert!(
+            stops_at_counted_limit(&page),
+            "the remaining-row LIMIT must exit before advancing into an unrelated tail: {page:?}"
+        );
+        assert!(page.iter().any(|(_, op, _, _, _)| op == "ResultRow"));
+
+        let unbounded_prefix = explain(
+            "SELECT id FROM token_usage NOT INDEXED
+             WHERE conversation_id = ?1 ORDER BY id LIMIT ?2",
+            fparams![42_i64, 7_i64],
+        )?;
+        assert!(
+            !starts_at_lower_bound(&unbounded_prefix),
+            "the unbounded-prefix control must fail the same seek check"
+        );
+        let old_page = explain(
+            "SELECT id FROM token_usage NOT INDEXED
+             WHERE conversation_id = ?1 AND id >= ?2 ORDER BY id LIMIT 128",
+            fparams![42_i64, i64::MIN],
+        )?;
+        assert!(
+            !stops_at_counted_limit(&old_page),
+            "the former fixed LIMIT cannot certify the short final page's stop"
+        );
+
+        let bounds = explain(FORGET_TOKEN_USAGE_BOUNDS_SQL, fparams![42_i64])?;
+        let index_root: i64 = storage.raw().query_row_map(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'idx_token_usage_conv'",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        let cursor = cursor_for(&bounds, index_root)
+            .expect("scalar token bounds must use the conversation index");
+        assert!(
+            bounds.iter().any(|(_, op, p1, _, _)| op == "SeekGE" && *p1 == cursor)
+                && !bounds.iter().any(|(_, op, p1, _, _)| {
+                    matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor
+                }),
+            "scalar token bounds must seek the selected conversation: {bounds:?}"
+        );
+        for program in [&page, &bounds] {
+            assert!(
+                !program.iter().any(|(_, op, _, _, _)| matches!(
+                    op.as_str(),
+                    "SorterOpen" | "SorterInsert" | "SorterSort" | "OpenEphemeral" | "OpenAutoindex"
+                )),
+                "token bounds and pages must not materialize a sorter or temporary table: {program:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forget_token_rollup_bounds_preserve_sparse_ids_models_and_empty_sessions() -> Result<()> {
+        fn canonical_snapshot(storage: &FrankenStorage) -> Result<Vec<Vec<String>>> {
+            ["conversations", "messages", "token_usage"]
+                .into_iter()
+                .map(|table| {
+                    let mut rows: Vec<_> = storage
+                        .raw()
+                        .query(&format!("SELECT * FROM {table}"))?
+                        .into_iter()
+                        .map(|row| format!("{:?}", row.values()))
+                        .collect();
+                    rows.sort();
+                    Ok(rows)
+                })
+                .collect()
+        }
+
+        let dir = TempDir::new()?;
+        let path = dir.path().join("forget-token-bounds.db");
+        let storage = FrankenStorage::open(&path)?;
+        let agent = gh423_agent(&storage);
+        let start = 1_700_000_000_000_i64;
+        for conversation_id in 1_i64..=5 {
+            storage.raw().execute_compat(
+                "INSERT INTO conversations(id, agent_id, source_path, started_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                fparams![
+                    conversation_id,
+                    agent,
+                    format!("/fixture/forget-token-{conversation_id}.json"),
+                    start + conversation_id * 86_400_000
+                ],
+            )?;
+        }
+        // Populated targets have unrelated prefixes or tails. The first two
+        // conversations interleave; the empty fifth conversation still owns
+        // one session. Unknown final rows must not erase a known model.
+        let ledger = [
+            (1_i64, i64::MIN, 0_i64, Some("first"), 11_i64),
+            (1, -1, 1, Some("final-known"), 17),
+            (1, 0, 2, None, 19),
+            (2, -10, 0, Some("sibling"), 23),
+            (2, 50, 1, Some("sibling"), 29),
+            (3, 100, 0, Some("earlier"), 31),
+            (3, 1_000, 1, Some("last-known"), 37),
+            (3, 2_000, 2, Some("unknown"), 41),
+            (4, i64::MAX - 1, 0, Some("before-max"), 43),
+            (4, i64::MAX, 1, Some("maximum"), 47),
+        ];
+        for (ordinal, (conversation_id, usage_id, idx, model, input)) in
+            ledger.into_iter().enumerate()
+        {
+            let message_id = i64::try_from(ordinal)? + 1;
+            let timestamp = start + conversation_id * 86_400_000;
+            storage.raw().execute_compat(
+                "INSERT INTO messages(id, conversation_id, idx, role, content, created_at)
+                 VALUES(?1, ?2, ?3, 'assistant', 'retained', ?4)",
+                fparams![message_id, conversation_id, idx, timestamp],
+            )?;
+            storage.raw().execute_compat(
+                "INSERT INTO token_usage(id, message_id, conversation_id, agent_id,
+                     timestamp_ms, day_id, role, content_chars, model_family,
+                     input_tokens, output_tokens, total_tokens)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'assistant', 8, ?7, ?8, 1, ?9)",
+                fparams![
+                    usage_id,
+                    message_id,
+                    conversation_id,
+                    agent,
+                    timestamp,
+                    FrankenStorage::day_id_from_millis(timestamp),
+                    model,
+                    input,
+                    input + 1
+                ],
+            )?;
+        }
+        for (conversation_id, expected) in [
+            (1_i64, (Some(i64::MIN), Some(0_i64), 3_i64)),
+            (2, (Some(-10), Some(50), 2)),
+            (3, (Some(100), Some(2_000), 3)),
+            (4, (Some(i64::MAX - 1), Some(i64::MAX), 2)),
+            (5, (None, None, 0)),
+        ] {
+            let bounds: (Option<i64>, Option<i64>, i64) = storage.raw().query_row_map(
+                FORGET_TOKEN_USAGE_BOUNDS_SQL,
+                fparams![conversation_id],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            )?;
+            assert_eq!(bounds, expected);
+        }
+        let canonical = canonical_snapshot(&storage)?;
+        crate::search::privacy::begin_forget(&path)?;
+        for _ in 0..2 {
+            storage.rebuild_token_daily_stats_after_forget()?;
+            let totals: (i64, i64, i64) = storage.raw().query_row_map(
+                "SELECT SUM(api_call_count), SUM(grand_total_tokens), SUM(session_count)
+                 FROM token_daily_stats
+                 WHERE agent_slug = 'all' AND source_id = 'all' AND model_family = 'all'",
+                fparams![],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            )?;
+            assert_eq!(totals, (10, 308, 5));
+            for (conversation_id, model) in [
+                (1_i64, "final-known"),
+                (2, "sibling"),
+                (3, "last-known"),
+                (4, "maximum"),
+                (5, "unknown"),
+            ] {
+                let sessions: Vec<(String, i64)> = storage.raw().query_map_collect(
+                    "SELECT model_family, session_count FROM token_daily_stats
+                     WHERE day_id = ?1 AND agent_slug = 'codebuff' AND source_id = 'local'
+                       AND model_family <> 'all' AND session_count > 0",
+                    fparams![FrankenStorage::day_id_from_millis(
+                        start + conversation_id * 86_400_000
+                    )],
+                    |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+                )?;
+                assert_eq!(sessions, vec![(model.to_owned(), 1)]);
+            }
+            assert_eq!(canonical_snapshot(&storage)?, canonical);
+            assert!(crate::search::privacy::repair_pending(&path)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn forget_derived_ordinary_analytics_hydrates_only_a_byte_bounded_page() -> Result<()> {
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("forget-analytics-bytes.db"))?;
+        let agent = gh423_agent(&storage);
+        let mut conversation = gh423_storage_snapshot();
+        conversation.messages[0].content = "a".repeat(5 * 1024 * 1024);
+        conversation.messages[1].content = "b".repeat(5 * 1024 * 1024);
+        storage
+            .insert_conversations_batched_with_analytics(&[(agent, None, &conversation)], false)?;
+        let stopped = std::cell::Cell::new(false);
+        let committed = std::cell::RefCell::new(Vec::new());
+        let progress = |processed, _total| {
+            if processed > 0 {
+                committed.borrow_mut().push(processed);
+                stopped.set(true);
+            }
+        };
+        let control = || -> Result<()> {
+            anyhow::ensure!(!stopped.get(), "injected bounded analytics interruption");
+            Ok(())
+        };
+        let error = storage
+            .rebuild_analytics_since_with_chunk_size_and_progress(
+                None,
+                10_000,
+                Some(&progress),
+                None,
+                None,
+                Some(&control),
+            )
+            .expect_err("ordinary rebuild must stop after its first byte-bounded commit");
+        assert!(
+            error
+                .to_string()
+                .contains("injected bounded analytics interruption")
+        );
+        assert_eq!(*committed.borrow(), vec![1]);
+        let metrics: i64 = storage.raw().query_row_map(
+            "SELECT COUNT(*) FROM message_metrics",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        assert_eq!(
+            metrics, 1,
+            "two 5 MiB messages cannot share the first payload page"
+        );
+        storage.rebuild_analytics()?;
+        let (count, chars, tools): (i64, i64, i64) = storage.raw().query_row_map(
+            "SELECT COUNT(*), SUM(content_chars), SUM(tool_call_count) FROM message_metrics",
+            fparams![],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+        )?;
+        assert_eq!(count, 3);
+        assert_eq!(
+            chars,
+            conversation
+                .messages
+                .iter()
+                .map(|message| message.content.len() as i64)
+                .sum::<i64>()
+        );
+        assert_eq!(tools, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn forget_derived_scoped_reset_commits_bounded_pages_and_preserves_old_rows() -> Result<()> {
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("forget-reset-pages.db"))?;
+        let mut tx = storage.raw().transaction()?;
+        for id in -130_i64..=130 {
+            tx.execute_compat(
+                "INSERT INTO usage_daily(rowid, day_id, agent_slug, workspace_id, source_id, message_count, last_updated)
+                 VALUES(?1, ?2, 'codex', ?1, 'local', 1, 42)",
+                fparams![id, if id < 0 { 1_i64 } else { 2_i64 }],
+            )?;
+        }
+        for key in [
+            LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
+            LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY,
+            LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY,
+        ] {
+            tx.execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, 'old')",
+                fparams![key],
+            )?;
+        }
+        tx.commit()?;
+        let stopped = std::cell::Cell::new(false);
+        let heartbeat = || stopped.set(true);
+        let control = || -> Result<()> {
+            anyhow::ensure!(!stopped.get(), "injected derived reset interruption");
+            Ok(())
+        };
+        let error = storage
+            .reset_analytics_in_bounded_pages(Some((2, 48)), Some(&heartbeat), Some(&control))
+            .expect_err("stop after one committed reset page");
+        assert!(
+            error
+                .to_string()
+                .contains("injected derived reset interruption")
+        );
+        let counts = || -> Result<(i64, i64)> {
+            Ok(storage.raw().query_row_map(
+                "SELECT SUM(CASE WHEN day_id = 1 THEN 1 ELSE 0 END), SUM(CASE WHEN day_id = 2 THEN 1 ELSE 0 END) FROM usage_daily",
+                fparams![], |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )?)
+        };
+        assert_eq!(
+            counts()?,
+            (130, 3),
+            "exactly 128 selected rows must be committed"
+        );
+        for key in [
+            LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
+            LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY,
+            LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY,
+        ] {
+            let marker: Option<String> = storage
+                .raw()
+                .query_row_map(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    fparams![key],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            assert!(marker.is_none());
+        }
+        storage.reset_analytics_in_bounded_pages(Some((2, 48)), None, None)?;
+        assert_eq!(counts()?, (130, 0));
+        let changed_old_rows: i64 = storage.raw().query_row_map(
+            "SELECT COUNT(*) FROM usage_daily WHERE day_id != 1 OR message_count != 1 OR last_updated != 42",
+            fparams![], |row| row.get_typed(0),
+        )?;
+        assert_eq!(changed_old_rows, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn forget_derived_rollups_require_a_fence_and_recover_without_staging_or_double_counts()
+    -> Result<()> {
+        fn snapshot(storage: &FrankenStorage, table: &str) -> Result<Vec<String>> {
+            let columns: Vec<String> = storage.raw().query_map_collect(
+                &format!("PRAGMA table_info({table})"),
+                fparams![],
+                |row| row.get_typed(1),
+            )?;
+            let projection = columns
+                .into_iter()
+                .filter(|column| column != "last_updated")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut rows: Vec<_> = storage
+                .raw()
+                .query(&format!("SELECT {projection} FROM {table}"))?
+                .into_iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect();
+            rows.sort();
+            Ok(rows)
+        }
+
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        let dir = TempDir::new()?;
+        let path = dir.path().join("forget-rollup-pages.db");
+        let storage = FrankenStorage::open(&path)?;
+        let agent = gh423_agent(&storage);
+        let mut conversation = gh423_storage_snapshot();
+        let first = conversation.messages[0].clone();
+        conversation.messages = (0_i64..260)
+            .map(|idx| {
+                let mut message = first.clone();
+                message.idx = idx;
+                message.created_at = first.created_at.map(|time| time + idx * 86_400_000);
+                message.content = format!("retained canonical message {idx}");
+                message.extra_json["id"] = serde_json::json!(format!("native-{idx}"));
+                message.extra_json["codebuff_message_id"] =
+                    serde_json::json!(format!("native-{idx}"));
+                message
+            })
+            .collect();
+        storage
+            .insert_conversations_batched_with_analytics(&[(agent, None, &conversation)], false)?;
+        storage.raw().execute("UPDATE token_usage SET input_tokens = 11, output_tokens = 3, cache_read_tokens = 0, cache_creation_tokens = 0, thinking_tokens = 0, estimated_cost_usd = 0.5, model_family = 'fixture'")?;
+        // The bounded reset reports `(0, 0)` keepalives to the indexer watchdog
+        // between its pages. Pin only the message-keyset progress.
+        let progress = std::cell::RefCell::new(Vec::new());
+        storage.rebuild_analytics_since_with_chunk_size_and_progress(
+            None,
+            10_000,
+            Some(&|count, total| {
+                if total != 0 {
+                    progress.borrow_mut().push(count);
+                }
+            }),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(*progress.borrow(), vec![0, 128, 256, 260]);
+        storage.rebuild_daily_stats()?;
+        storage.rebuild_token_daily_stats()?;
+        let expected_daily = snapshot(&storage, "daily_stats")?;
+        let expected_tokens = snapshot(&storage, "token_daily_stats")?;
+        assert!(!expected_daily.is_empty());
+        assert!(expected_tokens.len() > 128);
+        assert!(storage.rebuild_daily_stats_after_forget().is_err());
+        assert!(storage.rebuild_token_daily_stats_after_forget().is_err());
+        assert_eq!(snapshot(&storage, "daily_stats")?, expected_daily);
+        assert_eq!(snapshot(&storage, "token_daily_stats")?, expected_tokens);
+        let canonical = ["conversations", "messages", "token_usage"]
+            .map(|table| snapshot(&storage, table).unwrap());
+        crate::search::privacy::begin_forget(&path)?;
+        storage.close_without_checkpoint()?;
+        let storage = FrankenStorage::open(&path)?;
+
+        let stopped = std::cell::Cell::new(false);
+        let control = || -> Result<()> {
+            anyhow::ensure!(!stopped.get(), "injected rollup interruption");
+            Ok(())
+        };
+        let daily_heartbeat = || {
+            let count: i64 = storage
+                .raw()
+                .query_row_map("SELECT COUNT(*) FROM daily_stats", fparams![], |row| {
+                    row.get_typed(0)
+                })
+                .unwrap();
+            if count == 0 {
+                stopped.set(true);
+            }
+        };
+        let error = storage
+            .rebuild_daily_stats_with_target(
+                Some(&daily_heartbeat),
+                Some(&control),
+                DailyStatsBatchTarget::Canonical,
+            )
+            .expect_err("stop after a committed live daily-stats reset");
+        assert!(error.to_string().contains("injected rollup interruption"));
+        assert!(snapshot(&storage, "daily_stats")?.is_empty());
+        assert!(crate::search::privacy::repair_pending(&path)?);
+        storage.rebuild_daily_stats_after_forget()?;
+        assert_eq!(snapshot(&storage, "daily_stats")?, expected_daily);
+
+        let cleared = std::cell::Cell::new(false);
+        let token_stop = std::cell::Cell::new(false);
+        let observed = std::cell::Cell::new(0_i64);
+        let token_control = || -> Result<()> {
+            let count: i64 = storage.raw().query_row_map(
+                "SELECT COUNT(*) FROM token_daily_stats",
+                fparams![],
+                |row| row.get_typed(0),
+            )?;
+            if count == 0 {
+                cleared.set(true);
+            }
+            anyhow::ensure!(!token_stop.get(), "injected token page interruption");
+            Ok(())
+        };
+        let heartbeat = || {
+            let count: i64 = storage.raw().query_row_map(
+                "SELECT COALESCE(SUM(api_call_count), 0) FROM token_daily_stats WHERE agent_slug = 'all' AND source_id = 'all' AND model_family = 'all'",
+                fparams![], |row| row.get_typed(0),
+            ).unwrap();
+            if cleared.get() && count > 0 {
+                observed.set(count);
+                token_stop.set(true);
+            }
+        };
+        let error = storage
+            .rebuild_token_daily_stats_after_forget_with_control(
+                Some(&heartbeat),
+                Some(&token_control),
+            )
+            .expect_err("stop after one ledger page even within one large conversation");
+        assert!(
+            error
+                .to_string()
+                .contains("injected token page interruption")
+        );
+        assert_eq!(observed.get(), 128);
+        assert!(crate::search::privacy::repair_pending(&path)?);
+        storage.rebuild_token_daily_stats_after_forget()?;
+        assert_eq!(snapshot(&storage, "token_daily_stats")?, expected_tokens);
+        assert_eq!(snapshot(&storage, "daily_stats")?, expected_daily);
+        let tables: Vec<String> =
+            storage
+                .raw()
+                .query_map_collect("PRAGMA table_list", fparams![], |row| row.get_typed(1))?;
+        assert!(
+            !tables
+                .iter()
+                .any(|table| table == "daily_stats_rebuild_stage"
+                    || table == TOKEN_DAILY_STATS_REBUILD_STAGE_TABLE)
+        );
+        for (table, expected) in ["conversations", "messages", "token_usage"]
+            .iter()
+            .zip(canonical)
+        {
+            assert_eq!(
+                snapshot(&storage, table)?,
+                expected,
+                "canonical {table} must be unchanged"
+            );
+        }
+        assert!(
+            crate::search::privacy::repair_pending(&path)?,
+            "only the outer forget publisher may reopen readers"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rebuild_analytics_repopulates_from_messages() {
         use crate::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};
         use std::path::PathBuf;
@@ -31970,6 +34113,255 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             )
             .unwrap();
         assert_eq!(orphan_metrics, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn gh565_forget_analytics_reset_commits_bounded_pages_and_restarts_clear() -> Result<()> {
+        #[derive(Debug, thiserror::Error)]
+        #[error("planted ordinary analytics reset interruption")]
+        struct Stop;
+
+        fn metric_count(storage: &FrankenStorage) -> Result<i64> {
+            Ok(storage.raw().query_row_map(
+                "SELECT COUNT(*) FROM message_metrics",
+                fparams![],
+                |row| row.get_typed(0),
+            )?)
+        }
+        fn cursor_count(storage: &FrankenStorage) -> Result<i64> {
+            Ok(storage.raw().query_row_map(
+                "SELECT COUNT(*) FROM meta WHERE key IN (?1, ?2, ?3)",
+                fparams![
+                    LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
+                    LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY,
+                    LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY
+                ],
+                |row| row.get_typed(0),
+            )?)
+        }
+        fn canonical_rows(storage: &FrankenStorage) -> Result<Vec<Vec<SqliteValue>>> {
+            Ok(storage
+                .raw()
+                .query("SELECT id, conversation_id, idx, content FROM messages ORDER BY id")?
+                .iter()
+                .map(|row| row.values().to_vec())
+                .collect())
+        }
+
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        let dir = TempDir::new()?;
+        let path = dir.path().join("forget-analytics-reset.db");
+        let storage = FrankenStorage::open(&path)?;
+        let agent = gh423_agent(&storage);
+        let mut conv = gh423_storage_snapshot();
+        let template = conv.messages[0].clone();
+        conv.messages = (0..130)
+            .map(|idx| {
+                let mut message = template.clone();
+                message.idx = idx;
+                message.created_at = Some(1_767_225_622_759 + idx * 86_400_000);
+                message.extra_json["id"] = serde_json::json!(format!("gh565-reset-{idx}"));
+                message.extra_json["codebuff_message_id"] =
+                    serde_json::json!(format!("gh565-reset-{idx}"));
+                message
+            })
+            .collect();
+        let mut forgotten = gh423_storage_snapshot();
+        forgotten.external_id = Some("gh565-forgotten-analytics".into());
+        forgotten.source_path = PathBuf::from("/fixture/gh565-forgotten-analytics.json");
+        forgotten.messages.truncate(1);
+        storage.insert_conversations_batched_with_analytics(
+            &[(agent, None, &conv), (agent, None, &forgotten)],
+            false,
+        )?;
+        let report = storage.forget_conversations_by_source_glob(
+            "/fixture/gh565-forgotten-analytics.json",
+            false,
+        )?;
+        assert_eq!(report.conversations_deleted, 1);
+        assert_eq!(metric_count(&storage)?, 130);
+        let canonical = canonical_rows(&storage)?;
+        assert_eq!(canonical.len(), 130);
+        for (key, value) in [
+            (
+                LEGACY_OMP_ANALYTICS_CURSOR_CONTEXT_META_KEY,
+                "obsolete-context",
+            ),
+            (LEGACY_OMP_ANALYTICS_CURSOR_LAST_ID_META_KEY, "777"),
+            (LEGACY_OMP_ANALYTICS_CURSOR_PROCESSED_META_KEY, "130"),
+        ] {
+            storage.raw().execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                fparams![key, value],
+            )?;
+        }
+
+        // The heartbeat observes committed state, not the inside of a DELETE.
+        // An unbounded ordinary reset never exposes this 128-row boundary.
+        let stop = std::cell::Cell::new(false);
+        let heartbeat = || {
+            if metric_count(&storage).expect("read committed reset metrics") == 2 {
+                let hourly: i64 = storage
+                    .raw()
+                    .query_row_map("SELECT COUNT(*) FROM usage_hourly", fparams![], |row| {
+                        row.get_typed(0)
+                    })
+                    .expect("read committed reset rollup");
+                assert_eq!(hourly, 130, "later tables have not been reset yet");
+                assert_eq!(cursor_count(&storage).expect("read retired cursor"), 0);
+                stop.set(true);
+            }
+        };
+        let control = || -> Result<()> { if stop.get() { Err(Stop.into()) } else { Ok(()) } };
+        let error = storage
+            .rebuild_analytics_since_with_chunk_size_and_progress(
+                None,
+                ANALYTICS_REBUILD_CHUNK_SIZE,
+                None,
+                Some(&heartbeat),
+                None,
+                Some(&control),
+            )
+            .expect_err("ordinary full rebuild must expose bounded reset commits");
+        assert!(error.downcast_ref::<Stop>().is_some());
+        assert_eq!(metric_count(&storage)?, 2);
+        assert_eq!(cursor_count(&storage)?, 0);
+        assert_eq!(canonical_rows(&storage)?, canonical);
+        assert!(storage.forget_derived_rebuild_pending()?);
+        assert!(crate::search::privacy::repair_pending(&path)?);
+        drop(storage);
+
+        let storage = FrankenStorage::open(&path)?;
+        assert_eq!(
+            metric_count(&storage)?,
+            2,
+            "the reset prefix survived reopen"
+        );
+        let rebuilt = storage.rebuild_analytics()?;
+        assert_eq!(rebuilt.message_metrics_rows, 130);
+        assert_eq!(metric_count(&storage)?, 130);
+        for table in ["usage_hourly", "usage_daily", "usage_models_daily"] {
+            let messages: i64 = storage.raw().query_row_map(
+                &format!("SELECT SUM(message_count) FROM {table}"),
+                fparams![],
+                |row| row.get_typed(0),
+            )?;
+            assert_eq!(messages, 130, "restart must clear stale rollups in {table}");
+        }
+        assert_eq!(
+            cursor_count(&storage)?,
+            0,
+            "ordinary rebuild creates no migration cursor"
+        );
+        assert_eq!(canonical_rows(&storage)?, canonical);
+        assert!(storage.forget_derived_rebuild_pending()?);
+        assert!(crate::search::privacy::repair_pending(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gh565_full_analytics_rebuild_observes_payload_budget_and_restarts_after_commit() -> Result<()>
+    {
+        #[derive(Debug, thiserror::Error)]
+        #[error("planted ordinary analytics page interruption")]
+        struct Stop;
+
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        let dir = TempDir::new()?;
+        let path = dir.path().join("ordinary-analytics-payload.db");
+        let storage = FrankenStorage::open(&path)?;
+        let agent = gh423_agent(&storage);
+        let mut conv = gh423_storage_snapshot();
+        let mut tail = conv.messages[2].clone();
+        tail.idx = 3;
+        tail.extra_json["id"] = serde_json::json!("gh565-byte-tail");
+        tail.extra_json["codebuff_message_id"] = serde_json::json!("gh565-byte-tail");
+        conv.messages[0].content = "a".repeat(5 * 1024 * 1024);
+        conv.messages[1].content = "b".repeat(5 * 1024 * 1024);
+        conv.messages[2].content = "c".repeat(9 * 1024 * 1024);
+        conv.messages.push(tail);
+        let expected_chars: i64 = conv
+            .messages
+            .iter()
+            .map(|message| message.content.len() as i64)
+            .sum();
+        storage.insert_conversations_batched_with_analytics(&[(agent, None, &conv)], false)?;
+        drop(conv);
+
+        let stop = std::cell::Cell::new(false);
+        let committed = std::cell::RefCell::new(Vec::new());
+        let progress = |processed: i64, _total: i64| {
+            if processed > 0 {
+                committed.borrow_mut().push(processed);
+                stop.set(true);
+            }
+        };
+        let control = || -> Result<()> { if stop.get() { Err(Stop.into()) } else { Ok(()) } };
+        let error = storage
+            .rebuild_analytics_since_with_chunk_size_and_progress(
+                None,
+                ANALYTICS_REBUILD_CHUNK_SIZE,
+                Some(&progress),
+                None,
+                None,
+                Some(&control),
+            )
+            .expect_err("ordinary rebuild must stop after its first committed byte page");
+        assert!(error.downcast_ref::<Stop>().is_some());
+        assert_eq!(
+            *committed.borrow(),
+            vec![1],
+            "ordinary 10,000-row batches must honor the byte budget before hydration"
+        );
+        let partial_metrics: i64 = storage.raw().query_row_map(
+            "SELECT COUNT(*) FROM message_metrics",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        assert_eq!(partial_metrics, 1);
+        drop(storage);
+
+        let storage = FrankenStorage::open(&path)?;
+        let completed = std::cell::RefCell::new(Vec::new());
+        let progress = |processed: i64, _total: i64| {
+            if processed > 0 {
+                completed.borrow_mut().push(processed);
+            }
+        };
+        let rebuilt = storage.rebuild_analytics_since_with_chunk_size_and_progress(
+            None,
+            ANALYTICS_REBUILD_CHUNK_SIZE,
+            Some(&progress),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(*completed.borrow(), vec![1, 2, 3, 4]);
+        assert_eq!(rebuilt.message_metrics_rows, 4);
+        let totals: (i64, i64, i64) = storage.raw().query_row_map(
+            "SELECT COUNT(*), SUM(content_chars), SUM(tool_call_count) FROM message_metrics",
+            fparams![],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+        )?;
+        assert_eq!(
+            totals,
+            (4, expected_chars, 4),
+            "oversized rows and the tail must survive without truncation"
+        );
+        for table in ["usage_hourly", "usage_daily", "usage_models_daily"] {
+            let messages: i64 = storage.raw().query_row_map(
+                &format!("SELECT SUM(message_count) FROM {table}"),
+                fparams![],
+                |row| row.get_typed(0),
+            )?;
+            assert_eq!(
+                messages, 4,
+                "restart must not replay the prior committed delta in {table}"
+            );
+        }
+        Ok(())
     }
 
     /// GH #424: each message-metrics chunk and its cursor must commit as one
@@ -32428,6 +34820,43 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             "the warned fallback must use a real WITHOUT ROWID layout"
         );
         let context = "gh424-alternate-layout";
+        let ordinary_error = storage
+            .reset_analytics_for_full_rebuild(None, None, None, None)
+            .expect_err("ordinary rebuild must refuse an unbounded historical reset");
+        assert!(
+            ordinary_error
+                .to_string()
+                .contains("refusing an unbounded ordinary or pending-forget rebuild")
+        );
+        // A privacy fence can survive without its SQL marker if the first
+        // canonical transaction rolls back. Even an explicit migration must
+        // not enter the historical unbounded fallback while that repair waits.
+        crate::search::privacy::begin_forget(&storage.db_path)?;
+        let pending_error = storage
+            .reset_analytics_for_full_rebuild(Some(context), None, None, None)
+            .expect_err("pending forget must refuse the unbounded migration fallback");
+        assert!(
+            pending_error
+                .to_string()
+                .contains("refusing an unbounded ordinary or pending-forget rebuild")
+        );
+        for (table, expression) in [
+            ("messages", "COUNT(*)"),
+            ("message_metrics", "COUNT(*)"),
+            ("usage_models_daily", "SUM(message_count)"),
+        ] {
+            let retained: i64 = storage.raw().query_row_map(
+                &format!("SELECT {expression} FROM {table}"),
+                fparams![],
+                |row| row.get_typed(0),
+            )?;
+            assert_eq!(retained, 3, "refused reset must preserve {table}");
+        }
+        assert!(storage.forget_derived_rebuild_pending()?);
+        assert!(crate::search::privacy::repair_pending(&storage.db_path)?);
+        // No deletion ran in this fixture; release the synthetic fence to
+        // exercise the retained legacy-only transaction contract below.
+        storage.clear_forget_derived_rebuild_pending()?;
         let control = || -> Result<()> {
             let metrics: i64 = storage.raw().query_row_map(
                 "SELECT COUNT(*) FROM message_metrics",
@@ -32438,7 +34867,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             Ok(())
         };
         let error = storage
-            .reset_legacy_omp_analytics(context, None, None, Some(&control))
+            .reset_analytics_for_full_rebuild(Some(context), None, None, Some(&control))
             .expect_err("fallback cancellation must roll back the table reset");
         assert!(
             error
@@ -32463,7 +34892,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             |row| row.get_typed(0),
         )?;
         assert_eq!(cursors, 0);
-        storage.reset_legacy_omp_analytics(context, None, None, None)?;
+        storage.reset_analytics_for_full_rebuild(Some(context), None, None, None)?;
         for table in [
             "message_metrics",
             "usage_hourly",
@@ -43113,7 +45542,19 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             source_id: LOCAL_SOURCE_ID.into(),
             origin_host: None,
         };
-        storage.insert_conversations_batched(&[(pi_agent_id, None, &conversation)])?;
+        let source_completion = SourceIngestLedgerEntry {
+            key: "source_ingest_v1:legacy-omp".into(),
+            observation: serde_json::json!({
+                "primary": {"path": conversation.source_path}, "dependencies": []
+            })
+            .to_string(),
+        };
+        storage.insert_conversations_batched_with_source_completion(
+            &[(pi_agent_id, None, &conversation)],
+            &source_completion,
+        )?;
+        storage.record_mirror_scan_fingerprint("remote-fixture", "before-migration")?;
+        assert_eq!(storage.source_ingest_ledger_entries()?.len(), 1);
 
         let legacy_token_agent_id: i64 = storage.conn.query_row_map(
             "SELECT agent_id FROM token_usage LIMIT 1",
@@ -43143,6 +45584,11 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 analytics_rebuild_required: true,
             }
         );
+        assert!(storage.source_ingest_ledger_entries()?.is_empty());
+        assert_eq!(
+            storage.read_mirror_scan_fingerprint("remote-fixture")?,
+            None
+        );
         assert_eq!(
             storage.get_last_embedded_message_id("minilm-384")?,
             None,
@@ -43154,6 +45600,8 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 "each semantic tier must fail closed until its Pi-era doc ids are republished"
             );
         }
+        storage.record_filtered_source_completion(&source_completion)?;
+        storage.record_mirror_scan_fingerprint("remote-fixture", "after-migration")?;
         assert_eq!(
             storage.reclassify_legacy_omp_conversations()?,
             LegacyOmpReclassificationResult {
@@ -43161,6 +45609,19 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 lexical_rebuild_required: true,
                 analytics_rebuild_required: true,
             }
+        );
+        assert_eq!(
+            storage
+                .source_ingest_ledger_entries()?
+                .get(&source_completion.key),
+            Some(&source_completion.observation),
+            "a zero-row migration retry must retain newly recorded source receipts"
+        );
+        assert_eq!(
+            storage
+                .read_mirror_scan_fingerprint("remote-fixture")?
+                .as_deref(),
+            Some("after-migration")
         );
 
         let conversations = storage.list_conversations(10, 0)?;
@@ -48728,6 +51189,128 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     }
 
     #[test]
+    fn purge_agent_archive_data_allows_reimport_through_the_same_storage() -> Result<()> {
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("agent_search.db"))?;
+        seed_agent_purge_conversation(&storage, "shelley", "before-purge");
+        seed_agent_purge_conversation(&storage, "codex", "survivor");
+
+        let survivor = storage
+            .ensured_agents
+            .lock()
+            .iter()
+            .find(|(key, _)| key.slug == "codex")
+            .map(|(key, id)| (key.clone(), *id))
+            .context("surviving agent cache entry")?;
+        let variant = Agent {
+            id: None,
+            slug: "shelley".into(),
+            name: "Shelley CLI".into(),
+            version: Some("2".into()),
+            kind: AgentKind::Cli,
+        };
+        let removed_id = storage.ensure_agent(&variant)?;
+        let shared_cache = Arc::clone(&storage.ensured_agents);
+        assert_eq!(
+            shared_cache
+                .lock()
+                .values()
+                .filter(|&&id| id == removed_id)
+                .count(),
+            2,
+            "both metadata variants must be warmed before purging"
+        );
+
+        let purge = storage.purge_agent_archive_data("shelley")?;
+        assert_eq!(
+            (purge.conversations_deleted, purge.messages_deleted),
+            (1, 2)
+        );
+        assert!(
+            shared_cache.lock().values().all(|&id| id != removed_id),
+            "a shared writer must not retain either deleted-agent cache entry"
+        );
+        assert_eq!(storage.cached_agent_id(&survivor.0), Some(survivor.1));
+
+        seed_agent_purge_conversation(&storage, "shelley", "after-purge");
+        let replacement_id = storage.ensure_agent(&variant)?;
+        let restored: (String, String) = storage.raw().query_row_map(
+            "SELECT a.slug, a.name FROM conversations c
+             JOIN agents a ON a.id = c.agent_id
+             WHERE c.external_id = ?1",
+            fparams!["shelley-after-purge"],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?;
+        assert_eq!(restored, ("shelley".into(), "Shelley CLI".into()));
+        assert_eq!(
+            storage.cached_agent_id(&EnsuredAgentKey::from_agent(&variant)),
+            Some(replacement_id)
+        );
+        assert_eq!(storage.total_conversation_count()?, 2);
+        assert_eq!(storage.total_message_count()?, 4);
+
+        let empty_agent = Agent {
+            slug: "empty-provider".into(),
+            name: "Empty provider".into(),
+            ..variant
+        };
+        let empty_id = storage.ensure_agent(&empty_agent)?;
+        let noop = storage.purge_agent_archive_data("empty-provider")?;
+        assert_eq!((noop.conversations_deleted, noop.messages_deleted), (0, 0));
+        assert_eq!(
+            storage.cached_agent_id(&EnsuredAgentKey::from_agent(&empty_agent)),
+            Some(empty_id),
+            "an agent which was not deleted must retain its cache entry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn purge_agent_archive_data_cannot_rebind_reimport_to_a_reused_agent_id() -> Result<()> {
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("agent_search.db"))?;
+        seed_agent_purge_conversation(&storage, "openclaw", "before-purge");
+        let removed_id: i64 = storage.raw().query_row_map(
+            "SELECT id FROM agents WHERE slug = ?1",
+            fparams!["openclaw"],
+            |row| row.get_typed(0),
+        )?;
+        let purge = storage.purge_agent_archive_data("openclaw")?;
+        assert_eq!(
+            (purge.conversations_deleted, purge.messages_deleted),
+            (1, 2)
+        );
+
+        // Force reuse rather than depending on the engine's rowid allocator.
+        // A stale cache would satisfy the foreign key while silently assigning
+        // the re-imported OpenClaw conversation to Codex.
+        storage.raw().execute_compat(
+            "INSERT INTO agents(id, slug, name, kind, created_at, updated_at)
+             VALUES(?1, 'codex', 'codex', 'cli', 0, 0)",
+            fparams![removed_id],
+        )?;
+        seed_agent_purge_conversation(&storage, "codex", "new-id-owner");
+        seed_agent_purge_conversation(&storage, "openclaw", "after-purge");
+
+        let identities: Vec<(String, String, i64)> = storage.raw().query_map_collect(
+            "SELECT c.external_id, a.slug, a.id FROM conversations c
+             JOIN agents a ON a.id = c.agent_id ORDER BY c.external_id",
+            fparams![],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+        )?;
+        assert_eq!(identities.len(), 2);
+        assert_eq!(
+            identities[0],
+            ("codex-new-id-owner".into(), "codex".into(), removed_id)
+        );
+        assert_eq!(identities[1].0, "openclaw-after-purge");
+        assert_eq!(identities[1].1, "openclaw");
+        assert_ne!(identities[1].2, removed_id);
+        assert_eq!(storage.total_message_count()?, 4);
+        Ok(())
+    }
+
+    #[test]
     fn purge_agent_archive_data_removes_only_target_agent_and_rebuilds_derived_tables() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("agent_search.db");
@@ -49139,6 +51722,653 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             .conversation_id)
     }
 
+    fn seed_forget_page_fixture(
+        storage: &FrankenStorage,
+        selected: usize,
+        kept: usize,
+    ) -> Result<()> {
+        let agent_id = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "opencode".into(),
+            name: "opencode".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        let retired = storage.ensure_workspace(Path::new("/work/retired"), None)?;
+        let current = storage.ensure_workspace(Path::new("/work/current"), None)?;
+        storage
+            .raw()
+            .execute("INSERT INTO tags(id, name) VALUES (1, 'preserve-sibling')")?;
+        for start in (0..selected + kept).step_by(32) {
+            let mut tx = storage.raw().transaction()?;
+            for index in start..(start + 32).min(selected + kept) {
+                let id = i64::try_from(index + 1)?;
+                let external_id = format!("session-{id}");
+                let workspace = if index < selected { retired } else { current };
+                tx.execute_compat(
+                    "INSERT INTO conversations(id, agent_id, workspace_id, source_id, external_id, source_path, started_at)
+                     VALUES (?1, ?2, ?3, 'local', ?4, '/fixture/bounded.sqlite', 1)",
+                    fparams![id, agent_id, workspace, external_id.as_str()],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO messages(id, conversation_id, idx, role, content, created_at)
+                     VALUES (?1, ?1, 0, 'user', 'fixture message', 10)",
+                    fparams![id],
+                )?;
+                let key = conversation_external_lookup_key(LOCAL_SOURCE_ID, agent_id, &external_id);
+                tx.execute_compat(
+                    "INSERT INTO conversation_external_lookup(lookup_key, conversation_id) VALUES (?1, ?2)",
+                    fparams![key.as_str(), id],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO conversation_external_tail_lookup(lookup_key, conversation_id) VALUES (?1, ?2)",
+                    fparams![key.as_str(), id],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO conversation_tail_state(conversation_id) VALUES (?1)",
+                    fparams![id],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO conversation_tags(conversation_id, tag_id) VALUES (?1, 1)",
+                    fparams![id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forget_preview_and_source_pages_exclude_wide_payloads() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-preview-width.db"))?;
+        seed_forget_page_fixture(&storage, 1, 1)?;
+        let wide = "not decoded by forget preview".repeat(32_768);
+        storage.raw().execute_compat(
+            "UPDATE conversations SET title = ?1, metadata_json = ?1, metadata_bin = ?2",
+            fparams![wide.as_str(), wide.as_bytes()],
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE messages SET content = ?1, extra_json = ?1, extra_bin = ?2",
+            fparams![wide.as_str(), wide.as_bytes()],
+        )?;
+        let mut tx = storage.raw().transaction()?;
+        for source in [None, Some("/fixture/bounded.sqlite")] {
+            let (_, candidates) = forget_candidate_page(&tx, i64::MIN, source)?;
+            assert_eq!(candidates.len(), 2);
+            for candidate in candidates {
+                assert_eq!(
+                    candidate.payload_bytes, 0,
+                    "archive and source scans must not evaluate metadata widths"
+                );
+                assert!(
+                    serde_json::to_vec(&candidate)?.len() < 1024,
+                    "a scan envelope must not carry title or metadata payloads"
+                );
+            }
+        }
+        let message_statistics = ForgetMessageStatisticsReader::new(storage.raw(), true)?;
+        let statistics = message_statistics.read(1, false)?;
+        assert_eq!(statistics.messages, 1);
+        assert_eq!(statistics.payload_bytes, 0);
+        assert_eq!(
+            message_statistics.read(1, true)?.payload_bytes,
+            (wide.len() * 3) as u64,
+            "selected apply pages must account for content and both metadata forms"
+        );
+        assert!(
+            forget_conversation_payload_bytes(&tx, 1)? >= (wide.len() * 3) as u64,
+            "selected apply point probes must still account for the real wide record"
+        );
+        drop(message_statistics);
+        tx.rollback()?;
+        let preview = storage.forget_conversations(
+            &ForgetConversationsFilter {
+                workspace_glob: Some("/work/retired"),
+                ..Default::default()
+            },
+            true,
+        )?;
+        assert_eq!(preview.conversations_matched, 1);
+        assert_eq!(preview.messages_matched, 1);
+        assert_eq!(preview.delete_batches_committed, 0);
+        assert!(!storage.forget_derived_rebuild_pending()?);
+        Ok(())
+    }
+
+    #[test]
+    fn forget_commits_bounded_pages_and_removes_exact_children() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-pages.db"))?;
+        let selected = FORGET_DELETE_MAX_CONVERSATIONS + 1;
+        seed_forget_page_fixture(&storage, selected, 2)?;
+        // More than one child page, including negative message indices.
+        for start in (0..257).step_by(32) {
+            let mut tx = storage.raw().transaction()?;
+            for index in start..(start + 32).min(257) {
+                let id = 10_000 + index as i64;
+                tx.execute_compat(
+                    "INSERT INTO messages(id, conversation_id, idx, role, content, created_at)
+                     VALUES (?1, 1, ?2, 'assistant', 'child fixture', 11)",
+                    fparams![id, -(index as i64) - 1],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO snippets(id, message_id, snippet_text) VALUES (?1, ?1, 'snippet fixture')",
+                    fparams![id],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO token_usage(message_id, conversation_id, agent_id, timestamp_ms, day_id, role, content_chars)
+                     VALUES (?1, 1, 1, 11, 0, 'assistant', 13)",
+                    fparams![id],
+                )?;
+                tx.execute_compat(
+                    "INSERT INTO message_metrics(message_id, created_at_ms, hour_id, day_id, agent_slug, role, content_chars, content_tokens_est)
+                     VALUES (?1, 11, 0, 0, 'opencode', 'assistant', 13, 4)",
+                    fparams![id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let filter = ForgetConversationsFilter {
+            workspace_glob: Some("/work/retired"),
+            ..Default::default()
+        };
+        let preview = storage.forget_conversations(&filter, true)?;
+        assert_eq!(preview.conversations_matched, selected);
+        assert_eq!(preview.messages_matched, selected + 257);
+        assert_eq!(preview.delete_batches_committed, 0);
+        assert!(!storage.forget_derived_rebuild_pending()?);
+        let applied = storage.forget_conversations(&filter, false)?;
+        assert_eq!(applied.conversations_deleted, selected);
+        assert_eq!(applied.messages_matched, preview.messages_matched);
+        assert_eq!(applied.delete_batches_committed, 2);
+        assert_eq!(
+            applied.max_delete_batch_conversations,
+            FORGET_DELETE_MAX_CONVERSATIONS
+        );
+        assert!(applied.max_delete_batch_estimated_bytes <= FORGET_DELETE_TARGET_BYTES);
+        assert_eq!(applied.oversized_conversations, 0);
+        assert_eq!(storage.total_conversation_count()?, 2);
+        assert_eq!(storage.total_message_count()?, 2);
+        assert_eq!(storage.forgotten_conversation_keys()?.len(), selected);
+        assert!(storage.forgotten_source_stamps()?.is_empty());
+        for table in ["snippets", "token_usage", "message_metrics"] {
+            let count: i64 = storage.raw().query_row_map(
+                &format!("SELECT COUNT(*) FROM {table}"),
+                fparams![],
+                |row| row.get_typed(0),
+            )?;
+            assert_eq!(count, 0, "forgotten child rows remain in {table}");
+        }
+        for table in [
+            "conversation_external_lookup",
+            "conversation_external_tail_lookup",
+            "conversation_tail_state",
+            "conversation_tags",
+        ] {
+            let count: i64 = storage.raw().query_row_map(
+                &format!("SELECT COUNT(*) FROM {table}"),
+                fparams![],
+                |row| row.get_typed(0),
+            )?;
+            assert_eq!(count, 2, "retained sibling records changed in {table}");
+        }
+        assert!(storage.forget_derived_rebuild_pending()?);
+        Ok(())
+    }
+
+    #[test]
+    fn forget_prevalidates_unsafe_shared_source_after_page_boundary() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-prevalidate.db"))?;
+        let selected = FORGET_DELETE_MAX_CONVERSATIONS + 1;
+        seed_forget_page_fixture(&storage, selected, 1)?;
+        storage.raw().execute_compat(
+            "UPDATE conversations SET source_path = '/fixture/unsafe.sqlite', external_id = ?2 WHERE id = ?1",
+            fparams![selected as i64, "\t\u{00a0}\n"],
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE conversations SET source_path = '/fixture/unsafe.sqlite' WHERE id = ?1",
+            fparams![(selected + 1) as i64],
+        )?;
+        let filter = ForgetConversationsFilter {
+            workspace_glob: Some("/work/retired"),
+            ..Default::default()
+        };
+        for dry_run in [true, false] {
+            let error = storage.forget_conversations(&filter, dry_run).unwrap_err();
+            assert!(format!("{error:#}").contains("cannot forget only part of shared source"));
+            assert_eq!(storage.total_conversation_count()?, selected + 1);
+            assert_eq!(storage.total_message_count()?, selected + 1);
+            assert!(storage.forgotten_conversation_keys()?.is_empty());
+            assert!(storage.forgotten_source_stamps()?.is_empty());
+            assert!(
+                !storage.forget_derived_rebuild_pending()?,
+                "prevalidation must precede the reader fence"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forget_committed_prefix_survives_later_page_failure_and_retry() -> Result<()> {
+        let directory = TempDir::new()?;
+        let path = directory.path().join("forget-prefix.db");
+        let storage = FrankenStorage::open(&path)?;
+        let selected = FORGET_DELETE_MAX_CONVERSATIONS + 1;
+        seed_forget_page_fixture(&storage, selected, 0)?;
+        storage.raw().execute(
+            "CREATE TABLE forget_page_guard(conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE RESTRICT)",
+        )?;
+        storage.raw().execute_compat(
+            "INSERT INTO forget_page_guard VALUES (?1)",
+            fparams![selected as i64],
+        )?;
+        let filter = ForgetConversationsFilter {
+            workspace_glob: Some("/work/retired"),
+            ..Default::default()
+        };
+        let error = storage.forget_conversations(&filter, false).unwrap_err();
+        assert!(format!("{error:#}").contains("committing 256 conversation(s) in 1 batch(es)"));
+        storage.close()?;
+        let reopened = FrankenStorage::open(&path)?;
+        assert_eq!(reopened.total_conversation_count()?, 1);
+        assert_eq!(reopened.total_message_count()?, 1);
+        assert_eq!(reopened.forgotten_conversation_keys()?.len(), selected - 1);
+        assert!(reopened.forget_derived_rebuild_pending()?);
+        assert_eq!(
+            reopened
+                .forget_conversations(&filter, true)?
+                .conversations_matched,
+            1
+        );
+        reopened.raw().execute("DELETE FROM forget_page_guard")?;
+        let retried = reopened.forget_conversations(&filter, false)?;
+        assert_eq!(retried.conversations_deleted, 1);
+        assert_eq!(retried.delete_batches_committed, 1);
+        assert_eq!(reopened.total_conversation_count()?, 0);
+        assert_eq!(reopened.total_message_count()?, 0);
+        assert_eq!(reopened.forgotten_conversation_keys()?.len(), selected);
+        assert!(
+            reopened.forget_derived_rebuild_pending()?,
+            "only derived publication may reopen readers"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forget_pages_preserve_file_stamp_required_by_an_earlier_session() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-file-stamp.db"))?;
+        let selected = FORGET_DELETE_MAX_CONVERSATIONS + 1;
+        seed_forget_page_fixture(&storage, selected, 0)?;
+        storage
+            .raw()
+            .execute("UPDATE conversations SET external_id = NULL WHERE id = 1")?;
+        let applied =
+            storage.forget_conversations_by_source_glob("/fixture/bounded.sqlite", false)?;
+        assert_eq!(applied.delete_batches_committed, 2);
+        assert_eq!(storage.total_conversation_count()?, 0);
+        assert_eq!(storage.forgotten_conversation_keys()?.len(), selected - 1);
+        assert!(
+            storage
+                .forgotten_source_stamps()?
+                .contains_key("/fixture/bounded.sqlite"),
+            "a later session page must not erase an earlier unidentified sibling's file tombstone"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forget_byte_target_splits_small_counts_and_isolates_oversized_conversation() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-bytes.db"))?;
+        seed_forget_page_fixture(&storage, 3, 1)?;
+        for (id, bytes) in [
+            (1_i64, FORGET_DELETE_TARGET_BYTES / 2),
+            (2, FORGET_DELETE_TARGET_BYTES / 2),
+            (3, FORGET_DELETE_TARGET_BYTES + 1),
+        ] {
+            let content = "x".repeat(usize::try_from(bytes)?);
+            storage.raw().execute_compat(
+                "UPDATE messages SET content = ?2 WHERE id = ?1",
+                fparams![id, content.as_str()],
+            )?;
+        }
+        let applied = storage.forget_conversations(
+            &ForgetConversationsFilter {
+                workspace_glob: Some("/work/retired"),
+                ..Default::default()
+            },
+            false,
+        )?;
+        assert_eq!(applied.conversations_deleted, 3);
+        assert_eq!(applied.delete_batches_committed, 3);
+        assert_eq!(applied.max_delete_batch_conversations, 1);
+        assert_eq!(applied.oversized_conversations, 1);
+        assert!(applied.max_delete_batch_estimated_bytes > FORGET_DELETE_TARGET_BYTES);
+        assert_eq!(storage.total_conversation_count()?, 1);
+        assert_eq!(storage.total_message_count()?, 1);
+        assert!(
+            forget_delete_batch_fits(0, 0, u64::MAX),
+            "an oversized conversation must make progress alone"
+        );
+        assert!(
+            !forget_delete_batch_fits(1, u64::MAX, 1),
+            "byte arithmetic must not wrap into admission"
+        );
+        assert!(!forget_delete_batch_fits(
+            FORGET_DELETE_MAX_CONVERSATIONS,
+            0,
+            0
+        ));
+        assert!(forget_delete_batch_fits(
+            1,
+            FORGET_DELETE_TARGET_BYTES / 2,
+            FORGET_DELETE_TARGET_BYTES / 2
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn gh565_forget_message_statistics_seek_selected_conversation_without_aggregation() -> Result<()>
+    {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-statistics-plan.db"))?;
+        let rootpage: i64 = storage.raw().query_row_map(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_messages_1'",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        let table_rootpage: i64 = storage.raw().query_row_map(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'messages'",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        let columns: Vec<(i64, String)> =
+            storage
+                .raw()
+                .query_map_collect("PRAGMA table_info(messages)", fparams![], |row| {
+                    Ok((row.get_typed(0)?, row.get_typed(1)?))
+                })?;
+        let payload_columns: Vec<_> = columns
+            .into_iter()
+            .filter_map(|(index, name)| {
+                matches!(name.as_str(), "content" | "extra_json" | "extra_bin").then_some(index)
+            })
+            .collect();
+        assert_eq!(payload_columns.len(), 3);
+        for (sql, includes_payload) in [
+            (FORGET_MESSAGE_STATISTICS_PAGE_SQL, false),
+            (FORGET_MESSAGE_PAYLOAD_STATISTICS_PAGE_SQL, true),
+        ] {
+            let opcodes: Vec<(String, i64, i64)> = storage.raw().query_map_collect(
+                &format!("EXPLAIN {sql}"),
+                fparams![42_i64, 700_i64, FORGET_MESSAGE_STATISTICS_PAGE_SIZE as i64],
+                |row| Ok((row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?)),
+            )?;
+            let cursor = opcodes
+                .iter()
+                .find_map(|(op, p1, p2)| (op == "OpenRead" && *p2 == rootpage).then_some(*p1))
+                .expect("forget statistics must open the conversation/idx index");
+            assert!(
+                opcodes
+                    .iter()
+                    .any(|(op, p1, _)| op == "SeekGE" && *p1 == cursor),
+                "forget statistics must seek to the selected conversation: {opcodes:?}"
+            );
+            assert!(
+                !opcodes
+                    .iter()
+                    .any(|(op, p1, _)| matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor),
+                "forget statistics must not walk unrelated conversation prefixes: {opcodes:?}"
+            );
+            assert!(
+                !opcodes.iter().any(|(op, _, _)| matches!(
+                    op.as_str(),
+                    "AggStep" | "AggFinal" | "SorterOpen" | "OpenEphemeral" | "OpenAutoindex"
+                )),
+                "forget statistics must not materialize aggregates or temporary tables: {opcodes:?}"
+            );
+            let table_cursor = opcodes
+                .iter()
+                .find_map(|(op, p1, p2)| (op == "OpenRead" && *p2 == table_rootpage).then_some(*p1))
+                .expect("forget statistics must read the selected message timestamp");
+            let reads_payload = opcodes.iter().any(|(op, p1, p2)| {
+                op == "Column" && *p1 == table_cursor && payload_columns.contains(p2)
+            });
+            assert_eq!(
+                reads_payload, includes_payload,
+                "only selected apply statistics may read payload columns: {opcodes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh565_forget_statistics_preserve_age_counts_across_pages_and_extreme_indices() -> Result<()>
+    {
+        let directory = TempDir::new()?;
+        let storage = FrankenStorage::open(&directory.path().join("forget-statistics-pages.db"))?;
+        // Exactly two full pages exercise the terminal i64::MAX keyset case;
+        // neither negative indices nor gaps may change the selected count.
+        let count = FORGET_MESSAGE_STATISTICS_PAGE_SIZE * 2;
+        let mut old_timestamps = vec![Some(10); count];
+        old_timestamps[count - 1] = Some(90);
+        let mut old_conversation = forget_fixture_conversation(
+            "/fixture/large-old.jsonl",
+            Some("old"),
+            None,
+            &old_timestamps,
+        );
+        for message in &mut old_conversation.messages {
+            message.idx *= 3;
+        }
+        let old_id = seed_forget_fixture(&storage, &old_conversation)?;
+        storage.raw().execute_compat(
+            "UPDATE messages SET idx = ?2 WHERE conversation_id = ?1 AND idx = 0",
+            fparams![old_id, i64::MIN],
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE messages SET idx = ?2 WHERE conversation_id = ?1 AND idx = ?3",
+            fparams![old_id, i64::MAX, ((count - 1) * 3) as i64],
+        )?;
+        let mut unknown_timestamps = vec![Some(20); FORGET_MESSAGE_STATISTICS_PAGE_SIZE + 1];
+        *unknown_timestamps.last_mut().unwrap() = None;
+        for (name, timestamps) in [
+            ("unknown", unknown_timestamps),
+            ("boundary", vec![Some(100)]),
+            ("empty", vec![]),
+        ] {
+            seed_forget_fixture(
+                &storage,
+                &forget_fixture_conversation(
+                    &format!("/fixture/large-{name}.jsonl"),
+                    Some(name),
+                    None,
+                    &timestamps,
+                ),
+            )?;
+        }
+        let unrelated_id = seed_forget_fixture(
+            &storage,
+            &forget_fixture_conversation(
+                "/fixture/unrelated.jsonl",
+                Some("unrelated"),
+                None,
+                &[Some(1)],
+            ),
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE messages SET created_at = 'unreadable unrelated timestamp' WHERE conversation_id = ?1",
+            fparams![unrelated_id],
+        )?;
+        let filter = ForgetConversationsFilter {
+            source_globs: &["/fixture/large-*.jsonl".to_owned()],
+            before_ms: Some(100),
+            ..Default::default()
+        };
+        let preview = storage.forget_conversations(&filter, true)?;
+        assert_eq!(preview.conversations_matched, 1);
+        assert_eq!(preview.messages_matched, count);
+        assert_eq!(
+            preview.sample_sessions[0].external_id.as_deref(),
+            Some("old")
+        );
+        assert_eq!(preview.sample_sessions[0].last_message_at, Some(90));
+        assert!(!storage.forget_derived_rebuild_pending()?);
+        assert_eq!(storage.total_conversation_count()?, 5);
+
+        let without_age = storage.forget_conversations(
+            &ForgetConversationsFilter {
+                before_ms: None,
+                ..filter
+            },
+            true,
+        )?;
+        assert_eq!(without_age.conversations_matched, 4);
+        assert_eq!(
+            without_age.messages_matched,
+            count + FORGET_MESSAGE_STATISTICS_PAGE_SIZE + 2
+        );
+        assert_eq!(
+            without_age
+                .sample_sessions
+                .iter()
+                .find(|sample| sample.external_id.as_deref() == Some("unknown"))
+                .unwrap()
+                .last_message_at,
+            Some(20),
+            "unknown timestamps affect age eligibility without losing known sample timestamps"
+        );
+        let applied = storage.forget_conversations(&filter, false)?;
+        assert_eq!(applied.conversations_deleted, 1);
+        assert_eq!(applied.messages_matched, count);
+        assert_eq!(storage.total_conversation_count()?, 4);
+        assert_eq!(
+            storage.total_message_count()?,
+            FORGET_MESSAGE_STATISTICS_PAGE_SIZE + 3
+        );
+        assert!(storage.forget_derived_rebuild_pending()?);
+        Ok(())
+    }
+
+    #[test]
+    fn gh565_forget_retires_oversized_fallback_without_recreating_it_or_clearing_fence()
+    -> Result<()> {
+        for initially_absent in [false, true] {
+            let directory = TempDir::new()?;
+            let path = directory.path().join("forget-fts-bound.db");
+            let storage = FrankenStorage::open(&path)?;
+            seed_forget_fixture(
+                &storage,
+                &forget_fixture_conversation(
+                    "/fixture/retained.jsonl",
+                    Some("gh565survivor"),
+                    None,
+                    &[Some(10), Some(20)],
+                ),
+            )?;
+            seed_forget_fixture(
+                &storage,
+                &forget_fixture_conversation(
+                    "/fixture/forgotten.jsonl",
+                    Some("gh565forgotten"),
+                    None,
+                    &[Some(30)],
+                ),
+            )?;
+            storage.rebuild_fts()?;
+            if initially_absent {
+                storage.drop_fts_shadow_as_not_viable("historical size retirement")?;
+            }
+            let report =
+                storage.forget_conversations_by_source_glob("/fixture/forgotten.jsonl", false)?;
+            assert_eq!(report.conversations_deleted, 1);
+            let canonical_rows = || -> Result<Vec<Vec<SqliteValue>>> {
+                Ok(storage
+                    .raw()
+                    .query("SELECT id, conversation_id, idx, content FROM messages ORDER BY id")?
+                    .iter()
+                    .map(|row| row.values().to_vec())
+                    .collect())
+            };
+            let before_rows = canonical_rows()?;
+            let pages = Arc::new(AtomicUsize::new(0));
+            let observed_pages = Arc::clone(&pages);
+            storage.set_fts_maintenance_heartbeat(Some(Box::new(move || {
+                observed_pages.fetch_add(1, Ordering::Relaxed);
+            })));
+
+            storage.rebuild_search_fallback_after_forget_with_bound(Some(1))?;
+            assert_eq!(
+                pages.load(Ordering::Relaxed),
+                0,
+                "oversized repair must not stream the archive into FTS"
+            );
+            assert_eq!(canonical_rows()?, before_rows);
+            assert!(storage.fts_shadow_retirement_is_recorded()?);
+            for table in std::iter::once("fts_messages").chain(FTS_MESSAGES_REQUIRED_SHADOW_TABLES)
+            {
+                let rows: i64 = storage.raw().query_row_map(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                    fparams![table],
+                    |row| row.get_typed(0),
+                )?;
+                assert_eq!(rows, 0, "forgotten text must not remain in {table}");
+            }
+            let detail = bounded_fts_marker_detail(&fts_shadow_not_viable_detail(2, 1));
+            assert_eq!(
+                storage.fts_shadow_not_viable_marker()?.as_deref(),
+                Some(detail.as_str())
+            );
+            assert_eq!(
+                storage.read_fallback_fts_repair_pending()?.as_deref(),
+                Some(detail.as_str())
+            );
+            assert!(storage.forget_derived_rebuild_pending()?);
+            assert!(crate::search::privacy::repair_pending(&path)?);
+
+            let wal_len = || {
+                std::fs::metadata(database_sidecar_path(&path, "-wal"))
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0)
+            };
+            let settled_wal = wal_len();
+            storage.rebuild_search_fallback_after_forget_with_bound(Some(1))?;
+            assert_eq!(
+                wal_len(),
+                settled_wal,
+                "a settled retirement must not be rewritten on retry"
+            );
+            assert_eq!(pages.load(Ordering::Relaxed), 0);
+
+            // At the configured boundary a normal rebuild is still required.
+            // The stale retirement clears, retained text returns, and the
+            // privacy fence still waits for the authoritative lexical rebuild.
+            storage.rebuild_search_fallback_after_forget_with_bound(Some(2))?;
+            assert!(pages.load(Ordering::Relaxed) > 0);
+            assert!(storage.fts_shadow_not_viable_marker()?.is_none());
+            assert_eq!(
+                storage.inspect_search_fallback_fts_parity()?.status,
+                FtsShadowParityStatus::Healthy
+            );
+            let matches = |term: &str| -> Result<i64> {
+                Ok(storage.raw().query_row_map(
+                    "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH ?1",
+                    fparams![term],
+                    |row| row.get_typed(0),
+                )?)
+            };
+            assert_eq!(matches("gh565forgotten")?, 0);
+            assert_eq!(matches("gh565survivor")?, 2);
+            assert_eq!(canonical_rows()?, before_rows);
+            assert!(storage.forget_derived_rebuild_pending()?);
+            assert!(crate::search::privacy::repair_pending(&path)?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn forget_selectors_intersect_and_age_uses_known_message_timestamps() -> Result<()> {
         let directory = TempDir::new()?;
@@ -49363,6 +52593,50 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         let reader = FrankenStorage::open_strict_readonly(&path)?;
         assert!(!reader.forget_derived_rebuild_pending()?);
         reader.close_without_checkpoint()?;
+        Ok(())
+    }
+
+    #[test]
+    fn forget_pending_probe_accepts_nonzero_uninitialized_database() -> Result<()> {
+        let directory = TempDir::new()?;
+        let path = directory.path().join("forget-uninitialized.db");
+        let conn = FrankenConnection::open(path.to_string_lossy().into_owned())?;
+        conn.execute(
+            "CREATE TABLE bootstrap_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+        )?;
+        conn.execute("INSERT INTO bootstrap_marker (id, value) VALUES (1, 'preserved')")?;
+        conn.close()?;
+        assert!(fs::metadata(&path)?.len() > 0);
+        let before = fs::read(&path)?;
+
+        let reader = FrankenStorage::open_strict_readonly(&path)?;
+        assert!(!historical_table_exists(reader.raw(), "meta")?);
+        assert!(!reader.forget_derived_rebuild_pending()?);
+        assert!(
+            !historical_table_exists(reader.raw(), "meta")?,
+            "the pending probe must not initialize CASS schema"
+        );
+
+        crate::search::privacy::begin_forget(&path)?;
+        assert!(
+            reader.forget_derived_rebuild_pending()?,
+            "a sidecar-only privacy fence must remain visible without meta"
+        );
+        assert!(!historical_table_exists(reader.raw(), "meta")?);
+        reader.close_without_checkpoint()?;
+        assert_eq!(fs::read(&path)?, before);
+
+        let migrated = FrankenStorage::open(&path)?;
+        assert_eq!(migrated.schema_version()?, CURRENT_SCHEMA_VERSION);
+        assert!(historical_table_exists(migrated.raw(), "meta")?);
+        assert!(migrated.forget_derived_rebuild_pending()?);
+        let preserved: String = migrated.raw().query_row_map(
+            "SELECT value FROM bootstrap_marker WHERE id = 1",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        assert_eq!(preserved, "preserved");
+        migrated.close()?;
         Ok(())
     }
 

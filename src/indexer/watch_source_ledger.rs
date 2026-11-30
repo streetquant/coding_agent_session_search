@@ -6,9 +6,11 @@
 //! batch. Recovery may then skip those sources even while a sibling retains
 //! root-wide replay debt.
 
+use super::watch_source_cache::SourceObservationLookup;
 use super::*;
 use crate::franken_sync::compat::TransactionExt;
 use crate::storage::sqlite::SourceIngestLedgerEntry;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
 #[cfg(test)]
@@ -19,10 +21,16 @@ const MAX_RECEIPT_ENTRIES: usize = 65_536;
 const MAX_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECEIPT_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_REUSED_PATH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INVALIDATION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CANONICAL_REFUSAL_BYTES: usize = 8 * 1024 * 1024;
 
 struct Completion {
     remaining: usize,
     entry: SourceIngestLedgerEntry,
+    partial: bool,
+    certified: bool,
+    capture_pending: bool,
+    budget_bytes: usize,
 }
 
 #[derive(Default)]
@@ -30,7 +38,11 @@ pub(super) struct WatchSourceLedger {
     completions: HashMap<PathBuf, Completion>,
     completion_bytes: usize,
     admitted_keys: BTreeSet<String>,
-    invalidate_all_receipts: bool,
+    prefix_invalidations: HashMap<String, String>,
+    invalidation_bytes: usize,
+    canonical_refused_paths: HashSet<PathBuf>,
+    canonical_refused_keys: HashSet<String>,
+    canonical_refusal_bytes: usize,
     reused_path_bytes: usize,
     pub(super) reused_sources: Vec<PathBuf>,
     pub(super) active_sources_skipped: usize,
@@ -42,11 +54,129 @@ impl WatchSourceLedger {
     /// observed stable. These paths certify parsing, not publication: callers
     /// must still require every admitted canonical/lexical batch to commit.
     pub(super) fn completed_source_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.completions.keys()
+        self.completions
+            .iter()
+            .filter(|(path, completion)| {
+                self.may_publish_source(path) && completion.certified && !completion.partial
+            })
+            .map(|(path, _)| path)
+    }
+
+    /// Typed prefix packets enter the spool provisionally. A missing final
+    /// validation must discard that packet, not demote it to ordinary ingest.
+    pub(super) fn may_publish_source(&self, path: &Path) -> bool {
+        !self.canonical_refused_paths.contains(path)
+            && self.completions.get(path).is_none_or(|completion| {
+                completion.certified
+                    && !self.canonical_refused_keys.contains(&completion.entry.key)
+            })
+    }
+
+    /// A read-only canonical preflight refused this source before mutation.
+    /// Keep explicit eligibility state even without an optimization receipt:
+    /// absence must never turn a refused source back into ordinary admission.
+    /// Aliases sharing the same durable source key remain refused as well.
+    pub(super) fn defer_canonical_source(&mut self, path: &Path) -> Result<()> {
+        let key = self.completions.get(path).map(|entry| &entry.entry.key);
+        let new_path = !self.canonical_refused_paths.contains(path);
+        let new_key = key.is_some_and(|key| !self.canonical_refused_keys.contains(key));
+        let bytes = self.canonical_refusal_bytes
+            .saturating_add(if new_path { path.as_os_str().len() } else { 0 })
+            .saturating_add(if new_key { key.map_or(0, String::len) } else { 0 });
+        anyhow::ensure!(
+            (!new_path || self.canonical_refused_paths.len() < MAX_RECEIPT_ENTRIES)
+                && (!new_key || self.canonical_refused_keys.len() < MAX_RECEIPT_ENTRIES)
+                && bytes <= MAX_CANONICAL_REFUSAL_BYTES,
+            "watch canonical refusal identities exceed their retention budget"
+        );
+        if let Some(key) = key.filter(|_| new_key) {
+            self.canonical_refused_keys.insert(key.clone());
+        }
+        if new_path {
+            self.canonical_refused_paths.insert(path.to_path_buf());
+        }
+        if let Some(completion) = self.completions.get_mut(path) {
+            completion.certified = false;
+        }
+        self.canonical_refusal_bytes = bytes;
+        self.unstable_sources = true;
+        Ok(())
+    }
+
+    pub(super) fn has_canonical_refusals(&self) -> bool {
+        !self.canonical_refused_paths.is_empty()
+    }
+
+    pub(super) fn align_prefix_metadata(
+        &self,
+        conversation: &mut NormalizedConversation,
+    ) -> Result<()> {
+        let packet_has_prefix = crate::connectors::codex::StablePrefixProvider::ALL
+            .iter()
+            .any(|provider| {
+                conversation
+                    .metadata
+                    .get("cass")
+                    .and_then(|cass| cass.get(provider.metadata_key()))
+                    .is_some()
+            });
+        let completion = self
+            .completions
+            .get(&conversation.source_path)
+            .filter(|completion| completion.certified);
+        let Some(completion) = completion else {
+            anyhow::ensure!(
+                !packet_has_prefix,
+                "watch prefix packet has no certified source completion"
+            );
+            return Ok(());
+        };
+        let saved: serde_json::Value = serde_json::from_str(&completion.entry.observation)?;
+        if let Some(prefix) = crate::connectors::codex::observation_receipt(&saved)? {
+            align_source_prefix_metadata(conversation, &prefix)?;
+        } else {
+            anyhow::ensure!(
+                !packet_has_prefix,
+                "watch prefix packet lost its source completion evidence"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn revalidate_prefixes(
+        &mut self,
+        active_filter: &ActiveSessionSourceFilter,
+        progress: Option<&IndexingProgress>,
+    ) -> Result<()> {
+        for (path, completion) in &mut self.completions {
+            if let Some(progress) = progress {
+                progress.check_stop()?;
+            }
+            if !completion.certified {
+                continue;
+            }
+            match revalidate_prefix_observation(&mut completion.entry.observation) {
+                Err(_) => {
+                    completion.certified = false;
+                    self.unstable_sources = true;
+                    active_filter.defer_source(path);
+                }
+                Ok(Some(prefix)) if prefix.partial => {
+                    // A later source in the scan may have taken long enough
+                    // for this one to grow. Publish only its retained prefix.
+                    completion.partial = true;
+                    self.unstable_sources = true;
+                    active_filter.defer_source(path);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Discover with no wall-clock cutoff when the connector can identify
     /// sources. This also finds imported/backdated files and restart gaps.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan(
         &mut self,
@@ -60,14 +190,34 @@ impl WatchSourceLedger {
         progress: Option<&IndexingProgress>,
         deliver: &mut dyn FnMut(NormalizedConversation) -> Result<bool>,
     ) -> Result<()> {
+        self.scan_with_ledger_lookup(
+            connector, connector_name, ctx, saved, allow_reuse, replay_canonical,
+            active_filter, progress, &mut |_| Ok(SourceObservationLookup::Unusable), deliver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_with_ledger_lookup(
+        &mut self,
+        connector: &dyn Connector,
+        connector_name: &str,
+        ctx: &ScanContext,
+        saved: &HashMap<String, String>,
+        allow_reuse: bool,
+        replay_canonical: bool,
+        active_filter: &ActiveSessionSourceFilter,
+        progress: Option<&IndexingProgress>,
+        lookup: &mut dyn FnMut(&str) -> Result<SourceObservationLookup>,
+        deliver: &mut dyn FnMut(NormalizedConversation) -> Result<bool>,
+    ) -> Result<()> {
         if !connector.supports_source_boundaries() {
             return connector
                 .scan_with_callback(ctx, &mut |conversation| deliver(conversation).map(|_| ()));
         }
         let mut ctx = ctx.clone();
         ctx.since_ts = None;
-        let producer_contract =
-            WorkspaceExclusions::from_env()?.bind_contract(env!("CASS_SOURCE_INGEST_CONTRACT"));
+        let (producer_contract, source_reuse_enabled) =
+            source_ledger_producer_contract(connector_name)?;
         // As in startup, a self-contained provider needs no second inventory
         // merely to prove that it has no sidecars. Unknown policies fail closed.
         let dependencies = if !crate::connectors::source_dependencies::source_dependency_policy(
@@ -95,7 +245,14 @@ impl WatchSourceLedger {
         let current_source = RefCell::new(None::<DiscoveredSourceFile>);
         let filtered = Cell::new(false);
         let ledger = RefCell::new(self);
+        let terminal_admission_error = RefCell::new(None);
+        let source_failures = RefCell::new(
+            crate::connectors::codex::SourceAdmissionFailures::default(),
+        );
         let mut should_scan = |source: &DiscoveredSourceFile| {
+            if terminal_admission_error.borrow().is_some() {
+                return false;
+            }
             if progress.is_some_and(IndexingProgress::stop_requested) {
                 return false;
             }
@@ -116,6 +273,10 @@ impl WatchSourceLedger {
             if let Some(progress) = progress {
                 progress.tick_activity();
             }
+            if should_skip_foreign_zcode_source(connector_name, &source.source_path) {
+                filtered.set(true);
+                return false;
+            }
             filtered.set(
                 scan_path_exclusions_active()
                     && !crate::connectors::source_dependencies::can_reuse_with_path_exclusions(
@@ -124,8 +285,45 @@ impl WatchSourceLedger {
                     ),
             );
             let key = source_ledger_key(source, &ctx);
-            let saved_observation = key.as_ref().and_then(|key| saved.get(key));
-            let reusable = allow_reuse
+            let mut saved_observation = key.as_ref().and_then(|key| saved.get(key))
+                .map(|observation| Cow::Borrowed(observation.as_str()));
+            let prefix_provider =
+                crate::connectors::codex::StablePrefixProvider::from_slug(&source.provider_slug);
+            if prefix_provider.is_some()
+                && saved_observation.is_none()
+                && saved.contains_key(super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY)
+            {
+                let resolved = key.as_deref().map_or(
+                    Ok(SourceObservationLookup::Unusable), &mut *lookup,
+                );
+                match resolved {
+                    Ok(SourceObservationLookup::Absent) => {}
+                    Ok(SourceObservationLookup::Observation(observation)) => {
+                        // This owned value lives only through admission. Its
+                        // validated overlap may enter the bounded invalidation
+                        // set, but the optimization cache never grows here.
+                        saved_observation = Some(Cow::Owned(observation));
+                    }
+                    Ok(SourceObservationLookup::Unusable) => {
+                        ledger.borrow_mut().unstable_sources = true;
+                        active_filter.defer_source(&source.source_path);
+                        tracing::warn!(source_path = %source.source_path.display(),
+                            "watch source observation cannot be read within its budget; preserving source evidence");
+                        return false;
+                    }
+                    Err(error) => {
+                        ledger.borrow_mut().unstable_sources = true;
+                        active_filter.defer_source(&source.source_path);
+                        *terminal_admission_error.borrow_mut() = Some(error.context(
+                            "reading omitted watch source observation",
+                        ));
+                        return false;
+                    }
+                }
+            }
+            let saved_observation = saved_observation.as_deref();
+            let reusable = source_reuse_enabled
+                && allow_reuse
                 && env!("CASS_SOURCE_INGEST_REUSE") == "true"
                 && !filtered.get()
                 && saved_observation.is_some_and(|observation| {
@@ -147,27 +345,75 @@ impl WatchSourceLedger {
                 }
                 return false;
             }
-            if should_skip_active_session_source(
+            // A local writer's lock is a retry condition, not evidence that
+            // the saved prefix is corrupt. Leave its durable proof untouched
+            // and let healthy siblings publish; verify the entire previous
+            // object/content proof once this source can be admitted again.
+            if should_skip_active_session_source_before_parse(
                 active_filter,
                 source.origin.kind,
                 &source.source_path,
+                connector_name,
             ) {
                 ledger.borrow_mut().active_sources_skipped += 1;
                 return false;
             }
+            if let Some(provider) = prefix_provider
+                && let Err(error) = crate::connectors::codex::set_previous_prefix_receipt_for(
+                    provider,
+                    &source.source_path,
+                    saved_observation,
+                )
+            {
+                ledger.borrow_mut().unstable_sources = true;
+                active_filter.defer_source(&source.source_path);
+                source_failures.borrow_mut().record(source, error);
+                return false;
+            }
             if let Some(key) = key {
-                let mut ledger = ledger.borrow_mut();
-                if !ledger.invalidate_all_receipts {
-                    if ledger.admitted_keys.len() < MAX_RECEIPT_ENTRIES {
-                        ledger.admitted_keys.insert(key);
-                    } else {
-                        // An omitted cache entry can still have an old durable
-                        // receipt. If the bounded invalidation set fills, clear
-                        // the receipt namespace before mutation rather than
-                        // allowing an untracked old receipt to certify it.
-                        ledger.invalidate_all_receipts = true;
-                        ledger.admitted_keys.clear();
+                let invalidation = if prefix_provider.is_some() {
+                    match saved_observation
+                        .map(invalidated_prefix_observation)
+                        .transpose()
+                    {
+                        Ok(value) => value.flatten(),
+                        Err(error) => {
+                            ledger.borrow_mut().unstable_sources = true;
+                            active_filter.defer_source(&source.source_path);
+                            source_failures.borrow_mut().record(source, error);
+                            return false;
+                        }
                     }
+                } else {
+                    None
+                };
+                let mut ledger = ledger.borrow_mut();
+                let previous_bytes = ledger
+                    .prefix_invalidations
+                    .get(&key)
+                    .map_or(0, |value| key.len() + value.len());
+                let next_bytes = ledger
+                    .invalidation_bytes
+                    .saturating_sub(previous_bytes)
+                    .saturating_add(
+                        invalidation
+                            .as_ref()
+                            .map_or(0, |value| key.len() + value.len()),
+                    );
+                if (!ledger.admitted_keys.contains(&key)
+                    && ledger.admitted_keys.len() >= MAX_RECEIPT_ENTRIES)
+                    || next_bytes > MAX_INVALIDATION_BYTES
+                {
+                    // Never erase unknown high-water proofs to make room.
+                    // Stop admitting new mutations and retain discovery debt.
+                    ledger.unstable_sources = true;
+                    active_filter.defer_source(&source.source_path);
+                    return false;
+                }
+                ledger.invalidation_bytes = next_bytes;
+                ledger.admitted_keys.insert(key.clone());
+                if let Some(invalidation) = invalidation {
+                    ledger.prefix_invalidations.insert(key, invalidation);
                 }
             }
             *primary_before.borrow_mut() = source_file_observation(&source.source_path);
@@ -179,42 +425,59 @@ impl WatchSourceLedger {
             if let Some(progress) = progress {
                 progress.check_stop()?;
             }
-            if filtered.get() || completion.conversations_emitted == 0 {
+            let prefix_observation =
+                source_prefix_ledger_observation(&completion.source, &producer_contract, true)?;
+            let partial =
+                crate::connectors::codex::current_prefix_receipt(&completion.source.source_path)
+                    .is_some_and(|receipt| receipt.partial)
+                    || prefix_observation.as_ref().is_some_and(|value| {
+                        crate::connectors::codex::observation_receipt(value)
+                            .is_ok_and(|prefix| prefix.is_some_and(|prefix| prefix.partial))
+                    });
+            if partial {
+                ledger.borrow_mut().unstable_sources = true;
+                active_filter.defer_source(&completion.source.source_path);
+            }
+            if !source_reuse_enabled || filtered.get() || completion.conversations_emitted == 0 {
                 return Ok(());
             }
             let Some(key) = source_ledger_key(&completion.source, &ctx) else {
                 return Ok(());
             };
-            let Some((primary, dependencies)) = source_observations_after_scan(
-                &completion.source,
-                &completion.required_sidecars,
-                primary_before.borrow().as_ref(),
-                parent_before.borrow().as_ref(),
-                &dependencies.files,
-            ) else {
-                if super::watch_source_stability::observed_source_changed(
+            let value = if let Some(observation) = prefix_observation {
+                anyhow::ensure!(
+                    completion.required_sidecars.is_empty(),
+                    "prefix receipt cannot certify unobserved sidecars"
+                );
+                observation
+            } else {
+                let Some((primary, dependencies)) = source_observations_after_scan(
                     &completion.source,
                     &completion.required_sidecars,
                     primary_before.borrow().as_ref(),
                     parent_before.borrow().as_ref(),
                     &dependencies.files,
-                ) {
-                    ledger.borrow_mut().unstable_sources = true;
-                }
-                return Ok(());
-            };
-            let mut observation = ReceiptBuffer::default();
-            if serde_json::to_writer(
-                &mut observation,
-                &serde_json::json!({
+                ) else {
+                    if super::watch_source_stability::observed_source_changed(
+                        &completion.source,
+                        &completion.required_sidecars,
+                        primary_before.borrow().as_ref(),
+                        parent_before.borrow().as_ref(),
+                        &dependencies.files,
+                    ) {
+                        ledger.borrow_mut().unstable_sources = true;
+                    }
+                    return Ok(());
+                };
+                serde_json::json!({
                     "primary": primary,
                     "dependencies": dependencies,
                     "producer_contract": producer_contract,
                     "watch_published": true,
-                }),
-            )
-            .is_err()
-            {
+                })
+            };
+            let mut observation = ReceiptBuffer::default();
+            if serde_json::to_writer(&mut observation, &value).is_err() {
                 return Ok(());
             }
             let entry = SourceIngestLedgerEntry {
@@ -226,19 +489,27 @@ impl WatchSourceLedger {
             let bytes = entry.key.capacity()
                 + entry.observation.capacity()
                 + completion.source.source_path.as_os_str().len();
-            if ledger.completions.len() >= MAX_RECEIPT_ENTRIES
-                || ledger.completion_bytes.saturating_add(bytes) > MAX_RECEIPT_BYTES
+            let previous = ledger.completions.get(&completion.source.source_path);
+            let retained = ledger
+                .completion_bytes
+                .saturating_sub(previous.map_or(0, |value| value.budget_bytes));
+            if (previous.is_none() && ledger.completions.len() >= MAX_RECEIPT_ENTRIES)
+                || retained.saturating_add(bytes) > MAX_RECEIPT_BYTES
             {
                 // Lack of an optimization receipt never drops source content.
                 // The canonical and lexical batches still publish normally.
                 return Ok(());
             }
-            ledger.completion_bytes += bytes;
+            ledger.completion_bytes = retained + bytes;
             ledger.completions.insert(
                 completion.source.source_path.clone(),
                 Completion {
                     remaining: completion.conversations_emitted,
                     entry,
+                    partial,
+                    certified: true,
+                    capture_pending: false,
+                    budget_bytes: bytes,
                 },
             );
             Ok(())
@@ -252,6 +523,54 @@ impl WatchSourceLedger {
             &mut |conversation| {
                 if let Some(progress) = progress {
                     progress.check_stop()?;
+                }
+                if crate::connectors::codex::current_prefix_receipt(&conversation.source_path)
+                    .is_some()
+                {
+                    // Reserve enough for the maximum permitted serialized
+                    // receipt BEFORE the packet can enter the publication
+                    // spool. Sources complete sequentially, so this reserves
+                    // one entry, not a maximum entry per previously read file.
+                    let source = current_source
+                        .borrow()
+                        .clone()
+                        .context("prefix delivery lacks an admitted source")?;
+                    let key = source_ledger_key(&source, &ctx);
+                    let mut ledger = ledger.borrow_mut();
+                    let bytes = MAX_RECEIPT_ENTRY_BYTES
+                        .saturating_add(conversation.source_path.as_os_str().len())
+                        .saturating_add(key.as_ref().map_or(0, String::capacity));
+                    if key.is_none()
+                        || ledger.completions.len() >= MAX_RECEIPT_ENTRIES
+                        || ledger.completion_bytes.saturating_add(bytes) > MAX_RECEIPT_BYTES
+                    {
+                        ledger.unstable_sources = true;
+                        filtered.set(true);
+                        active_filter.defer_source(&conversation.source_path);
+                        return Ok(());
+                    }
+                    let value =
+                        source_prefix_ledger_observation(&source, &producer_contract, false)?
+                            .context("prefix delivery lacks its typed proof")?;
+                    let mut observation = ReceiptBuffer::default();
+                    serde_json::to_writer(&mut observation, &value)?;
+                    let entry = SourceIngestLedgerEntry {
+                        key: key.context("prefix delivery lacks its ledger key")?,
+                        observation: String::from_utf8(observation.0)
+                            .expect("JSON serialization produces UTF-8"),
+                    };
+                    ledger.completion_bytes += bytes;
+                    ledger.completions.insert(
+                        conversation.source_path.clone(),
+                        Completion {
+                            remaining: 0,
+                            entry,
+                            partial: true,
+                            certified: false,
+                            capture_pending: false,
+                            budget_bytes: bytes,
+                        },
+                    );
                 }
                 if !deliver(conversation)? {
                     filtered.set(true);
@@ -273,7 +592,19 @@ impl WatchSourceLedger {
         if let Some(progress) = progress {
             progress.check_stop()?;
         }
-        result
+        {
+            let mut ledger = ledger.borrow_mut();
+            let mut incomplete = false;
+            for (path, completion) in &ledger.completions {
+                if !completion.certified {
+                    incomplete = true;
+                    active_filter.defer_source(path);
+                }
+            }
+            ledger.unstable_sources |= incomplete;
+        }
+        let result = terminal_admission_error.into_inner().map_or(result, Err);
+        source_failures.into_inner().finish(result)
     }
 
     /// An earlier publication receipt must not survive another attempted
@@ -301,29 +632,55 @@ impl WatchSourceLedger {
                         ParamValue::from(debt_value.as_str()),
                     ],
                 )?;
-                if self.invalidate_all_receipts {
+                for key in &self.admitted_keys {
                     if let Some(progress) = progress {
                         progress.check_stop()?;
                     }
-                    tx.execute_compat(
-                        "DELETE FROM meta WHERE key >= 'source_ingest_v1:' AND key < 'source_ingest_v1;'",
-                        &[],
-                    )?;
-                    if let Some(progress) = progress {
-                        progress.tick_activity();
-                    }
-                } else {
-                    for key in &self.admitted_keys {
-                        if let Some(progress) = progress {
-                            progress.check_stop()?;
-                        }
+                    if let Some(observation) = self.prefix_invalidations.get(key) {
+                        // Keep the last admitted overlap even when publication
+                        // is invalidated. Deleting it would permit divergent
+                        // bytes to reuse already occupied message indices.
+                        tx.execute_compat(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                            &[
+                                ParamValue::from(key.as_str()),
+                                ParamValue::from(observation.as_str()),
+                            ],
+                        )?;
+                    } else {
                         tx.execute_compat(
                             "DELETE FROM meta WHERE key = ?1",
                             &[ParamValue::from(key.as_str())],
                         )?;
-                        if let Some(progress) = progress {
-                            progress.tick_activity();
-                        }
+                    }
+                    if let Some(progress) = progress {
+                        progress.tick_activity();
+                    }
+                }
+                for completion in self.completions.values() {
+                    if !completion.certified {
+                        continue;
+                    }
+                    let Some(observation) =
+                        invalidated_prefix_observation(&completion.entry.observation)?
+                    else {
+                        continue;
+                    };
+                    if let Some(progress) = progress {
+                        progress.check_stop()?;
+                    }
+                    // The new prefix is a write-ahead overlap proof, not a
+                    // publication receipt. Persist it with debt before the
+                    // first canonical chunk, including first-ever admission.
+                    tx.execute_compat(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                        &[
+                            ParamValue::from(completion.entry.key.as_str()),
+                            ParamValue::from(observation.as_str()),
+                        ],
+                    )?;
+                    if let Some(progress) = progress {
+                        progress.tick_activity();
                     }
                 }
                 if let Some(progress) = progress {
@@ -335,29 +692,36 @@ impl WatchSourceLedger {
         )
     }
 
+    pub(super) fn require_capture_retry(&mut self, path: &Path) {
+        if let Some(completion) = self.completions.get_mut(path) {
+            completion.capture_pending = true;
+        }
+    }
+
     pub(super) fn publish_batch(
         &mut self,
         storage: &FrankenStorage,
         conversations: &[NormalizedConversation],
         completed_debts: &[&WatchLexicalReplayDebt],
-        retain_recovery_source: bool,
     ) -> Result<()> {
         let mut ready = Vec::new();
         for conversation in conversations {
-            if let Some(completion) = self.completions.get_mut(&conversation.source_path) {
+            if !self.may_publish_source(&conversation.source_path) {
+                continue;
+            }
+            if let Some(completion) = self.completions.get_mut(&conversation.source_path)
+                && completion.certified
+            {
                 completion.remaining = completion.remaining.saturating_sub(1);
                 if completion.remaining == 0 {
                     ready.push(conversation.source_path.clone());
                 }
             }
         }
-        if retain_recovery_source {
-            // A prior root-wide debt may cover an active or incomplete source
-            // whose original identity is unknown. Keep one admitted source
-            // unacknowledged until that debt can finish, so the next callback
-            // cannot reuse everything and strand recovery without a batch.
-            ready.pop();
-        }
+        // A sibling's unresolved discovery cannot revoke this source's
+        // successful publication. The canonical coverage census can discharge
+        // root debt on a later all-reused scan, without forcing an already
+        // committed source through parsing and lexical publication again.
         if ready.is_empty() && completed_debts.is_empty() {
             return Ok(());
         }
@@ -371,11 +735,19 @@ impl WatchSourceLedger {
                     let Some(completion) = self.completions.get(path) else {
                         continue;
                     };
+                    let observation = if completion.capture_pending {
+                        let mut value: serde_json::Value =
+                            serde_json::from_str(&completion.entry.observation)?;
+                        value["raw_capture_pending"] = serde_json::Value::Bool(true);
+                        Cow::Owned(serde_json::to_string(&value)?)
+                    } else {
+                        Cow::Borrowed(completion.entry.observation.as_str())
+                    };
                     tx.execute_compat(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
                         &[
                             ParamValue::from(completion.entry.key.as_str()),
-                            ParamValue::from(completion.entry.observation.as_str()),
+                            ParamValue::from(&*observation),
                         ],
                     )?;
                 }
@@ -406,6 +778,88 @@ fn observation_has_watch_publication(observation: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(observation)
         .ok()
         .is_some_and(|value| value["watch_published"].as_bool() == Some(true))
+}
+
+#[cfg(test)]
+mod canonical_refusal_tests {
+    use super::*;
+
+    fn completion(key: &str, remaining: usize) -> Completion {
+        Completion {
+            remaining,
+            entry: SourceIngestLedgerEntry {
+                key: key.to_owned(),
+                observation: "{\"watch_published\":true}".to_owned(),
+            },
+            partial: false,
+            certified: true,
+            capture_pending: false,
+            budget_bytes: 0,
+        }
+    }
+
+    fn packet(path: &Path) -> NormalizedConversation {
+        NormalizedConversation {
+            agent_slug: "codex".to_owned(),
+            external_id: Some("alias-fixture".to_owned()),
+            title: None,
+            workspace: None,
+            source_path: path.to_path_buf(),
+            started_at: None,
+            ended_at: None,
+            metadata: serde_json::Value::Null,
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
+        let path = temp.path().join("rollout.jsonl");
+        let alias = temp.path().join("alias.jsonl");
+        let key = "source_ingest_v1:canonical-refusal-alias";
+        let proof = "{\"watch_published\":false,\"publication_invalidated\":true}";
+        storage.raw().execute_compat(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)",
+            &[ParamValue::from(key), ParamValue::from(proof)],
+        )?;
+        let mut ledger = WatchSourceLedger::default();
+        ledger.completions.insert(path.clone(), completion(key, 2));
+        ledger.completions.insert(alias.clone(), completion(key, 1));
+        ledger.defer_canonical_source(&path)?;
+        assert!(!ledger.may_publish_source(&path));
+        assert!(!ledger.may_publish_source(&alias));
+        assert_eq!(ledger.completed_source_paths().count(), 0);
+        let charged = ledger.canonical_refusal_bytes;
+        ledger.defer_canonical_source(&path)?;
+        assert_eq!(ledger.canonical_refusal_bytes, charged, "duplicate deferral is idempotent");
+        ledger.publish_batch(&storage, &[packet(&path), packet(&path), packet(&alias)], &[])?;
+        assert_eq!(ledger.completions[&path].remaining, 2);
+        assert_eq!(ledger.completions[&alias].remaining, 1);
+        assert_eq!(storage.source_ingest_ledger_entries()?.get(key).map(String::as_str), Some(proof));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic() -> Result<()> {
+        let path = PathBuf::from("/source/without-completion.jsonl");
+        let mut ledger = WatchSourceLedger::default();
+        assert!(ledger.may_publish_source(&path));
+        ledger.defer_canonical_source(&path)?;
+        assert!(!ledger.may_publish_source(&path), "missing completion must not restore authority");
+        ledger.completions.insert(path.clone(), completion("source_ingest_v1:late", 1));
+        assert!(!ledger.may_publish_source(&path), "a later completion must not erase a refusal");
+        ledger.canonical_refusal_bytes = MAX_CANONICAL_REFUSAL_BYTES;
+        let other = PathBuf::from("/source/over-budget.jsonl");
+        let error = ledger.defer_canonical_source(&other).unwrap_err();
+        assert!(error.to_string().contains("retention budget"));
+        assert!(!ledger.canonical_refused_paths.contains(&other));
+        assert!(ledger.canonical_refused_keys.is_empty());
+        assert!(!ledger.may_publish_source(&path));
+        assert!(ledger.has_canonical_refusals());
+        Ok(())
+    }
 }
 
 #[derive(Default)]

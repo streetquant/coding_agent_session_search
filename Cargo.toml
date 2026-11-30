@@ -1,6 +1,6 @@
 [package]
 name = "coding-agent-search"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 authors = ["Jeffrey Emanuel"]
 description = "Unified TUI search over local coding agent histories"
@@ -43,10 +43,13 @@ reqwest = { version = "0.13.4", default-features = false, features = ["blocking"
 # the default `rustls` feature pull aws-lc-sys and its cmake build into every
 # release target. The platform verifier supplies the trust roots.
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std"] }
-toon = { version = "=0.2.4", package = "tru" }
+toon = { version = "=0.3.0", package = "tru", default-features = false, features = ["serde"] }
 tempfile = "3.27.0"
 wait-timeout = "0.2.1"
 rmp-serde = "1.3.1"  # MessagePack for binary metadata serialization (Opt 3.1)
+# Raw-mirror capture and recovery encode/decode bounded zstd chunks in production.
+# Reuse the codec already resolved for FAD's compressed Codex rollouts.
+zstd = { version = "0.13", default-features = false }
 toml = "1.1.2"
 directories = "6.0.0"
 which = "8.0.2"
@@ -117,7 +120,7 @@ parking_lot = "0.12.5"
 fs2 = "0.4.3"
 libc = "*"
 same-file = "1.0.6"
-lru = "0.18"
+lru = "0.19"
 rustc-hash = "2.1.2"  # Fast non-cryptographic hashing for cache keys (P1 Opt 1.3), replaces unmaintained fxhash
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }  # Fast content hashing for search-hit dedup (bead sdoxg)
 itoa = "1.0.18"  # Zero-allocation integer-to-string for hot paths (bead w32k6)
@@ -175,7 +178,8 @@ frankensearch = { version = "=0.7.1", git = "https://github.com/streetquant/fran
 # and physical-store migration fixes until a registry release includes them.
 # GH#553 backports bounded torn-line recovery for Pi/OMP, Codex and Claude.
 # GH#560 lets CASS approve inactive-tail recovery in the primary Codex parser.
-franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "830d9720d71372a2002a42d10431f2d75a0b16d0", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite"] }
+# GH#573 adds schema-aware native ZCode indexing without a SQLite/runtime upgrade.
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "a0dd013a8c1e374d6a80949637e5e51cbb45550b", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
 wide = "1.4.0"  # Portable SIMD for P0 Opt 2: SIMD dot product
 arrayvec = "0.7.6"  # Stack-based arrays for P1 Opt 1.4: Edge N-gram optimization
 bloomfilter = "3.0.1"  # Probabilistic membership testing for P2 Opt 3.3: Workspace Cache
@@ -198,14 +202,14 @@ dialoguer = "0.12.0"
 
 # SFTP fallback for sync when rsync is unavailable
 ssh2 = "0.9.5"
-argon2 = "0.5.3"
+argon2 = "0.6.0"
 hkdf = "0.13"  # Must match sha2 0.11 / aes-gcm 0.11 (digest 0.11 family); see comment above.
 zeroize = { version = "1.8.2", features = ["derive"] }
 flate2 = "1.1.9"
 rand = "0.10"
 
 # QR code generation (optional, for recovery secret QR codes)
-qrcode = { version = "0.14.1", optional = true }
+qrcode = { version = "0.15.0", optional = true }
 image = { version = "0.25.10", optional = true, default-features = false, features = ["png"] }
 unicode-width = "0.2.2"
 
@@ -269,15 +273,12 @@ arbitrary = { version = "1", features = ["derive"] }
 serde_yaml = "0.9.34"
 rand = "0.10"
 rand_chacha = "0.10"
-# GH513 writes rollouts the way Codex compresses them; production reads them
-# through franken-agent-detection's codex-zstd feature.
-zstd = { version = "0.13", default-features = false }
 # GH470 measures native model input tokens without padding or silent truncation.
 # Reuse the tokenizer and regex backend already resolved by native MiniLM.
 tokenizers = { version = "*", default-features = false, features = ["fancy-regex"] }
 # rusqlite is retained only for C-SQLite interop fixtures in tests; production
 # storage and historical salvage paths use frankensqlite.
-rusqlite = { version = "0.40.2", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "modern_sqlite"] }
 # The manifest-policy build gate requires this explicit dev entry for compat
 # fixture assertions, even though production also uses the same pinned crate.
 fsqlite-types = { version = "=0.4.13", package = "fsqlite-types" }

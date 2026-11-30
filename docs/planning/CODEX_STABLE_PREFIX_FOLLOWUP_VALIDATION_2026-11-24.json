@@ -1,0 +1,2082 @@
+{
+  "schema": "cass.stable_prefix.followup_validation.v1",
+  "date_utc": "2026-11-24",
+  "base_commit": "f9d7a0a8014e877482190f92498ff5eb28020c9a",
+  "scope": "Advisory-probe FIFO admission, nonempty active zero-boundary deferral, observation root validation, and per-source rebuild integrity preparation, and a transactional canonical prefix-protocol requirement across parser/ledger-key changes; budgeted direct-descriptor Codex prefix raw capture without an unbudgeted second full-prefix copy; typed source-exclusive startup canonical refusal isolation with durable lexical-repair debt; bounded read-only Codex watch canonical preflight with exact identity fencing, healthy sibling publication and preserved retry debt",
+  "qualification": "Final sources have exact-context reconstruction and independent source review, not native compilation or runtime qualification. The exact-366 native attempt stopped during dependency compilation with zero test binaries. Both recorded eleven-file DSR scoped runs stopped at the unchanged memory reserve; neither completed formatting or scanner qualification. A later native preflight encountered ENOSPC and insufficient starting memory, so no compiler or test launched. Limited per-file host rustfmt operations are recorded separately with their exact final host-source scope; they are not a full-project format, typecheck or test result. No final Clippy, scanner, SQL runtime, CLI, release or broad-bead qualification is claimed.",
+  "captured_execution_attempt": {
+    "schema": "cass.stable_prefix.restored_environment_validation.v1",
+    "date_utc": "2026-11-24",
+    "baseline_commit": "f9d7a0a8014e877482190f92498ff5eb28020c9a",
+    "fad_revision": "a0dd013a8c1e374d6a80949637e5e51cbb45550b",
+    "environment_status": "Unavailable, confirmed by user environment update",
+    "loss_cause": "Unconfirmed; do not attribute environment loss to any compiler or process",
+    "validation_root": "/workspace/scratch/94df4d950735/validation-restored-20261124",
+    "native_scope": "Existing unchanged scripts/test_codex_contract.py on a frozen committed baseline; actual complete Codex modules and actual writer probe, real pinned FAD; not full CASS host/storage/CLI integration",
+    "executed": {
+      "toolchain_install_and_versions": true,
+      "dsr_quality_check_started": true,
+      "cargo_metadata_completed": true,
+      "cargo_test_command_started": true,
+      "dependency_compilation_reached": [
+        "libc 0.2.191",
+        "proc-macro2 1.0.107",
+        "unicode-ident 1.0.27",
+        "quote 1.0.47",
+        "jobserver 0.1.35",
+        "shlex 2.0.1",
+        "find-msvc-tools 0.1.15",
+        "cc 1.11.3",
+        "pkg-config 0.3.34",
+        "zstd-sys 2.1.3+zstd.1.5.7",
+        "syn 3.0.10",
+        "serde_core 1.0.229",
+        "cfg-if 1.0.5",
+        "autocfg 1.5.1"
+      ],
+      "codex_tests_executed": 0,
+      "test_result": "No test binary executed before resource guard stopped the process group",
+      "native_check_exit": 125,
+      "cargo_child_signal": "SIGTERM; child returncode -15",
+      "dsr_terminal_status": "Unknown: post-run source snapshot was still pending at last observation",
+      "dsr_aggregate_receipt_captured": false,
+      "dsr_session_id": 51896,
+      "dsr_invocation": "source environment.sh; DSR_REPOS_FILE=\"$CASS_VALIDATION_ROOT/dsr-config/baseline.yaml\" dsr quality --tool cass-codex-restored-baseline --work-dir \"$CASS_VALIDATION_ROOT/baseline-f9d7a0a\" --check-timeout 1800"
+    },
+    "resource_context": {
+      "command": [
+        "python3",
+        "scripts/test_codex_contract.py"
+      ],
+      "cwd": "/workspace/scratch/94df4d950735/validation-restored-20261124/baseline-f9d7a0a",
+      "address_space_cap_bytes": 34359738368,
+      "aggregate_rss_cap_kib": 5242880,
+      "mem_available_minimum_kib": 2097152,
+      "sample_interval_seconds": 0.2,
+      "env": {
+        "CARGO_HOME": "/workspace/scratch/94df4d950735/validation-restored-20261124/cargo-home",
+        "RUSTUP_HOME": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home",
+        "CARGO_TARGET_DIR": "/workspace/scratch/94df4d950735/validation-restored-20261124/target",
+        "CARGO_BUILD_JOBS": "1",
+        "RUSTFLAGS": "-Zthreads=1",
+        "RUST_MIN_STACK": "134217728",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "CARGO_INCREMENTAL": "0"
+      }
+    },
+    "resource_result": {
+      "duration_seconds": 92.059,
+      "initial_mem_available_kib": 3506368,
+      "lowest_mem_available_kib": 2091008,
+      "peak_aggregate_rss_kib": 291564,
+      "peak_aggregate_vas_kib": 2754200,
+      "stop_reason": "Memory guard: MemAvailable below 2 GiB",
+      "child_returncode": -15,
+      "supervisor_returncode": 125
+    },
+    "tool_versions": {
+      "rustc": "rustc 1.100.0-nightly (908501772 2026-08-30)\nbinary: rustc\ncommit-hash: 90850177249efe0321573c569aec5d12b257f8d6\ncommit-date: 2026-08-30\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0-nightly\nLLVM version: 23.1.0",
+      "cargo": "cargo 1.100.0-nightly (e8cb624d5 2026-08-22)\nrelease: 1.100.0-nightly\ncommit-hash: e8cb624d5701824f46a2ec5873cfd59ee3d2f66c\ncommit-date: 2026-08-22\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Debian 13.0.0 (trixie) [64-bit]",
+      "rustfmt": "rustfmt 1.10.0-nightly (9085017724 2026-08-30)",
+      "clippy": "clippy 0.1.100 (9085017724 2026-08-30)",
+      "dsr": "dsr version 0.2.3",
+      "yq": "yq (https://github.com/mikefarah/yq/) version v4.44.3",
+      "dsr_commit": "ed04eee4a02e510c66762cdbd720aa20ef359b86",
+      "baseline_commit": "f9d7a0a8014e877482190f92498ff5eb28020c9a"
+    },
+    "bootstrap": {
+      "rustup_installer": {
+        "url": "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init",
+        "sha256": "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55",
+        "official_sha256_matched": true
+      },
+      "yq": {
+        "version": "v4.44.3",
+        "url": "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64",
+        "sha256": "a2c097180dd884a8d50c956ee16a9cec070f30a7947cf4ebf87d5f36213e9ed7",
+        "official_checksum_row_matched": true
+      },
+      "dsr": {
+        "repository": "https://github.com/Dicklesworthstone/doodlestein_self_releaser",
+        "commit": "ed04eee4a02e510c66762cdbd720aa20ef359b86",
+        "version": "0.2.3",
+        "unmodified": true
+      },
+      "ubs": {
+        "runner_sha256": "bdeccbb35f2056e6177c73b3f0f9966d20d1cbeff22b7f084133c4a6ac625ee2",
+        "contract_sha256": "7319b2e5e085d0dd2434e5114291b2dee9fbbb96e2cfe02027eb263abcb06ac3",
+        "module_files": 363,
+        "tag": "v5.4.4",
+        "resolved_commit": "fc05825ed970a3928f71bfa083a1d703e4429b1a",
+        "bulk_clone_completed": true,
+        "scanner_executed": false
+      },
+      "ast_grep": {
+        "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-x86_64-unknown-linux-gnu.zip",
+        "asset_sha256": "22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47",
+        "binary_sha256": "9abc33cdb0e75c909bead3cefb94deccb1e4d71751392ff5f5bff7d1d09d6861",
+        "expected_asset_and_binary_identity_matched": true,
+        "version_pin": "0.51.3",
+        "rust_parser_probe_executed": false
+      }
+    },
+    "diagnostic_snapshot": {
+      "baseline_commit": "f9d7a0a8014e877482190f92498ff5eb28020c9a",
+      "purpose": "new negative regressions with unchanged baseline production logic",
+      "files": {
+        "src/connectors/codex/stable_prefix.rs": "fa92387fc42755bedf920e107eab60136b17ff745b34e34bafd39679b37ea49d",
+        "src/connectors/codex/stable_prefix/zero_boundary_tests.rs": "6005ed78bdbe967b8a7330a8d4211d028983c3543dc5f44f43b0024b679cb6df",
+        "src/indexer/source_writer_probe/advisory_tests.rs": "6ff5f78ef7885b2dc7734296b8bb04d5ca36622473368869feacce81e51c39dd",
+        "src/indexer/source_writer_probe.rs": "3bde383b3f706d3eae0b6c75b5b7ddac575e6869b43c6555aefd566564beab8b"
+      }
+    },
+    "probe_native_lane_preparations": [
+      {
+        "frozen": "/workspace/scratch/94df4d950735/validation-restored-20261124/probe-inputs-negative",
+        "files": 8,
+        "hashes": {
+          "Cargo.toml": "f7642b5e6ba5289bd7f4c45a5a5b4eab871eb950ea4be42cc362c4198da80eae",
+          "Cargo.lock": "9da30f9b11c6a40c224a7ab2cdaf315275c031e58928c0636fde9da4542d0004",
+          "rust-toolchain.toml": "7fab71eddf5e49029d9df39990f4ad5809b9218804a363a2e10d7c4ea2de06bc",
+          "src/indexer/source_writer_probe.rs": "3bde383b3f706d3eae0b6c75b5b7ddac575e6869b43c6555aefd566564beab8b",
+          "src/indexer/source_writer_probe/advisory_tests.rs": "6ff5f78ef7885b2dc7734296b8bb04d5ca36622473368869feacce81e51c39dd",
+          "src/indexer/source_writer_probe/tests.rs": "2adf7fe718275991b43326651abe0eb5ee0266013487d5ccad18a6736ba5bc14",
+          "scripts/guarded_run.py": "4eefab23845a33ad9636f8da5133feace5d0111d4abe06fd8df7caccc335dd08",
+          "scripts/run_probe_contract.py": "1d5a1faa8c872c4d7bd257ac819140e1421f363075baa518f19d79eef915928b"
+        }
+      },
+      {
+        "frozen": "/workspace/scratch/94df4d950735/validation-restored-20261124/probe-inputs-fixed",
+        "files": 8,
+        "hashes": {
+          "Cargo.toml": "f7642b5e6ba5289bd7f4c45a5a5b4eab871eb950ea4be42cc362c4198da80eae",
+          "Cargo.lock": "9da30f9b11c6a40c224a7ab2cdaf315275c031e58928c0636fde9da4542d0004",
+          "rust-toolchain.toml": "7fab71eddf5e49029d9df39990f4ad5809b9218804a363a2e10d7c4ea2de06bc",
+          "src/indexer/source_writer_probe.rs": "1cb081cfdb69e46ac35465bd25acc00eda8a1d03e5ea9e56e06884c7bebf95c5",
+          "src/indexer/source_writer_probe/advisory_tests.rs": "6ff5f78ef7885b2dc7734296b8bb04d5ca36622473368869feacce81e51c39dd",
+          "src/indexer/source_writer_probe/tests.rs": "2adf7fe718275991b43326651abe0eb5ee0266013487d5ccad18a6736ba5bc14",
+          "scripts/guarded_run.py": "4eefab23845a33ad9636f8da5133feace5d0111d4abe06fd8df7caccc335dd08",
+          "scripts/run_probe_contract.py": "1d5a1faa8c872c4d7bd257ac819140e1421f363075baa518f19d79eef915928b"
+        }
+      }
+    ],
+    "preparation_qualification": {
+      "diagnostic_snapshot": "Exact f9d7a0a production plus new zero-boundary and advisory-lock tests and their test-only module declarations; original production behavior retained",
+      "probe_inputs": "Complete byte-identical source_writer_probe.rs and all its native tests; frozen negative and fixed source sets with Cargo manifest/lock/toolchain and exact source hashes",
+      "probe_lane_executed": false,
+      "probe_dependency_resolution_executed": false,
+      "root_formatter": {
+        "session_id": 57985,
+        "status": "Parent reported only Session started; terminal result unknown",
+        "format_pass_claimed": false
+      },
+      "last_receipt_shape_followup": "No native snapshot or execution confirmed; implementation owner reported environment loss during its test-file edit"
+    },
+    "not_executed": [
+      "Existing restored baseline Codex runtime tests",
+      "New active B=0/no-LF negative controls",
+      "New advisory-lock FIFO negative and fixed controls",
+      "Fixed Codex candidate runtime tests",
+      "Reduced whole-module writer-probe test lane",
+      "New receipt-shape regressions",
+      "Full CASS indexer/raw-mirror/storage tests",
+      "Real CLI reporter reproduction matrix",
+      "Clippy in this restored attempt",
+      "Rustfmt or formatting check by this validation agent in this restored attempt",
+      "UBS scan or Rust AST engine gate probe in this restored attempt"
+    ],
+    "resources_last_captured": {
+      "disk": {
+        "total": 20957446144,
+        "used": 16202072064,
+        "free": 3664855040
+      },
+      "memory": {
+        "MemTotal": "10206468 kB",
+        "MemAvailable": "1537044 kB"
+      }
+    },
+    "task_owned_disk_last_completed_du_kib": {
+      "live_cass_checkout": 174716,
+      "entire_restored_validation_tree": 1232460
+    },
+    "logs_captured_as_decoded_text": {
+      "dsr-logs/cass-codex-restored-baseline/20261124T102641-Owxu1Nfn/check-1.log": "# dsr quality check\n# argv: python3 /workspace/scratch/94df4d950735/validation-restored-20261124/guarded_run.py --evidence /workspace/scratch/94df4d950735/validation-restored-20261124/evidence/baseline-native -- python3 scripts/test_codex_contract.py\n# cwd: /workspace/scratch/94df4d950735/validation-restored-20261124/baseline-f9d7a0a\n# env: PATH=/workspace/scratch/94df4d950735/validation-restored-20261124/cargo-home/bin:/workspace/scratch/94df4d950735/validation-restored-20261124/tools:/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-source:/home/agent/.cargo/bin:/opt/codex/runtimes/codex-primary-runtime/dependencies/bin/override:/opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin:/opt/codex/runtimes/codex-primary-runtime/dependencies/node/bin:/opt/codex/runtimes/codex-primary-runtime/dependencies/bin:/opt/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/agent/.local/bin:/opt/codex/runtimes/codex-primary-runtime/dependencies/bin/fallback\n# env: DSR_QUALITY_RUN_DIR=/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-logs/cass-codex-restored-baseline/20261124T102641-Owxu1Nfn\n# env: DSR_QUALITY_TIMEOUT=1800\n# env: DSR_CACHE_DIR=/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-cache\n# env: DSR_REPOS_FILE=/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-config/baseline.yaml\n# env: DSR_CURRENT_CMD=quality\n# env: CARGO_TARGET_DIR=/workspace/scratch/94df4d950735/validation-restored-20261124/target\n# env: CARGO_NET_GIT_FETCH_WITH_CLI=true\n# env: DSR_CONFIG_DIR=/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-config\n# env: RUST_MIN_STACK=134217728\n# env: DSR_STATE_DIR=/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-state\n# env: DSR_CURRENT_HOST=\n# env: CARGO_PROFILE_DEV_DEBUG=0\n# env: DSR_KEEP_BUILD_STAGES=1\n# env: DSR_RUN_ID=run-1795534001-5\n# env: CARGO_HOME=/workspace/scratch/94df4d950735/validation-restored-20261124/cargo-home\n# env: CARGO_PROFILE_TEST_DEBUG=0\n# env: RUSTFLAGS=-Zthreads=1\n# env: CARGO_BUILD_JOBS=1\n# env: CARGO_NET_RETRY=1\n# env: RUSTUP_HOME=/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home\n# env: CARGO_HTTP_USER_AGENT=coding_agent_session_search-agent (+https://github.com/Dicklesworthstone/coding_agent_session_search)\n# env: DSR_CURRENT_TOOL=\n# env: CARGO_HTTP_TIMEOUT=60\n# env: CARGO_INCREMENTAL=0\n# env: DSR_QUALITY_LOG_DIR=/workspace/scratch/94df4d950735/validation-restored-20261124/dsr-logs\n# env: DSR_RUST_NATIVE_ENV_NAMES\n# started_monotonic_ms: 628634\n# timeout_seconds: 1800\n# ----\n    Updating crates.io index\n    Updating git repository `https://github.com/Dicklesworthstone/franken_agent_detection`\n Downloading crates ...\n  Downloaded arrayvec v0.7.8\n  Downloaded bumpalo v3.20.4\n  Downloaded futures-core v0.3.34\n  Downloaded iana-time-zone v0.1.65\n  Downloaded bitflags v2.13.2\n  Downloaded dirs v7.0.0\n  Downloaded wasm-bindgen-macro v0.2.130\n  Downloaded cfg-if v1.0.5\n  Downloaded dotenvy v0.15.7\n  Downloaded chrono v0.4.45\n  Downloaded cpufeatures v0.3.1\n  Downloaded futures-task v0.3.34\n  Downloaded anyhow v1.0.104\n  Downloaded core-foundation-sys v0.8.7\n  Downloaded dirs-sys v0.5.0\n  Downloaded quote v1.0.47\n  Downloaded blake3 v1.8.7\n  Downloaded android_system_properties v0.1.6\n  Downloaded bloomfilter v3.0.2\n  Downloaded proc-macro2 v1.0.107\n  Downloaded cc v1.11.3\n  Downloaded errno v0.3.15\n  Downloaded libredox v0.1.25\n  Downloaded thiserror-impl v2.0.21\n  Downloaded constant_time_eq v0.4.2\n  Downloaded getrandom v0.2.17\n  Downloaded fastrand v2.5.0\n  Downloaded find-msvc-tools v0.1.15\n  Downloaded wasm-bindgen-shared v0.2.130\n  Downloaded jobserver v0.1.35\n  Downloaded getrandom v0.4.3\n  Downloaded windows-link v0.2.1\n  Downloaded rustversion v1.0.23\n  Downloaded windows-implement v0.60.2\n  Downloaded iana-time-zone-haiku v0.1.2\n  Downloaded windows-interface v0.59.3\n  Downloaded pin-project-lite v0.2.18\n  Downloaded wasi v0.11.1+wasi-snapshot-preview1\n  Downloaded option-ext v0.2.0\n  Downloaded same-file v1.0.6\n  Downloaded siphasher v1.0.4\n  Downloaded slab v0.4.12\n  Downloaded thiserror v2.0.21\n  Downloaded walkdir v2.5.1\n  Downloaded winapi-util v0.1.11\n  Downloaded windows-result v0.4.1\n  Downloaded windows-strings v0.5.1\n  Downloaded autocfg v1.5.1\n  Downloaded itoa v1.0.19\n  Downloaded pkg-config v0.3.34\n  Downloaded shlex v2.0.1\n  Downloaded wasm-bindgen-macro-support v0.2.130\n  Downloaded unicode-ident v1.0.27\n  Downloaded zstd v0.13.5\n  Downloaded redox_users v0.5.3\n  Downloaded tracing-attributes v0.1.31\n  Downloaded zmij v1.0.23\n  Downloaded serde_core v1.0.229\n  Downloaded tempfile v3.27.0\n  Downloaded wasm-bindgen v0.2.130\n  Downloaded windows-core v0.62.2\n  Downloaded once_cell v1.21.4\n  Downloaded tracing-core v0.1.36\n  Downloaded serde_derive v1.0.229\n  Downloaded zstd-safe v7.4.1\n  Downloaded num-traits v0.2.19\n  Downloaded r-efi v6.0.0\n  Downloaded memchr v2.8.3\n  Downloaded serde v1.0.229\n  Downloaded log v0.4.35\n  Downloaded futures-util v0.3.34\n  Downloaded js-sys v0.3.107\n  Downloaded serde_json v1.0.154\n  Downloaded syn v2.0.119\n  Downloaded syn v3.0.10\n  Downloaded zstd-sys v2.1.3+zstd.1.5.7\n  Downloaded tracing v0.1.44\n  Downloaded rustix v1.1.5\n  Downloaded libc v0.2.191\n  Downloaded windows-sys v0.61.2\n  Downloaded linux-raw-sys v0.12.1\nVerified FAD 0.3.10: git+https://github.com/Dicklesworthstone/franken_agent_detection?rev=a0dd013a8c1e374d6a80949637e5e51cbb45550b#a0dd013a8c1e374d6a80949637e5e51cbb45550b\n+ /workspace/scratch/94df4d950735/validation-restored-20261124/cargo-home/bin/cargo test --locked --manifest-path /workspace/scratch/94df4d950735/validation-restored-20261124/tmp/cass-codex-contract-dyvvhlfd/Cargo.toml --all-targets --no-fail-fast\n   Compiling libc v0.2.191\n   Compiling proc-macro2 v1.0.107\n   Compiling unicode-ident v1.0.27\n   Compiling quote v1.0.47\n   Compiling jobserver v0.1.35\n   Compiling shlex v2.0.1\n   Compiling find-msvc-tools v0.1.15\n   Compiling cc v1.11.3\n   Compiling pkg-config v0.3.34\n   Compiling zstd-sys v2.1.3+zstd.1.5.7\n   Compiling syn v3.0.10\n   Compiling serde_core v1.0.229\n   Compiling cfg-if v1.0.5\n   Compiling autocfg v1.5.1\nVALIDATION_RESOURCE_RESULT {\"duration_seconds\": 92.059, \"initial_mem_available_kib\": 3506368, \"lowest_mem_available_kib\": 2091008, \"peak_aggregate_rss_kib\": 291564, \"peak_aggregate_vas_kib\": 2754200, \"stop_reason\": \"Memory guard: MemAvailable below 2 GiB\", \"child_returncode\": -15, \"supervisor_returncode\": 125}\n\n# exit_code: 125\n"
+    },
+    "log_qualification": "Captured with Path.read_text(errors='replace') before environment loss; original binary file bytes and final DSR log digests were not separately captured",
+    "previous_artifact_qualification": "The earlier delivery ZIP does not contain these newly generated logs or records",
+    "remote_mutations": "This evidence preservation creates only an unreachable Git blob; no branch/ref/commit or PR changes",
+    "no_local_retries_after_unavailability": true
+  },
+  "captured_execution_blob": "7053befe2a8610dd5bde5ede574d5c2f03c6608f",
+  "captured_execution_sha256": "718716073e1905aa5b9a7765678e9c50a4801ad54282cc45d6bcfcae94071379",
+  "source_identity": [
+    {
+      "path": "src/storage/sqlite.rs",
+      "git_blob_sha1": "15c49a67512c8a6c5e893fdfac769f1b489d39e5",
+      "sha256": "fe1cd9862261596e28621fa9dc0789be66f00e268432e843a806d89be6e9b67e",
+      "bytes": 2183366
+    },
+    {
+      "path": "src/storage/sqlite/codex_prefix_tests.rs",
+      "git_blob_sha1": "416c67fc0441a2b2a0cbf5a31f7b8353ab074b39",
+      "sha256": "6612b211980463cca3ddc3aa76a9fd6e0f7180575509c7b3b76becab86e70466",
+      "bytes": 33085
+    },
+    {
+      "path": "src/storage/sqlite/codex_prefix_tests/preflight_tests.rs",
+      "git_blob_sha1": "d92c638c7d87d42a667094c58b1326ed32cc6dd6",
+      "sha256": "9087fcca1ffd7407b86b4809f9fb8ef7295a36043e8b5b23d4fb01cb57e0f04e",
+      "bytes": 24091
+    },
+    {
+      "path": "src/indexer/mod.rs",
+      "git_blob_sha1": "187781c044f5de6e0102e5d804cd82d5d1c80f35",
+      "sha256": "7fe4a9c2031990868c86ad26855dc562ce4c89ad02b81ac3eb69f345675227d2",
+      "bytes": 3623709
+    },
+    {
+      "path": "src/indexer/watch_source_ledger.rs",
+      "git_blob_sha1": "0c3961acdcba0957211d81192f1b3c968ce854d6",
+      "sha256": "7281e3cf3940abdce5d7d35448a67d8e0b5b3f9fa42c21ccc484b3907b6d2b52",
+      "bytes": 39223
+    },
+    {
+      "path": "src/indexer/watch_codex_preflight_tests.rs",
+      "git_blob_sha1": "2c12886827c7f2940d03e6d6c4dab0a468220203",
+      "sha256": "d5d28fd23bb96f3c74f4d50c07eceacaad531343bd679fde794bf5f020ec31f0",
+      "bytes": 37326
+    }
+  ],
+  "recovery": {
+    "byte_identical_to_pre_loss_hash_capture": [
+      "src/indexer/source_writer_probe.rs",
+      "src/indexer/source_writer_probe/advisory_tests.rs",
+      "src/connectors/codex/source_budget/recovery.rs",
+      "src/connectors/codex/source_budget/snapshot.rs"
+    ],
+    "core_no_lf_only_pre_loss_sha256": "fabfed440dde2c3688d8fe63045229efedf4cbc1f93b4481c87ceb8b156e7267",
+    "core_final_adds_post_loss_object_shape_check": true,
+    "zero_boundary_tests": {
+      "regenerated_after_environment_loss": true,
+      "lost_diagnostic_sha256": "6005ed78bdbe967b8a7330a8d4211d028983c3543dc5f44f43b0024b679cb6df",
+      "final_sha256": "96c142ace88d429dc4e0c1c59fcb7a4bc3032cb4c709031c9d8fcabf86914932",
+      "runtime_claim": false
+    },
+    "host_files": "Reconstructed from exact ordered patches against f9d7a0a; final source shape refinement added after environment loss.",
+    "git_diff_check": "Passed on the earlier applied no-LF, strict-control, advisory-probe and initial host-isolation changes. Does not cover every final post-loss byte.",
+    "independent_review": "Reviewed source scopes, API/module visibility, FIFO lock/symlink preservation, receipt-root refusal, exact-key fail-closed markers, and unchanged uncapped-ledger caller."
+  },
+  "prior_gate": {
+    "record": "CODEX_STABLE_PREFIX_VALIDATION_2026-11-24.json",
+    "ubs_status": "Last previously executed UBS gate remains failed; not rerun in this restored attempt.",
+    "applies_to_final_revision": false
+  },
+  "publication": {
+    "branch": "main",
+    "pull_request": false,
+    "dependencies_or_toolchain_changed": false,
+    "github_actions_used": false,
+    "admission_and_rebuild_commit": "c6dfcc5aad95a96180260debe80edfb5f93d0977",
+    "concurrent_upstream_preserved": "46f433f6bb9dd296dcd50b1691de26af11aa5a89",
+    "canonical_requirement_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+    "previous_blocked_continuation": {
+      "status": "prepared; not committed",
+      "last_verified_main": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+      "direct_main_requested": true,
+      "pull_request_created": false,
+      "blocker": "GitHub primary API rate limit (HTTP 403) on create_tree",
+      "attempts_utc": [
+        "2026-11-24T17:23:09Z",
+        "2026-11-24T17:28:03Z"
+      ],
+      "retry_policy": "Stopped API retries after five-minute backoff returned the same primary rate-limit response; no reset headers were exposed.",
+      "raw_source_manifest_blob": "f8a7eae6de1a103d87e107d6bce5e8a4856dbf49",
+      "host_source_manifest_blob": "4b63a3d6d9fe491c53bba233ff4eaf40a14cd9db",
+      "native_evidence_blob": "5ff8f9ad493221f05bf9b5ecc09a9b382ebc4b3a",
+      "raw_notes_blob": "1ebd820c63225af32ecbcfbdb334be203d5b9a3b",
+      "raw_report_blob": "d857fb27e2f8cc4b4ada2ba46bb46ec8b9412d4b",
+      "working_tree_preserved": true,
+      "combined_patch": {
+        "path": "codex-stable-prefix-followup.patch",
+        "base_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+        "sha256": "df6a24ce43e9d90f8a32af0d42dd4d43105b6226230cb9cffe06507b3c611460",
+        "files": 11,
+        "additions": 1006,
+        "deletions": 85,
+        "git_apply_cached_check": "passed against a temporary exact-366 index; not a runtime test"
+      }
+    },
+    "raw_capture_commit": "308378f8d940d49e736429cddfb3ccca02cf99ce",
+    "startup_isolation_parent": "308378f8d940d49e736429cddfb3ccca02cf99ce",
+    "preserved_upstream_commits": [
+      {
+        "sha": "4a3fe6d0a144b4aa9d6fbe56704bfa7de06d4bb3",
+        "title": "fix(forget): bound token traversal and verify repair publication [skip ci]"
+      },
+      {
+        "sha": "e115e20dc8f02f3be19067fe913c1168d901d5b6",
+        "title": "fix(pages): detect encoded credentials before export approval [skip ci]"
+      },
+      {
+        "sha": "3805fca6c5cd0544c7fdbd74154914ac2399a35e",
+        "title": "fix(daemon): publish verified semantic generations and stream first builds [skip ci]"
+      },
+      {
+        "sha": "c2c5cc529a3b9e89ee35d88b8cdc935c979f536e",
+        "title": "fix(daemon): stream canonical replacement embeddings into private writer [skip ci]"
+      },
+      {
+        "sha": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+        "title": "feat(ingest): index verified Claude JSONL prefixes during active sessions [skip ci]"
+      },
+      {
+        "sha": "8128079d71ad1d059fc84c3a7b64af5c276b543a",
+        "title": "fix(bench): require quiescent archives before forget recovery [skip ci]"
+      }
+    ],
+    "direct_main_authorized": true,
+    "startup_isolation_commit": "72dd31cc57c74f39d5a209a8544267ba27f0abb0",
+    "watch_preflight_parent": "8128079d71ad1d059fc84c3a7b64af5c276b543a"
+  },
+  "canonical_storage": {
+    "requirement": "/cass/codex_prefix_required",
+    "authority": "Canonical protocol requirement only; grants no source-completion, reuse or publication authority.",
+    "metadata_budget_combined_bytes": 262144,
+    "strict_binary_precedence": true,
+    "marker_and_canonical_receipt_transaction_shared": true,
+    "new_regression_entrypoints": [
+      "codex_prefix_requirement_blocks_downgrade_for_new_and_existing_receipt_metadata",
+      "codex_prefix_requirement_preserves_legacy_metadata_for_append_and_noop_upgrades",
+      "codex_prefix_requirement_rolls_back_with_later_batch_refusal",
+      "codex_prefix_integrity_metadata_is_bounded_and_strictly_decoded",
+      "codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission"
+    ],
+    "original_six_canonical_test_source_preserved": true,
+    "independent_review": "Source-only: SQL bounds, strict binary precedence, actual conversation resolution and normal single/batched/profile/conflict routes, metadata preservation, no-op transaction commit, rollback, and pinned-FAD explicit-symlink identity.",
+    "final_native_results": "Not executed: no compile/typecheck, Rust test, SQL runtime, formatter or Clippy result for these final sources.",
+    "rebase": {
+      "upstream_commit": "46f433f6bb9dd296dcd50b1691de26af11aa5a89",
+      "base_storage_blob": "d9d1bcbf514e79a81e8901827b973346e8afd5b1",
+      "manifest_blob": "6b62392914892e6f9edf8dff9ea25e50cd0ccab6",
+      "exact_reviewed_patch_reapplication_verified": true,
+      "concurrent_forget_wal_edits_preserved": true
+    },
+    "historical_limit": "Legacy conversations upgraded before this correction whose only prefix evidence remains under an obsolete ledger key require explicit reconciliation/backfill. No automatic migration or unindexed ledger scan was added."
+  },
+  "final_environment_probe": {
+    "outcome": "Unavailable; a minimal pwd probe failed to create an exec process after transport recovery timed out.",
+    "runtime_checks_started": 0,
+    "qualification": "No additional native validation was attempted through an alternate environment."
+  },
+  "raw_capture_budget": {
+    "base_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+    "manifest_blob": "f8a7eae6de1a103d87e107d6bce5e8a4856dbf49",
+    "unified_diff_blob": "ca9742747e7185c549861d6375fe6dfb78e69d36",
+    "source_identity": [
+      {
+        "path": "src/connectors/codex/stable_prefix.rs",
+        "base_blob": "53b4b31b500162d0500507f2fe75b695e4613232",
+        "blob_sha": "80e2adb78d2882fcdf5d47751e9795a923a151ea",
+        "sha256": "ac15c04aae78a61f4216f8c86c91a9cef5a2a9b98e013960c2ea607e5b84ad40",
+        "bytes": 24662,
+        "lines": 703
+      },
+      {
+        "path": "src/connectors/codex/stable_prefix/tests.rs",
+        "base_blob": "484282dd7651d9cd0fa4f3177d74fadf2b41f0df",
+        "blob_sha": "3960d2bda0ba7746f6feeb7760f9c385cbfd8306",
+        "sha256": "dabd2b4779b2411c0b35521d932d8e1815c9499d4ae6064af65763e4e0a0ff5a",
+        "bytes": 16264,
+        "lines": 431
+      },
+      {
+        "path": "src/raw_mirror.rs",
+        "base_blob": "f0a7ca27a4d384892d3701fb43222c8c6fdf740a",
+        "blob_sha": "8240e3280dcbc2e0012a2024146f2344bfdca803",
+        "sha256": "49d0930c7bed3e79a440c44cf5392c41fbf5caa8269844088f47b2e31249ef34",
+        "bytes": 14266,
+        "lines": 351
+      },
+      {
+        "path": "src/raw_mirror/policy.rs",
+        "base_blob": "b76add9a127b330bdeb0662fb9699094c09f7a0d",
+        "blob_sha": "b4caa2803e2ff0ba589038c8d3f064850ac15fe6",
+        "sha256": "772cc3820db9659f73c29bb3d62b657ec0d5224cb51d5a72beb868dab12b5d61",
+        "bytes": 43392,
+        "lines": 1139
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests.rs",
+        "base_blob": "089412180100912e7ffe37bb91216a60cc63840d",
+        "blob_sha": "c63da26e03499efc32d3758bc41a954561cc93c8",
+        "sha256": "047a0876bf68e8c0d06bb03fecd719ea608cebb47bcb7f1efe71410c5404d89f",
+        "bytes": 20788,
+        "lines": 508
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests/budgeted_tests.rs",
+        "base_blob": null,
+        "blob_sha": "63ae99b2514ff61e42ba9484ba4065a9d6149b14",
+        "sha256": "c2fef36005fdd44a882e71843544abc9da56d0c33254aabec03425ff51e3de40",
+        "bytes": 6375,
+        "lines": 153
+      },
+      {
+        "path": "src/raw_mirror/policy_tests.rs",
+        "base_blob": "57f0dc47d5c9bbbb26a7c4e4301800e1a07857c8",
+        "blob_sha": "347c6b6e50ee293d782bfc96db42d9eb34b73ef4",
+        "sha256": "56474054dc0a6f18d2b8b4ed0c23764e0a30ace86bbd1c59490a14ad408ae316",
+        "bytes": 39290,
+        "lines": 786
+      }
+    ],
+    "substantive_changes": [
+      "Public prefix raw capture no longer calls StablePrefixReceipt::capture_view before raw policy; it carries the original typed receipt into the budgeted chunk preparation path.",
+      "The retained descriptor is opened through the unchanged regular-object O_NOFOLLOW/O_NONBLOCK helper using post-lock metadata for prefixes. Existing ordinary pre-lock and post-read snapshot metadata guards are unchanged.",
+      "A thin crate-private validate_opened_source helper reuses the existing shape, object/name identity, minimum admitted length, BLAKE3, last-LF/inactive-EOF and advisory-lock proof. It grants no new parser/publication/EOF authority.",
+      "Validation leaves the descriptor cursor at B. Prefix preparation explicitly rewinds, consumes exactly take(B), verifies the hash of bytes actually streamed, then revalidates the held descriptor. This detects mixed reads even if the source is restored before final validation.",
+      "Every created content/descriptor staging file remains under existing per-write retention/free-space Budget accounting. Prefixes cannot read or populate the whole-source cache, while verified content-addressed chunk/manifest reuse can succeed with no new byte reservation.",
+      "capture_view remains available only under cfg(test) for the existing reconstruction contract test; no dead-code allowance or dependency changes.",
+      "The existing test-only prepare_for_test wrapper and direct ordinary snapshot test pass CaptureSource{metadata,prefix:None}; their strict whole-snapshot behavior and assertions are preserved."
+    ],
+    "regressions": [
+      {
+        "path": "src/raw_mirror/prefix_tests/budgeted_tests.rs",
+        "test": "prefix_capture_pauses_or_reuses_chunks_without_a_second_full_temp_copy",
+        "cases": [
+          "max_bytes=0 returns typed pause without global-temp copy",
+          "min_free_bytes=u64::MAX returns typed pause without global-temp copy",
+          "allowed exact-B capture succeeds with TMPDIR naming a regular file",
+          "after later appends all chunks/manifest reuse succeeds under max_bytes=0 and min_free_bytes=u64::MAX"
+        ],
+        "safeguards": "Parent creates genuine byte/object proof before invalid TMPDIR; exact one-test subprocess assertion plus fresh child completion receipt prevents a zero-test pass."
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests.rs",
+        "test": "streamed_prefix_hash_rejects_restored_in_place_changes_before_publication",
+        "cases": [
+          "real staging-I/O observation mutates unread second chunk after first chunk is staged",
+          "actual tampered compressed chunk observed in staging",
+          "original bytes and mtime restored before final validation",
+          "stream digest rejects mixed bytes; no manifest/content blobs published and staging cleaned"
+        ]
+      },
+      {
+        "path": "src/connectors/codex/stable_prefix/tests.rs",
+        "test": "retained_descriptor_receipt_allows_appends_and_rejects_object_substitution",
+        "cases": [
+          "real proof permits suffix append",
+          "validation cursor at B requires rewind",
+          "foreign same-content descriptor rejected",
+          "name replacement while original descriptor retained rejected",
+          "mtime-restored in-place rewrite rejected"
+        ]
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests.rs",
+        "test": "source_mutation_during_prefix_admission_is_rejected_before_raw_publication",
+        "cases": [
+          "existing coordinated writer regression now explicitly triggers after original privacy/metadata admission in the mirror-init/lock window"
+        ]
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests.rs",
+        "test": "existing positive/negative controls retained",
+        "cases": [
+          "exact B and original manifest provenance",
+          "no whole-file cache poisoning",
+          "source mutation/truncation/replacement",
+          "capture off and exclusions",
+          "foreign relabel and sensitive physical store",
+          "append during admission"
+        ]
+      }
+    ],
+    "source_review": "Independent review of bounded descriptor reading, rewind, streamed-byte digest, source/name revalidation, publication ordering, policy guards, no whole-source cache reuse, staging budget and affected call sites.",
+    "native_validation": "These final edits and new tests were not compiled or executed in the exact-366 native attempt.",
+    "limitations": [
+      "Source reading and bounded compression can still occur before a write budget refusal; the guarantee is no unbudgeted full-B copy or staging write.",
+      "Receipt checks establish captured historical bytes, not immutability against a future write.",
+      "Existing full-source size cap, inactivity and abandoned-tail recovery rules remain unchanged."
+    ]
+  },
+  "exact_366_native_attempt": {
+    "base_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+    "evidence_path": "docs/planning/CODEX_STABLE_PREFIX_NATIVE_ATTEMPT_2026-11-24.json",
+    "evidence_blob": "5ff8f9ad493221f05bf9b5ecc09a9b382ebc4b3a",
+    "evidence_sha256": "bb0d55e05bab76f18aba62f0efb70c9346a480d24fcf666a3b7bff0dfce89e4b",
+    "classification": "dependency compilation stopped by host memory reserve; zero tests executed",
+    "source_file_count": 44,
+    "source_manifest_sha256": "d5918eafb705dd04f750542f17bb2225834deb1db044e718ef92d46fdaa6d4d7",
+    "source_changes": [],
+    "resource_result": {
+      "duration_seconds": 63.52,
+      "initial_mem_available_kib": 5879764,
+      "lowest_mem_available_kib": 2044232,
+      "peak_aggregate_rss_kib": 423120,
+      "peak_aggregate_vas_kib": 1781600,
+      "stop_reason": "Memory guard: MemAvailable below 2 GiB",
+      "child_returncode": -15,
+      "supervisor_returncode": 125
+    },
+    "terminal_dsr": {
+      "outer_exit_code": 1,
+      "status": "failed",
+      "observed": 1,
+      "executed": 1,
+      "passed": 0,
+      "check_exit_code": 125
+    },
+    "native_test_binaries_executed": 0,
+    "limitations": [
+      "No native test binary executed.",
+      "CASS host/storage/raw integration was not compiled or tested.",
+      "No Clippy, rustfmt check, or UBS scan ran in this attempt.",
+      "DSR source_before/after labels this minimal archive not-a-git-repo; the complete independent 44-file manifest is the authoritative source proof.",
+      "Compilation resources include tmpfs effects through global MemAvailable monitoring; external pressure attribution is not proven."
+    ]
+  },
+  "historical_followup_source_identity": [
+    {
+      "path": "src/indexer/source_writer_probe.rs",
+      "git_blob_sha1": "f4a4ea1fb1105aceaaf0a862222e99ef75b49a85",
+      "sha256": "1cb081cfdb69e46ac35465bd25acc00eda8a1d03e5ea9e56e06884c7bebf95c5"
+    },
+    {
+      "path": "src/indexer/source_writer_probe/advisory_tests.rs",
+      "git_blob_sha1": "90b81e4d773a1332b82493d216d4001505b40ff8",
+      "sha256": "6ff5f78ef7885b2dc7734296b8bb04d5ca36622473368869feacce81e51c39dd"
+    },
+    {
+      "path": "src/connectors/codex/source_budget/recovery.rs",
+      "git_blob_sha1": "badafcdbe8e321401f56973298e86a757d3b9a6e",
+      "sha256": "2c60248c0e87d42f81bd11c1b15a88cff37b5e753457f863286be408ae8669ff"
+    },
+    {
+      "path": "src/connectors/codex/stable_prefix.rs",
+      "git_blob_sha1": "53b4b31b500162d0500507f2fe75b695e4613232",
+      "sha256": "a60c8c72c22aead16285899ccdfcba601848ad8a25b5323c141da9da535f098f"
+    },
+    {
+      "path": "src/connectors/codex/stable_prefix/zero_boundary_tests.rs",
+      "git_blob_sha1": "2536b75d1401e490296d131f0c96660f5abe207f",
+      "sha256": "96c142ace88d429dc4e0c1c59fcb7a4bc3032cb4c709031c9d8fcabf86914932"
+    },
+    {
+      "path": "src/connectors/codex/stable_prefix/receipt_shape_tests.rs",
+      "git_blob_sha1": "9a04663667eb99f67873121d4b30ae53a140dab5",
+      "sha256": "c3f9f8c8b0d843e959f29b6f046a1f3dd553c868f7b73fb3cfbaabbfc2cb0379"
+    },
+    {
+      "path": "src/connectors/codex/source_budget/snapshot.rs",
+      "git_blob_sha1": "166d82a7f33af9deef62dcde2c2f1edc3ee32b08",
+      "sha256": "c35cee6ffaf78389eaa8475c6111a0e2cc2f406e1a16a15d251c03f1a8d6a70f"
+    },
+    {
+      "path": "src/indexer/mod.rs",
+      "git_blob_sha1": "ca0af2335458ff213bda2410f49fb91d06fe9e19",
+      "sha256": "acf65d392886cbce71b0a79f9a3cb923efa84f5858df54e7a070304dd4840ed0"
+    },
+    {
+      "path": "src/indexer/source_ledger_tests.rs",
+      "git_blob_sha1": "c4fdefb0b76f80cf52a54e2186e44e61d23d43f7",
+      "sha256": "1160ef6a43728b1baa7b87bb3ec60bc75061294bdf2de7fb763cb6426a15e8be"
+    },
+    {
+      "path": "src/storage/sqlite.rs",
+      "git_blob_sha1": "b610d40b21e029da4777ffee3053d97943f6d1f6",
+      "sha256": "5dcd3090e98415d1102ba4599203170b7146ccd170fb72e769b40170bdd2e5d5"
+    },
+    {
+      "path": "src/storage/sqlite/codex_prefix_tests.rs",
+      "git_blob_sha1": "f1b8f0736b454898ace4bdfb307b61637b400015",
+      "sha256": "254341f5cf546dfaa2c5205812a4d641cb7b517aff51c60eb27413073d0fb372"
+    }
+  ],
+  "startup_canonical_refusal": {
+    "base_commit": "308378f8d940d49e736429cddfb3ccca02cf99ce",
+    "recovery_manifest_blob": "4b63a3d6d9fe491c53bba233ff4eaf40a14cd9db",
+    "ordered_edit_blob": "c119fb3ce5196705c3618ed8b4e076eb8d5bd220",
+    "unified_diff_blob": "0f3c77fed5727402afae22d6f6ec001131535760",
+    "unified_diff_sha256": "4b4a409878c78d81e45dd8d1bf91f254e3d76e0849752fa372dffca1bbcc3827",
+    "source_identity": [
+      {
+        "path": "src/storage/sqlite.rs",
+        "blob_sha": "e2e70fb76dfe3e6e3d6363802797c15fc2dab643",
+        "bytes": 2174566,
+        "sha256": "0b37561c41fa9cf49e0b491391ad042bca983eba380638ef49451e390e91b0a5",
+        "additions": 54,
+        "deletions": 9
+      },
+      {
+        "path": "src/storage/sqlite/codex_prefix_tests.rs",
+        "blob_sha": "ecd25a61abfa0e941fe5a4424388903ed1c5c320",
+        "bytes": 25987,
+        "sha256": "902b1e2c9ef5c352b7359fc8d6ec4fd7b2b3123089cc57524a9f5e7be66b752a",
+        "additions": 16,
+        "deletions": 0
+      },
+      {
+        "path": "src/indexer/mod.rs",
+        "blob_sha": "4b75a587310e51ce0e94f58c907e0dbee09969a2",
+        "bytes": 3608942,
+        "sha256": "aa6c708e91dec59623313a37a21d405d1f46b56dc96ac20742241b58366d72e1",
+        "additions": 130,
+        "deletions": 6
+      },
+      {
+        "path": "src/indexer/source_ledger_tests.rs",
+        "blob_sha": "9f0799cfff8c7a4f10c92ea7a652eb50461a4942",
+        "bytes": 94380,
+        "sha256": "8d156a56048dff7bb4355653140728703ada1b3bfef6416e23d19e1a0a5de055",
+        "additions": 403,
+        "deletions": 0
+      }
+    ],
+    "typed_reasons": [
+      "PrefixRequired",
+      "HistoryBeyondPrefix",
+      "ProjectionMismatch"
+    ],
+    "isolation_boundary": "Exactly one Codex conversation with exact source-path and external-ID agreement; startup source boundary only.",
+    "durability": "Retain invalidated proof and withhold source completion; detach dirty lexical writer; atomically fsync CanonicalMetadataRepair checkpoint before healthy continuation; existing authoritative rebuild derives actual canonical totals.",
+    "cleanup": "Checkpoint I/O failure stays terminal and releases reservation; writer-close error takes precedence over isolatable domain refusal; batch fallback cannot regain the detached writer.",
+    "regressions": [
+      "codex_canonical_refusal_startup_preserves_healthy_sibling_receipts",
+      "codex_canonical_refusal_stop_counts_only_the_later_successful_source",
+      "codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt",
+      "codex_canonical_refusal_marker_io_failure_stays_terminal_and_releases_bytes",
+      "codex_canonical_refusal_classification_is_typed_and_source_exclusive"
+    ],
+    "independent_review": "Root reconstituted production blobs; two independent source reviews examined classification, singleton consumer control flow, partial-slice writes, lexical detach/rebuild, durable repair debt, cleanup failures and authored tests. This is not native execution.",
+    "limitations": [
+      "Mixed watch-batch canonical refusal remains terminal pending explicit partial-outcome accounting.",
+      "No historical canonical backfill or migration.",
+      "No compiler or native test result for these final changes."
+    ],
+    "original_review_base_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+    "rebase": {
+      "manifest_blob": "09e3f56e666d238f58111c4cc85ef57fb68dd033",
+      "schema": "cass.codex_prefix.canonical_refusal_rebase.v1",
+      "base_commit": "c2c5cc529a3b9e89ee35d88b8cdc935c979f536e",
+      "prior_base_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+      "prior_ordered_patch_blob": "c119fb3ce5196705c3618ed8b4e076eb8d5bd220",
+      "file": {
+        "path": "src/storage/sqlite.rs",
+        "base_commit": "c2c5cc529a3b9e89ee35d88b8cdc935c979f536e",
+        "base_blob": "3c49f4d2682ab590d5576e2da99f48c15ff073ba",
+        "base_sha256": "02f454cece4f298080eb7f60722574d496f048995e373e5ccd3fe9ed2fbe47c9",
+        "final_blob": "e2e70fb76dfe3e6e3d6363802797c15fc2dab643",
+        "final_sha256": "0b37561c41fa9cf49e0b491391ad042bca983eba380638ef49451e390e91b0a5",
+        "final_bytes": 2174566,
+        "exact_patch_edit_count": 4,
+        "reverses_to_exact_upstream": true,
+        "unchanged_paths": [
+          "src/indexer/mod.rs",
+          "src/indexer/source_ledger_tests.rs",
+          "src/storage/sqlite/codex_prefix_tests.rs"
+        ]
+      },
+      "diff": {
+        "blob": "1d67c35c9b27ca91d6f9bbfa883e6b365abaa260",
+        "sha256": "513f498c7e77895f0d832da4fbfc774da0f3d080821134007c6167396c8d3220",
+        "bytes": 3599,
+        "additions": 54,
+        "deletions": 9
+      },
+      "unchanged_other_host_files": [
+        {
+          "path": "src/storage/sqlite/codex_prefix_tests.rs",
+          "blob": "ecd25a61abfa0e941fe5a4424388903ed1c5c320",
+          "sha256": "902b1e2c9ef5c352b7359fc8d6ec4fd7b2b3123089cc57524a9f5e7be66b752a"
+        },
+        {
+          "path": "src/indexer/mod.rs",
+          "blob": "4b75a587310e51ce0e94f58c907e0dbee09969a2",
+          "sha256": "aa6c708e91dec59623313a37a21d405d1f46b56dc96ac20742241b58366d72e1"
+        },
+        {
+          "path": "src/indexer/source_ledger_tests.rs",
+          "blob": "9f0799cfff8c7a4f10c92ea7a652eb50461a4942",
+          "sha256": "8d156a56048dff7bb4355653140728703ada1b3bfef6416e23d19e1a0a5de055"
+        }
+      ],
+      "upstream_preservation": {
+        "commits": [
+          {
+            "sha": "4a3fe6d0a144b4aa9d6fbe56704bfa7de06d4bb3",
+            "title": "fix(forget): bound token traversal and verify repair publication [skip ci]"
+          },
+          {
+            "sha": "e115e20dc8f02f3be19067fe913c1168d901d5b6",
+            "title": "fix(pages): detect encoded credentials before export approval [skip ci]"
+          },
+          {
+            "sha": "3805fca6c5cd0544c7fdbd74154914ac2399a35e",
+            "title": "fix(daemon): publish verified semantic generations and stream first builds [skip ci]"
+          },
+          {
+            "sha": "c2c5cc529a3b9e89ee35d88b8cdc935c979f536e",
+            "title": "fix(daemon): stream canonical replacement embeddings into private writer [skip ci]"
+          }
+        ],
+        "complete_compare_file_count": 18,
+        "touched_owned_files": [
+          "src/storage/sqlite.rs"
+        ],
+        "sqlite_changes": "Forget token-usage scalar index bounds, counted rowid pages, and associated tests only; all below unchanged Codex admission functions.",
+        "sqlite_upstream_patch_sha256": "005e6e079928ce3d0553a2c3633c0f3dffb9acaedbb1ba7e64b3665089494277",
+        "proof": "All four reviewed oldText contexts matched exactly once; replacing newText with oldText in reverse order reproduces the entire current upstream SQLite string byte-for-byte. Generated minimal unified hunks independently replay to the uploaded final source."
+      },
+      "source_review": "The canonical prefix requirement, metadata-budget/decoding guards, and canonical-overlap semantics are unchanged except for the three explicit typed refusal return sites. Upstream forget repair additions remain byte-identical.",
+      "execution": "Source reconstruction and pure-JavaScript hash/hunk verification only. No compiler, formatter, scanner, SQL runtime or native test was executed by this rebase agent.",
+      "local_path": "/workspace/scratch/94df4d950735/stable-prefix-rebase-c2c5/source/src/storage/sqlite.rs",
+      "publication": "Source/diff/manifest blobs only; root owns all tree, commit and ref updates."
+    }
+  },
+  "final_scoped_attempt": {
+    "evidence_path": "docs/planning/CODEX_STABLE_PREFIX_SCOPED_ATTEMPT_2026-11-24.json",
+    "evidence_blob": "058d190543ff0219538281ca9e63b6af96f76684",
+    "evidence_sha256": "2932a66fd70e9fd14d16dceb1046b27375f55906d7ab3c8177d32eb329c1fae6",
+    "base_commit": "366a6e5903ae74524c483f05cc9bd9c887b2059f",
+    "source_file_count": 11,
+    "source_changes": [],
+    "terminal_dsr": {
+      "status": "failed",
+      "observed": 2,
+      "executed": 2,
+      "passed": 0,
+      "failed": 2,
+      "check_exit_codes": [
+        125,
+        125
+      ]
+    },
+    "formatting": "Stopped by memory reserve after two emitted style differences; no completed formatting check or all-source parsing result.",
+    "ubs": "Pinned runner/contract verified and eleven paths enumerated; no completed AST control or scanner result.",
+    "native_tests_executed": 0,
+    "limitations": [
+      "rustfmt was interrupted after reporting two formatting differences; no full parse or formatting pass.",
+      "UBS runner and routing contract verified, but guard stopped before completed AST positive control or scanning result.",
+      "No compiler or native test launched in this scoped lane.",
+      "No source edits performed by formatter/scanner.",
+      "DSR minimal snapshot source identity uses not-a-git-repo; independent exact eleven-file Git/SHA256 manifest is authoritative.",
+      "Earlier native attempt evidence5ff8f9ad also stopped during FAD dependency compilation before any tests."
+    ]
+  },
+  "rebased_scoped_attempt": {
+    "evidence_path": "docs/planning/CODEX_STABLE_PREFIX_REBASED_ATTEMPT_2026-11-24.json",
+    "evidence_blob": "d13ceab6723f54b6f479c2e16f6a67213b1965c5",
+    "evidence_sha256": "14325d533b042e9e1133c7a0eb855104a43fb82dc9cdf27a10ccfefe3846e6d9",
+    "published_raw_commit": "308378f8d940d49e736429cddfb3ccca02cf99ce",
+    "rebased_sqlite_blob": "e2e70fb76dfe3e6e3d6363802797c15fc2dab643",
+    "source_file_count": 11,
+    "support_file_count": 5,
+    "source_changes": [],
+    "terminal_dsr": {
+      "outer_exit_code": 1,
+      "status": "failed",
+      "observed": 2,
+      "executed": 2,
+      "passed": 0,
+      "check_exit_codes": [
+        125,
+        125
+      ]
+    },
+    "resource": {
+      "fmt": {
+        "context": {
+          "command": [
+            "rustfmt",
+            "--edition",
+            "2024",
+            "--check",
+            "--config",
+            "skip_children=true",
+            "src/connectors/codex/stable_prefix.rs",
+            "src/connectors/codex/stable_prefix/tests.rs",
+            "src/indexer/mod.rs",
+            "src/indexer/source_ledger_tests.rs",
+            "src/raw_mirror.rs",
+            "src/raw_mirror/policy.rs",
+            "src/raw_mirror/policy_tests.rs",
+            "src/raw_mirror/prefix_tests.rs",
+            "src/raw_mirror/prefix_tests/budgeted_tests.rs",
+            "src/storage/sqlite.rs",
+            "src/storage/sqlite/codex_prefix_tests.rs"
+          ],
+          "cwd": "/workspace/scratch/94df4d950735/validation-prefix-308378f8-20261124/scoped/source",
+          "address_space_cap_bytes": 34359738368,
+          "aggregate_rss_cap_kib": 5242880,
+          "mem_available_minimum_kib": 2097152,
+          "sample_interval_seconds": 0.2,
+          "disk_reserves_bytes": {
+            "/tmp": 536870912,
+            "/dev/shm": 536870912,
+            "/workspace": 67108864
+          },
+          "env": {
+            "CARGO_HOME": "/workspace/scratch/94df4d950735/validation-restored-20261124/cargo-home",
+            "RUSTUP_HOME": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home",
+            "CARGO_TARGET_DIR": "/workspace/scratch/94df4d950735/validation-restored-20261124/target",
+            "CARGO_BUILD_JOBS": "1",
+            "RUSTFLAGS": "-Zthreads=1",
+            "RUST_MIN_STACK": "134217728",
+            "CARGO_PROFILE_DEV_DEBUG": "0",
+            "CARGO_PROFILE_TEST_DEBUG": "0",
+            "CARGO_INCREMENTAL": "0"
+          }
+        },
+        "result": {
+          "duration_seconds": 5.216,
+          "initial_mem_available_kib": 4792776,
+          "lowest_mem_available_kib": 2054652,
+          "peak_aggregate_rss_kib": 916264,
+          "peak_aggregate_vas_kib": 2228212,
+          "stop_reason": "Memory guard: MemAvailable below 2 GiB",
+          "child_returncode": -15,
+          "supervisor_returncode": 125
+        },
+        "samples": [
+          {
+            "elapsed_seconds": 0.01,
+            "mem_available_kib": 4795892,
+            "rss_kib": 860,
+            "vas_kib": 19412,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 860,
+                "vas_kib": 19412,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495571456,
+              "/dev/shm": 4975222784,
+              "/workspace": 484028416
+            }
+          },
+          {
+            "elapsed_seconds": 0.215,
+            "mem_available_kib": 4619360,
+            "rss_kib": 49776,
+            "vas_kib": 338452,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 49776,
+                "vas_kib": 338452,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495522304,
+              "/dev/shm": 4975222784,
+              "/workspace": 477663232
+            }
+          },
+          {
+            "elapsed_seconds": 0.417,
+            "mem_available_kib": 4498672,
+            "rss_kib": 94944,
+            "vas_kib": 383272,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 94944,
+                "vas_kib": 383272,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495477248,
+              "/dev/shm": 4975222784,
+              "/workspace": 471896064
+            }
+          },
+          {
+            "elapsed_seconds": 0.621,
+            "mem_available_kib": 4372496,
+            "rss_kib": 96324,
+            "vas_kib": 397736,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 96324,
+                "vas_kib": 397736,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495477248,
+              "/dev/shm": 4975222784,
+              "/workspace": 465862656
+            }
+          },
+          {
+            "elapsed_seconds": 0.822,
+            "mem_available_kib": 4261880,
+            "rss_kib": 97164,
+            "vas_kib": 404784,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 97164,
+                "vas_kib": 404784,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495477248,
+              "/dev/shm": 4975222784,
+              "/workspace": 461864960
+            }
+          },
+          {
+            "elapsed_seconds": 1.023,
+            "mem_available_kib": 4137576,
+            "rss_kib": 98016,
+            "vas_kib": 397996,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 98016,
+                "vas_kib": 397996,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495325696,
+              "/dev/shm": 4975222784,
+              "/workspace": 457216000
+            }
+          },
+          {
+            "elapsed_seconds": 1.225,
+            "mem_available_kib": 3997452,
+            "rss_kib": 98572,
+            "vas_kib": 397996,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 98572,
+                "vas_kib": 397996,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495325696,
+              "/dev/shm": 4975222784,
+              "/workspace": 448040960
+            }
+          },
+          {
+            "elapsed_seconds": 1.433,
+            "mem_available_kib": 3897588,
+            "rss_kib": 99488,
+            "vas_kib": 405044,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 99488,
+                "vas_kib": 405044,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495071744,
+              "/dev/shm": 4975222784,
+              "/workspace": 446382080
+            }
+          },
+          {
+            "elapsed_seconds": 1.634,
+            "mem_available_kib": 3792392,
+            "rss_kib": 106800,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 106800,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495010304,
+              "/dev/shm": 4975222784,
+              "/workspace": 446382080
+            }
+          },
+          {
+            "elapsed_seconds": 1.835,
+            "mem_available_kib": 3621320,
+            "rss_kib": 211756,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 211756,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3495006208,
+              "/dev/shm": 4975222784,
+              "/workspace": 443990016
+            }
+          },
+          {
+            "elapsed_seconds": 2.039,
+            "mem_available_kib": 3591028,
+            "rss_kib": 292580,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 292580,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494932480,
+              "/dev/shm": 4975222784,
+              "/workspace": 443985920
+            }
+          },
+          {
+            "elapsed_seconds": 2.247,
+            "mem_available_kib": 3536296,
+            "rss_kib": 323468,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 323468,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494932480,
+              "/dev/shm": 4975222784,
+              "/workspace": 443985920
+            }
+          },
+          {
+            "elapsed_seconds": 2.457,
+            "mem_available_kib": 3418612,
+            "rss_kib": 383248,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 383248,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494932480,
+              "/dev/shm": 4975222784,
+              "/workspace": 443985920
+            }
+          },
+          {
+            "elapsed_seconds": 2.666,
+            "mem_available_kib": 3231136,
+            "rss_kib": 462032,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 462032,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494813696,
+              "/dev/shm": 4975222784,
+              "/workspace": 443985920
+            }
+          },
+          {
+            "elapsed_seconds": 2.867,
+            "mem_available_kib": 3032240,
+            "rss_kib": 541748,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 541748,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494666240,
+              "/dev/shm": 4975222784,
+              "/workspace": 443985920
+            }
+          },
+          {
+            "elapsed_seconds": 3.068,
+            "mem_available_kib": 2844908,
+            "rss_kib": 592624,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 592624,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494572032,
+              "/dev/shm": 4975222784,
+              "/workspace": 443981824
+            }
+          },
+          {
+            "elapsed_seconds": 3.269,
+            "mem_available_kib": 2827252,
+            "rss_kib": 613060,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 613060,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494391808,
+              "/dev/shm": 4975222784,
+              "/workspace": 443981824
+            }
+          },
+          {
+            "elapsed_seconds": 3.472,
+            "mem_available_kib": 2848828,
+            "rss_kib": 633188,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 633188,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494465536,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 3.673,
+            "mem_available_kib": 2790572,
+            "rss_kib": 664260,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 664260,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494465536,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 3.876,
+            "mem_available_kib": 2607400,
+            "rss_kib": 736876,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 736876,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494379520,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 4.077,
+            "mem_available_kib": 2426716,
+            "rss_kib": 814156,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 814156,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494379520,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 4.279,
+            "mem_available_kib": 2304196,
+            "rss_kib": 847352,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 847352,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494252544,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 4.485,
+            "mem_available_kib": 2247104,
+            "rss_kib": 864396,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 864396,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494195200,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 4.69,
+            "mem_available_kib": 2192188,
+            "rss_kib": 887008,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 887008,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494195200,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 4.892,
+            "mem_available_kib": 2149176,
+            "rss_kib": 894836,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 894836,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3494195200,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          },
+          {
+            "elapsed_seconds": 5.097,
+            "mem_available_kib": 2054652,
+            "rss_kib": 916264,
+            "vas_kib": 2228212,
+            "members": [
+              {
+                "pid": 117,
+                "name": "rustfmt",
+                "rss_kib": 916264,
+                "vas_kib": 2228212,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3493007360,
+              "/dev/shm": 4975222784,
+              "/workspace": 443850752
+            }
+          }
+        ]
+      },
+      "ubs": {
+        "context": {
+          "command": [
+            "bash",
+            "/workspace/scratch/94df4d950735/validation-prefix-308378f8-20261124/scoped/run-ubs-stage.sh",
+            "src/connectors/codex/stable_prefix.rs",
+            "src/connectors/codex/stable_prefix/tests.rs",
+            "src/indexer/mod.rs",
+            "src/indexer/source_ledger_tests.rs",
+            "src/raw_mirror.rs",
+            "src/raw_mirror/policy.rs",
+            "src/raw_mirror/policy_tests.rs",
+            "src/raw_mirror/prefix_tests.rs",
+            "src/raw_mirror/prefix_tests/budgeted_tests.rs",
+            "src/storage/sqlite.rs",
+            "src/storage/sqlite/codex_prefix_tests.rs"
+          ],
+          "cwd": "/workspace/scratch/94df4d950735/validation-prefix-308378f8-20261124/scoped/source",
+          "address_space_cap_bytes": 34359738368,
+          "aggregate_rss_cap_kib": 5242880,
+          "mem_available_minimum_kib": 2097152,
+          "sample_interval_seconds": 0.2,
+          "disk_reserves_bytes": {
+            "/tmp": 536870912,
+            "/dev/shm": 536870912,
+            "/workspace": 67108864
+          },
+          "env": {
+            "CARGO_HOME": "/workspace/scratch/94df4d950735/validation-restored-20261124/cargo-home",
+            "RUSTUP_HOME": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home",
+            "CARGO_TARGET_DIR": "/workspace/scratch/94df4d950735/validation-restored-20261124/target",
+            "CARGO_BUILD_JOBS": "1",
+            "RUSTFLAGS": "-Zthreads=1",
+            "RUST_MIN_STACK": "134217728",
+            "CARGO_PROFILE_DEV_DEBUG": "0",
+            "CARGO_PROFILE_TEST_DEBUG": "0",
+            "CARGO_INCREMENTAL": "0"
+          }
+        },
+        "result": {
+          "duration_seconds": 0.842,
+          "initial_mem_available_kib": 2410936,
+          "lowest_mem_available_kib": 2070660,
+          "peak_aggregate_rss_kib": 36660,
+          "peak_aggregate_vas_kib": 56416,
+          "stop_reason": "Memory guard: MemAvailable below 2 GiB",
+          "child_returncode": -15,
+          "supervisor_returncode": 125
+        },
+        "samples": [
+          {
+            "elapsed_seconds": 0.008,
+            "mem_available_kib": 2409372,
+            "rss_kib": 2656,
+            "vas_kib": 5664,
+            "members": [
+              {
+                "pid": 210,
+                "name": "bash",
+                "rss_kib": 2656,
+                "vas_kib": 5664,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3491553280,
+              "/dev/shm": 4975222784,
+              "/workspace": 443830272
+            }
+          },
+          {
+            "elapsed_seconds": 0.209,
+            "mem_available_kib": 2353228,
+            "rss_kib": 18332,
+            "vas_kib": 23944,
+            "members": [
+              {
+                "pid": 210,
+                "name": "bash",
+                "rss_kib": 16448,
+                "vas_kib": 19060,
+                "threads": 1
+              },
+              {
+                "pid": 221,
+                "name": "cp",
+                "rss_kib": 1884,
+                "vas_kib": 4884,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3489423360,
+              "/dev/shm": 4975222784,
+              "/workspace": 442859520
+            }
+          },
+          {
+            "elapsed_seconds": 0.424,
+            "mem_available_kib": 2259344,
+            "rss_kib": 31408,
+            "vas_kib": 36640,
+            "members": [
+              {
+                "pid": 210,
+                "name": "bash",
+                "rss_kib": 16448,
+                "vas_kib": 19060,
+                "threads": 1
+              },
+              {
+                "pid": 233,
+                "name": "bash",
+                "rss_kib": 14960,
+                "vas_kib": 17580,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3486720000,
+              "/dev/shm": 4975222784,
+              "/workspace": 442568704
+            }
+          },
+          {
+            "elapsed_seconds": 0.635,
+            "mem_available_kib": 2135148,
+            "rss_kib": 36660,
+            "vas_kib": 53040,
+            "members": [
+              {
+                "pid": 210,
+                "name": "bash",
+                "rss_kib": 16492,
+                "vas_kib": 19060,
+                "threads": 1
+              },
+              {
+                "pid": 254,
+                "name": "bash",
+                "rss_kib": 15228,
+                "vas_kib": 19060,
+                "threads": 1
+              },
+              {
+                "pid": 255,
+                "name": "sha256sum",
+                "rss_kib": 3312,
+                "vas_kib": 11120,
+                "threads": 1
+              },
+              {
+                "pid": 256,
+                "name": "cut",
+                "rss_kib": 1628,
+                "vas_kib": 3800,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3486720000,
+              "/dev/shm": 4975222784,
+              "/workspace": 442568704
+            }
+          },
+          {
+            "elapsed_seconds": 0.84,
+            "mem_available_kib": 2070660,
+            "rss_kib": 26664,
+            "vas_kib": 56416,
+            "members": [
+              {
+                "pid": 210,
+                "name": "bash",
+                "rss_kib": 16496,
+                "vas_kib": 19060,
+                "threads": 1
+              },
+              {
+                "pid": 271,
+                "name": "python3",
+                "rss_kib": 10168,
+                "vas_kib": 37356,
+                "threads": 1
+              }
+            ],
+            "disk_free_bytes": {
+              "/tmp": 3486711808,
+              "/dev/shm": 4975222784,
+              "/workspace": 442568704
+            }
+          }
+        ]
+      }
+    },
+    "native_preflight": {
+      "native_started": false,
+      "start_minimum_available_kib": 6291456,
+      "blocked_preflight_observation": {
+        "time_utc": "2026-11-24T20:36:49Z",
+        "mem_available_kib": 4156468,
+        "workspace_free_bytes": 0,
+        "tmp_free_bytes": 3220119552,
+        "shm_free_bytes": 4846362624
+      },
+      "initial_preflight_persistence_error": "OSError [Errno28] No space left on device writing native/preflight.json; no compiler was launched",
+      "current_collection_resources": {
+        "time_utc": "2026-11-24T20:37:35Z",
+        "mem_available_kib": 3907292,
+        "disk": {
+          "/workspace": {
+            "total": 20957446144,
+            "used": 19722952704,
+            "free": 143974400
+          },
+          "/tmp": {
+            "total": 5225709568,
+            "used": 2314997760,
+            "free": 2910711808
+          },
+          "/dev/shm": {
+            "total": 5225709568,
+            "used": 411496448,
+            "free": 4814213120
+          }
+        }
+      }
+    },
+    "limits": [
+      "Both scoped checks returned125 after host memory fell below the unchanged2GiB reserve.",
+      "Rustfmt emitted two style differences but did not finish all-source parsing or formatting check.",
+      "UBS verified its pinned runner/contract and enumerated eleven targets but no completed AST control or scanner result.",
+      "No compiler or native test launched in this continuation.",
+      "Native run was not admitted: under6GiB available and workspace full during its preflight.",
+      "DSR source-before/after labels the minimal archive not-a-git-repo; the complete independent16-input manifest identifies eleven exact Rust sources plus five support inputs.",
+      "Unchanged source hashes do not provide runtime qualification; prior successful historical tests do not transfer."
+    ]
+  },
+  "previous_publication_source_identity": {
+    "commit": "72dd31cc57c74f39d5a209a8544267ba27f0abb0",
+    "files": [
+      {
+        "path": "src/indexer/source_writer_probe.rs",
+        "git_blob_sha1": "f4a4ea1fb1105aceaaf0a862222e99ef75b49a85",
+        "sha256": "1cb081cfdb69e46ac35465bd25acc00eda8a1d03e5ea9e56e06884c7bebf95c5"
+      },
+      {
+        "path": "src/indexer/source_writer_probe/advisory_tests.rs",
+        "git_blob_sha1": "90b81e4d773a1332b82493d216d4001505b40ff8",
+        "sha256": "6ff5f78ef7885b2dc7734296b8bb04d5ca36622473368869feacce81e51c39dd"
+      },
+      {
+        "path": "src/connectors/codex/source_budget/recovery.rs",
+        "git_blob_sha1": "badafcdbe8e321401f56973298e86a757d3b9a6e",
+        "sha256": "2c60248c0e87d42f81bd11c1b15a88cff37b5e753457f863286be408ae8669ff"
+      },
+      {
+        "path": "src/connectors/codex/stable_prefix.rs",
+        "git_blob_sha1": "80e2adb78d2882fcdf5d47751e9795a923a151ea",
+        "sha256": "ac15c04aae78a61f4216f8c86c91a9cef5a2a9b98e013960c2ea607e5b84ad40"
+      },
+      {
+        "path": "src/connectors/codex/stable_prefix/zero_boundary_tests.rs",
+        "git_blob_sha1": "2536b75d1401e490296d131f0c96660f5abe207f",
+        "sha256": "96c142ace88d429dc4e0c1c59fcb7a4bc3032cb4c709031c9d8fcabf86914932"
+      },
+      {
+        "path": "src/connectors/codex/stable_prefix/receipt_shape_tests.rs",
+        "git_blob_sha1": "9a04663667eb99f67873121d4b30ae53a140dab5",
+        "sha256": "c3f9f8c8b0d843e959f29b6f046a1f3dd553c868f7b73fb3cfbaabbfc2cb0379"
+      },
+      {
+        "path": "src/connectors/codex/source_budget/snapshot.rs",
+        "git_blob_sha1": "166d82a7f33af9deef62dcde2c2f1edc3ee32b08",
+        "sha256": "c35cee6ffaf78389eaa8475c6111a0e2cc2f406e1a16a15d251c03f1a8d6a70f"
+      },
+      {
+        "path": "src/indexer/mod.rs",
+        "git_blob_sha1": "4b75a587310e51ce0e94f58c907e0dbee09969a2",
+        "sha256": "aa6c708e91dec59623313a37a21d405d1f46b56dc96ac20742241b58366d72e1"
+      },
+      {
+        "path": "src/indexer/source_ledger_tests.rs",
+        "git_blob_sha1": "9f0799cfff8c7a4f10c92ea7a652eb50461a4942",
+        "sha256": "8d156a56048dff7bb4355653140728703ada1b3bfef6416e23d19e1a0a5de055"
+      },
+      {
+        "path": "src/storage/sqlite.rs",
+        "git_blob_sha1": "e2e70fb76dfe3e6e3d6363802797c15fc2dab643",
+        "sha256": "0b37561c41fa9cf49e0b491391ad042bca983eba380638ef49451e390e91b0a5"
+      },
+      {
+        "path": "src/storage/sqlite/codex_prefix_tests.rs",
+        "git_blob_sha1": "ecd25a61abfa0e941fe5a4424388903ed1c5c320",
+        "sha256": "902b1e2c9ef5c352b7359fc8d6ec4fd7b2b3123089cc57524a9f5e7be66b752a"
+      },
+      {
+        "path": "src/connectors/codex/stable_prefix/tests.rs",
+        "git_blob_sha1": "3960d2bda0ba7746f6feeb7760f9c385cbfd8306",
+        "sha256": "dabd2b4779b2411c0b35521d932d8e1815c9499d4ae6064af65763e4e0a0ff5a"
+      },
+      {
+        "path": "src/raw_mirror.rs",
+        "git_blob_sha1": "8240e3280dcbc2e0012a2024146f2344bfdca803",
+        "sha256": "49d0930c7bed3e79a440c44cf5392c41fbf5caa8269844088f47b2e31249ef34"
+      },
+      {
+        "path": "src/raw_mirror/policy.rs",
+        "git_blob_sha1": "b4caa2803e2ff0ba589038c8d3f064850ac15fe6",
+        "sha256": "772cc3820db9659f73c29bb3d62b657ec0d5224cb51d5a72beb868dab12b5d61"
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests.rs",
+        "git_blob_sha1": "c63da26e03499efc32d3758bc41a954561cc93c8",
+        "sha256": "047a0876bf68e8c0d06bb03fecd719ea608cebb47bcb7f1efe71410c5404d89f"
+      },
+      {
+        "path": "src/raw_mirror/prefix_tests/budgeted_tests.rs",
+        "git_blob_sha1": "63ae99b2514ff61e42ba9484ba4065a9d6149b14",
+        "sha256": "c2fef36005fdd44a882e71843544abc9da56d0c33254aabec03425ff51e3de40"
+      },
+      {
+        "path": "src/raw_mirror/policy_tests.rs",
+        "git_blob_sha1": "347c6b6e50ee293d782bfc96db42d9eb34b73ef4",
+        "sha256": "56474054dc0a6f18d2b8b4ed0c23764e0a30ace86bbd1c59490a14ad408ae316"
+      }
+    ]
+  },
+  "source_identity_scope": {
+    "kind": "owned files for watch preflight increment",
+    "reconciliation_base": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+    "publication_parent": "8128079d71ad1d059fc84c3a7b64af5c276b543a",
+    "unrelated_last_commit": "six forget benchmark Python/documentation/test paths; no overlap with these owned paths or the companion planning records"
+  },
+  "watch_canonical_preflight": {
+    "base_commit": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+    "publication_parent": "8128079d71ad1d059fc84c3a7b64af5c276b543a",
+    "storage_manifest_blob": "84f59e2202704f803b90bcfd9bf61e28549957d3",
+    "storage_manifest": {
+      "schema": "cass.codex_prefix.watch_preflight_storage.v2",
+      "base_commit": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+      "api": "FrankenStorage::codex_canonical_preflight_refusal(&Conversation) -> Result<Option<CodexCanonicalRefusal>>",
+      "authority": "None means only no known refusal. It grants no source admission, write, source-completion, reuse, or publication authority. The API is Codex-only; authoritative guards remain generalized to Codex and Claude.",
+      "files": [
+        {
+          "path": "src/storage/sqlite.rs",
+          "base_blob": "3cb0877d2f3d3515cfb7c6458292b81d0c3eabfd",
+          "blob": "15c49a67512c8a6c5e893fdfac769f1b489d39e5",
+          "sha256": "fe1cd9862261596e28621fa9dc0789be66f00e268432e843a806d89be6e9b67e",
+          "bytes": 2183366,
+          "additions": 176,
+          "deletions": 11,
+          "hunks": 5
+        },
+        {
+          "path": "src/storage/sqlite/codex_prefix_tests.rs",
+          "base_blob": "1eeba531b35a79d745b4e35c030ade2017da13d4",
+          "blob": "416c67fc0441a2b2a0cbf5a31f7b8353ab074b39",
+          "sha256": "6612b211980463cca3ddc3aa76a9fd6e0f7180575509c7b3b76becab86e70466",
+          "bytes": 33085,
+          "additions": 3,
+          "deletions": 0,
+          "hunks": 1
+        },
+        {
+          "path": "src/storage/sqlite/codex_prefix_tests/preflight_tests.rs",
+          "base_blob": "0000000000000000000000000000000000000000",
+          "blob": "d92c638c7d87d42a667094c58b1326ed32cc6dd6",
+          "sha256": "9087fcca1ffd7407b86b4809f9fb8ef7295a36043e8b5b23d4fb01cb57e0f04e",
+          "bytes": 24091,
+          "additions": 512,
+          "deletions": 0,
+          "hunks": 1
+        }
+      ],
+      "ordered_edit_bundle": "30fcab604668adef14cfcb318093e9a418ad68ff",
+      "diff": {
+        "blob": "e0ebfd026472a968724031af604d7b2885c59780",
+        "sha256": "478dd29103111e6cbb71007b8fdfafcd527f4b254af0decfc685c3cf3c3cd813",
+        "bytes": 35766
+      },
+      "source_verification": {
+        "all_exact_contexts_unique": true,
+        "minimal_diff_reconstructs_exact_old_and_new_files": true,
+        "uploaded_blob_hashes_verified": true,
+        "upstream90_retained": "Provider-aware receipt parsing, path/provider/index validation, metadata bounds, foreign canonical provider rejection, typed refusal provider, generalized authoritative call sites and all upstream tests preserved.",
+        "generalized_tuple_fence": "Validated provider slug plus normalized source_id/external_id; path aliases remain valid. Present derived-cache misbinding is terminal and never an isolatable refusal.",
+        "malformed_metadata_precedence": "Pure prospective marker shape and encoded budget are validated before typed history refusal; no bytes are persisted by preflight.",
+        "cleanup_precedence": "Explicit rollback must succeed before any typed refusal is returned.",
+        "test_count": 10,
+        "reviewers": [
+          "root",
+          "validation_next"
+        ],
+        "runtime_results": "No build, test, Clippy, rustfmt or daemon/runtime execution performed for this rebased storage source. Source-level review only."
+      },
+      "no_remote_refs_changed": true
+    },
+    "host_ordered_edits_blob": "151bc7ff304f67a2f9cde11b0baf598f75cd30e0",
+    "source_verification": {
+      "root_exact_reconstruction": true,
+      "all_contexts_unique": true,
+      "all_git_blobs_and_sha256_matched": true,
+      "latest_upstream_has_no_owned_file_overlap": true
+    },
+    "source_review": {
+      "root": "Reviewed full production, final reconciliation and all22 new regression entrypoints.",
+      "independent": "storage_rebase and validation_next reviewed storage/host; validation_next independently reviewed final non-Codex eligibility correction.",
+      "qualification": "Source correctness review only; no final CASS typecheck, SQL runtime or native regression execution."
+    },
+    "authority": "Negative preflight only. None grants no source admission, write, reuse or publication authority. Actual transactional guards remain mandatory; post-probe and non-domain failures remain terminal.",
+    "scope": "Only known Codex canonical conflicts are isolated before writing. Shared canonical planning and exact tuple fencing preserve upstream Codex/Claude provider-specific guards. No generic partial-outcome retry, bisection, historical backfill, new checkpoint schema or global-debt shortcut.",
+    "boundedness": {
+      "message_projection": {
+        "messages": 16384,
+        "content_bytes": 33554432,
+        "single_oversized_message_exception": true,
+        "untimed_inputs_sliced": true,
+        "one_mapped_slice_at_a_time": true
+      },
+      "metadata_combined_bytes": 262144,
+      "refusal_identity_bytes": 8388608,
+      "refusal_path_entries": 65536,
+      "refusal_key_entries": 65536
+    },
+    "privacy": "Preflight uses existing read-only retention decisions and the same redacted projection as persistence. Only normal persistence clears changed forgotten-source stamps. Known refused/policy-excluded packets receive no new raw capture.",
+    "durability": "Existing root replay debt and receipt invalidation precede canonical writes. Refused sources retain proof/debt and cannot publish; healthy receipts require lexical commit. Cumulative deferrals withhold root watermarks/global certificates. Live results retain healthy progress for canonical semantic maintenance; explicit one-shot reports refusal after healthy work.",
+    "reconciliation_fixes": [
+      "Provider binding retained in preflight refusal identity.",
+      "Strict eligible-packet proof alignment preserved for Codex and Claude.",
+      "Previously refused later-chunk packets are filtered without re-certification.",
+      "Non-Codex fast path also filters and counts ledger-ineligible packets.",
+      "Generalized actual writer checks normalized source/provider/external tuple before canonical metadata."
+    ],
+    "regressions": [
+      {
+        "path": "src/storage/sqlite/codex_prefix_tests/preflight_tests.rs",
+        "entrypoints": [
+          "codex_preflight_preserves_legacy_metadata_and_missing_derived_lookup",
+          "codex_preflight_returns_only_typed_exact_history_refusals",
+          "codex_preflight_uses_exact_external_identity_and_allows_path_aliases",
+          "codex_preflight_preserves_ordinary_packets_and_rejects_malformed_unknown_prefixes",
+          "codex_preflight_metadata_checks_keep_binary_precedence_and_output_budget",
+          "codex_preflight_success_cannot_bypass_a_later_canonical_conflict",
+          "codex_preflight_and_writers_reject_a_raced_foreign_derived_lookup",
+          "codex_preflight_query_failure_is_terminal_and_ends_the_snapshot",
+          "codex_preflight_preserves_foreign_provider_error_precedence",
+          "codex_preflight_does_not_certify_claude_or_weaken_its_write_guard"
+        ]
+      },
+      {
+        "path": "src/indexer/watch_source_ledger.rs",
+        "entrypoints": [
+          "canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets",
+          "canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic"
+        ]
+      },
+      {
+        "path": "src/indexer/watch_codex_preflight_tests.rs",
+        "entrypoints": [
+          "watch_codex_preflight_local_and_remote_bad_first_middle_last_publish_healthy_sources",
+          "watch_codex_preflight_multiple_chunks_and_restart_preserve_healthy_receipts",
+          "watch_codex_preflight_all_refused_and_explicit_selection_remain_incomplete",
+          "watch_codex_preflight_untimed_late_slice_is_bounded_and_writes_nothing",
+          "watch_codex_preflight_policy_exclusion_and_changed_tombstones_are_read_only",
+          "watch_codex_preflight_refuses_all_same_source_packets_and_later_chunks",
+          "watch_codex_preflight_preserves_strict_provider_and_source_alignment",
+          "watch_codex_preflight_compares_the_same_redacted_projection_as_persistence",
+          "watch_codex_preflight_clean_probe_late_conflict_remains_terminal",
+          "watch_codex_preflight_malformed_canonical_metadata_is_not_a_domain_deferral"
+        ]
+      }
+    ],
+    "regression_entrypoints": 22,
+    "host_manifest_blob": "4d6e5c2a65f34ac520669bf6f133e3dc6350ce4f",
+    "host_manifest": {
+      "base": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+      "base_blobs": {
+        "src/indexer/mod.rs": "c9cb122f8bd9620057b8e6522aced28faa1f0e1c",
+        "src/indexer/watch_source_ledger.rs": "99c4fef66ba42c5791350ea9224b3729cb492fb0"
+      },
+      "ordered_edit_bundle_blob": "151bc7ff304f67a2f9cde11b0baf598f75cd30e0",
+      "ordered_edit_count": 25,
+      "diff_blob": "9a0e0167c0c2d8c0aaf1729368f31f8e74706033",
+      "files": [
+        {
+          "path": "src/indexer/watch_source_ledger.rs",
+          "bytes": 39223,
+          "sha256": "7281e3cf3940abdce5d7d35448a67d8e0b5b3f9fa42c21ccc484b3907b6d2b52",
+          "git_blob": "0c3961acdcba0957211d81192f1b3c968ce854d6",
+          "added": 131,
+          "removed": 4
+        },
+        {
+          "path": "src/indexer/mod.rs",
+          "bytes": 3623709,
+          "sha256": "7fe4a9c2031990868c86ad26855dc562ce4c89ad02b81ac3eb69f345675227d2",
+          "git_blob": "187781c044f5de6e0102e5d804cd82d5d1c80f35",
+          "added": 263,
+          "removed": 18
+        },
+        {
+          "path": "src/indexer/watch_codex_preflight_tests.rs",
+          "bytes": 37326,
+          "sha256": "d5d28fd23bb96f3c74f4d50c07eceacaad531343bd679fde794bf5f020ec31f0",
+          "git_blob": "2c12886827c7f2940d03e6d6c4dab0a468220203",
+          "added": 1034,
+          "removed": 0
+        }
+      ],
+      "new_host_tests": 10,
+      "new_ledger_tests": 2,
+      "test_entrypoints": [
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_local_and_remote_bad_first_middle_last_publish_healthy_sources",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_multiple_chunks_and_restart_preserve_healthy_receipts",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_all_refused_and_explicit_selection_remain_incomplete",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_untimed_late_slice_is_bounded_and_writes_nothing",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_policy_exclusion_and_changed_tombstones_are_read_only",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_refuses_all_same_source_packets_and_later_chunks",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_preserves_strict_provider_and_source_alignment",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_compares_the_same_redacted_projection_as_persistence",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_clean_probe_late_conflict_remains_terminal",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_malformed_canonical_metadata_is_not_a_domain_deferral",
+        "indexer::watch_source_ledger::canonical_refusal_tests::canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets",
+        "indexer::watch_source_ledger::canonical_refusal_tests::canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic"
+      ],
+      "validation": {
+        "base": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+        "scope": "Owner source parsing/formatting evidence only. These operations are not compiler, runtime, DSR, CI, or whole-repository cargo-fmt qualification.",
+        "formatter_version": "rustfmt 1.10.0-nightly (9085017724 2026-08-30)",
+        "version_query": {
+          "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --version",
+          "exit_code": 0
+        },
+        "operations": [
+          {
+            "source": "/workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/mod.rs",
+            "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --edition 2024 --emit stdout --config skip_children=true /workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/mod.rs > /dev/null",
+            "exit_code": 0,
+            "rewrote_source": false,
+            "result": "Rust syntax parsed and formatting generated to discarded stdout; child modules were not traversed. Not a formatting-cleanliness check. Repeated only after the final three-line eligibility correction, with exit0 and no source rewrite."
+          },
+          {
+            "source": "/workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_source_ledger.rs",
+            "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --edition 2024 --emit stdout --config skip_children=true /workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_source_ledger.rs > /dev/null",
+            "exit_code": 0,
+            "rewrote_source": false,
+            "result": "Rust syntax parsed and formatting generated to discarded stdout; child modules were not traversed. Not a formatting-cleanliness check."
+          },
+          {
+            "source": "/workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_codex_preflight_tests.rs",
+            "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --edition 2024 /workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_codex_preflight_tests.rs",
+            "exit_code": 0,
+            "rewrote_source": true,
+            "result": "New regression module formatted in place after the final eligibility assertion was added and before the final file hashes were frozen."
+          }
+        ],
+        "native_typecheck_executed": false,
+        "runtime_tests_executed": [],
+        "new_test_entrypoints": [
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_local_and_remote_bad_first_middle_last_publish_healthy_sources",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_multiple_chunks_and_restart_preserve_healthy_receipts",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_all_refused_and_explicit_selection_remain_incomplete",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_untimed_late_slice_is_bounded_and_writes_nothing",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_policy_exclusion_and_changed_tombstones_are_read_only",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_refuses_all_same_source_packets_and_later_chunks",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_preserves_strict_provider_and_source_alignment",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_compares_the_same_redacted_projection_as_persistence",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_clean_probe_late_conflict_remains_terminal",
+          "indexer::watch_codex_preflight_tests::watch_codex_preflight_malformed_canonical_metadata_is_not_a_domain_deferral",
+          "indexer::watch_source_ledger::canonical_refusal_tests::canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets",
+          "indexer::watch_source_ledger::canonical_refusal_tests::canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic"
+        ],
+        "source_review_status": "Root independently reconstructed the final25-edit bundle and verified all Git blob/SHA256 hashes, then approved the final eligibility fast path/regression. validation_next independently approved final90 reconciliation including that fast path/regression. storage_rebase approved the90 reconciliation before the final three-line fast-path filter; acknowledgment of that last delta is pending. All reviews are source-level only.",
+        "source_files": [
+          {
+            "path": "src/indexer/watch_source_ledger.rs",
+            "bytes": 39223,
+            "sha256": "7281e3cf3940abdce5d7d35448a67d8e0b5b3f9fa42c21ccc484b3907b6d2b52",
+            "git_blob": "0c3961acdcba0957211d81192f1b3c968ce854d6",
+            "added": 131,
+            "removed": 4
+          },
+          {
+            "path": "src/indexer/mod.rs",
+            "bytes": 3623709,
+            "sha256": "7fe4a9c2031990868c86ad26855dc562ce4c89ad02b81ac3eb69f345675227d2",
+            "git_blob": "187781c044f5de6e0102e5d804cd82d5d1c80f35",
+            "added": 263,
+            "removed": 18
+          },
+          {
+            "path": "src/indexer/watch_codex_preflight_tests.rs",
+            "bytes": 37326,
+            "sha256": "d5d28fd23bb96f3c74f4d50c07eceacaad531343bd679fde794bf5f020ec31f0",
+            "git_blob": "2c12886827c7f2940d03e6d6c4dab0a468220203",
+            "added": 1034,
+            "removed": 0
+          }
+        ]
+      },
+      "scope": [
+        "Read-only policy and canonical compatibility preflight before source/chunk mutation; exact normalized, redacted bounded projection slices.",
+        "Explicit provider/path/external ID match; Codex-only SQL probe; preserves upstream provider-aware receipt alignment for Claude and Codex.",
+        "Known source refusals exclude all packets in the current chunk and later chunks, including shared-key aliases and relabeled packets; retain proof/root debt and prohibit publication.",
+        "Healthy canonical/lexical receipts and live-watch canonical semantic maintenance continue; explicit one-shot reports incomplete selection after healthy sources finish.",
+        "No broad persistence catch, bisection, or partial-outcome salvage; later races, SQL, metadata, rollback and I/O errors remain terminal.",
+        "Read-only policy preflight never clears changed forgotten-source stamps; actual accepted persistence owns those changes.",
+        "Existing write-ahead watch debt remains authoritative; no new schema/global checkpoint/prospective consumption certificate."
+      ],
+      "limits": [
+        "Only predictable already-existing canonical history conflicts are isolated.",
+        "Preflight is not authority; the actual transactional guard must repeat.",
+        "Bounded by the existing per-slice limits, with the existing one-oversized-message exception.",
+        "No live watch latency/runtime/platform qualification from source review or rustfmt parsing."
+      ],
+      "integration": {
+        "parent_observed_by_root": "8128079d71ad1d059fc84c3a7b64af5c276b543a",
+        "tree_observed_by_root": "61285670729082b0fb2093cc24351544db63cb6d",
+        "basis": "Root compared90e68cea to8128079d: only six unrelated forget-benchmark Python/documentation/test paths changed; no overlap with these three owned source paths."
+      },
+      "validation_evidence_blob": "65725fd1b03e0c00016a658e5c56defedf689adb"
+    },
+    "host_validation_evidence_blob": "65725fd1b03e0c00016a658e5c56defedf689adb",
+    "host_validation_evidence": {
+      "base": "90e68ceac093444aeae549b257dc0cf011ea4e94",
+      "scope": "Owner source parsing/formatting evidence only. These operations are not compiler, runtime, DSR, CI, or whole-repository cargo-fmt qualification.",
+      "formatter_version": "rustfmt 1.10.0-nightly (9085017724 2026-08-30)",
+      "version_query": {
+        "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --version",
+        "exit_code": 0
+      },
+      "operations": [
+        {
+          "source": "/workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/mod.rs",
+          "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --edition 2024 --emit stdout --config skip_children=true /workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/mod.rs > /dev/null",
+          "exit_code": 0,
+          "rewrote_source": false,
+          "result": "Rust syntax parsed and formatting generated to discarded stdout; child modules were not traversed. Not a formatting-cleanliness check. Repeated only after the final three-line eligibility correction, with exit0 and no source rewrite."
+        },
+        {
+          "source": "/workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_source_ledger.rs",
+          "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --edition 2024 --emit stdout --config skip_children=true /workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_source_ledger.rs > /dev/null",
+          "exit_code": 0,
+          "rewrote_source": false,
+          "result": "Rust syntax parsed and formatting generated to discarded stdout; child modules were not traversed. Not a formatting-cleanliness check."
+        },
+        {
+          "source": "/workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_codex_preflight_tests.rs",
+          "command": "/workspace/scratch/94df4d950735/validation-restored-20261124/rustup-home/toolchains/nightly-2026-08-31-x86_64-unknown-linux-gnu/bin/rustfmt --edition 2024 /workspace/scratch/94df4d950735/watch-preflight-90e68cea/source/src/indexer/watch_codex_preflight_tests.rs",
+          "exit_code": 0,
+          "rewrote_source": true,
+          "result": "New regression module formatted in place after the final eligibility assertion was added and before the final file hashes were frozen."
+        }
+      ],
+      "native_typecheck_executed": false,
+      "runtime_tests_executed": [],
+      "new_test_entrypoints": [
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_local_and_remote_bad_first_middle_last_publish_healthy_sources",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_multiple_chunks_and_restart_preserve_healthy_receipts",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_all_refused_and_explicit_selection_remain_incomplete",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_untimed_late_slice_is_bounded_and_writes_nothing",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_policy_exclusion_and_changed_tombstones_are_read_only",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_refuses_all_same_source_packets_and_later_chunks",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_preserves_strict_provider_and_source_alignment",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_compares_the_same_redacted_projection_as_persistence",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_clean_probe_late_conflict_remains_terminal",
+        "indexer::watch_codex_preflight_tests::watch_codex_preflight_malformed_canonical_metadata_is_not_a_domain_deferral",
+        "indexer::watch_source_ledger::canonical_refusal_tests::canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets",
+        "indexer::watch_source_ledger::canonical_refusal_tests::canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic"
+      ],
+      "source_review_status": "Root independently reconstructed the final25-edit bundle and verified all Git blob/SHA256 hashes, then approved the final eligibility fast path/regression. validation_next independently approved final90 reconciliation including that fast path/regression. storage_rebase approved the90 reconciliation before the final three-line fast-path filter; acknowledgment of that last delta is pending. All reviews are source-level only.",
+      "source_files": [
+        {
+          "path": "src/indexer/watch_source_ledger.rs",
+          "bytes": 39223,
+          "sha256": "7281e3cf3940abdce5d7d35448a67d8e0b5b3f9fa42c21ccc484b3907b6d2b52",
+          "git_blob": "0c3961acdcba0957211d81192f1b3c968ce854d6",
+          "added": 131,
+          "removed": 4
+        },
+        {
+          "path": "src/indexer/mod.rs",
+          "bytes": 3623709,
+          "sha256": "7fe4a9c2031990868c86ad26855dc562ce4c89ad02b81ac3eb69f345675227d2",
+          "git_blob": "187781c044f5de6e0102e5d804cd82d5d1c80f35",
+          "added": 263,
+          "removed": 18
+        },
+        {
+          "path": "src/indexer/watch_codex_preflight_tests.rs",
+          "bytes": 37326,
+          "sha256": "d5d28fd23bb96f3c74f4d50c07eceacaad531343bd679fde794bf5f020ec31f0",
+          "git_blob": "2c12886827c7f2940d03e6d6c4dab0a468220203",
+          "added": 1034,
+          "removed": 0
+        }
+      ]
+    },
+    "diff": {
+      "storage": {
+        "blob": "e0ebfd026472a968724031af604d7b2885c59780",
+        "additions": 691,
+        "deletions": 11
+      },
+      "host": {
+        "blob": "9a0e0167c0c2d8c0aaf1729368f31f8e74706033",
+        "additions": 1428,
+        "deletions": 22
+      },
+      "rust_files": 6,
+      "additions": 2119,
+      "deletions": 33
+    },
+    "executed_validation_scope": "Pinned cached rustfmt parsed the final two host production files with child traversal disabled and formatted the new host test module; each operation exited0. These are per-file syntax/formatting operations, not formatting-cleanliness, compiler, native test, full DSR or CI qualification. No storage parser/compiler/runtime run was performed for this final increment."
+  }
+}

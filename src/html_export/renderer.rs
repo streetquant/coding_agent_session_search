@@ -512,7 +512,7 @@ pub fn agent_css_class(slug: &str) -> &'static str {
         "amp" => "agent-amp",
         "grok" | "grok_bot" => "agent-grok",
         "cline" | "clawdbot" | "kimi" => "agent-gemini",
-        "opencode" | "qwen" | "kilo" => "agent-codex",
+        "opencode" | "qwen" | "kilo" | "zcode" => "agent-codex",
         "cloudmcp" => "agent-cody",
         "openwebui" => "agent-chatgpt",
         "pi_agent" | "pi_durable" | "omp" | "factory" | "droid" => "agent-aider",
@@ -558,6 +558,7 @@ pub fn agent_display_name(slug: &str) -> &'static str {
         "kilo" => "Kilo",
         "cloudmcp" => "CloudMCP",
         "openwebui" => "Open WebUI",
+        "zcode" => "ZCode",
         "pi_agent" => "Pi Agent",
         "pi_durable" => "Pi Durable",
         "omp" => "Oh My Pi",
@@ -1610,6 +1611,7 @@ mod tests {
         assert_eq!(agent_css_class("cursor"), "agent-cursor");
         assert_eq!(agent_css_class("gemini"), "agent-gemini");
         assert_eq!(agent_css_class("opencode"), "agent-codex");
+        assert_eq!(agent_css_class("zcode"), "agent-codex");
         assert_eq!(agent_css_class("copilot-cli"), "agent-copilot");
         assert_eq!(agent_css_class("qwen"), "agent-codex");
         assert_eq!(agent_css_class("kilo"), "agent-codex");
@@ -1639,6 +1641,7 @@ mod tests {
         assert_eq!(agent_display_name("kilo"), "Kilo");
         assert_eq!(agent_display_name("cloudmcp"), "CloudMCP");
         assert_eq!(agent_display_name("openwebui"), "Open WebUI");
+        assert_eq!(agent_display_name("zcode"), "ZCode");
         assert_eq!(agent_display_name("pi_agent"), "Pi Agent");
         assert_eq!(agent_display_name("pi_durable"), "Pi Durable");
         for alias in ["omp", "Oh My Pi", "oh-my-pi", "oh_my_pi", "ohmypi"] {

@@ -107,8 +107,8 @@ fn export_privacy_session(root: &Path) -> Result<std::path::PathBuf, Box<dyn std
     let session = mirror.join("rollout-export-privacy.jsonl");
     let records = [
         serde_json::json!({"timestamp":"2026-10-27T12:00:00Z","type":"session_meta","payload":{"id":"export-privacy-84","cwd":"/synthetic/export-privacy","originator":"codex_cli_rs"}}),
-        serde_json::json!({"timestamp":"2026-10-27T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("exportprivacycanary café 界 password={EXPORT_PRIVACY_SECRET}\nDB_PASSWORD={EXPORT_PRIVACY_SECRET}\nGITHUB_TOKEN={EXPORT_PRIVACY_SECRET}\nSTRIPE_SECRET={EXPORT_PRIVACY_SECRET}\nMY_API_KEY={EXPORT_PRIVACY_SECRET}")}]}}),
-        serde_json::json!({"timestamp":"2026-10-27T12:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"exportprivacycanary ordinary-kept-marker; discuss password rotation"}]}}),
+        serde_json::json!({"timestamp":"2026-10-27T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("exportprivacycanary café 界 password={EXPORT_PRIVACY_SECRET}\nDB_PASSWORD={EXPORT_PRIVACY_SECRET}\nGITHUB_TOKEN={EXPORT_PRIVACY_SECRET}\nSTRIPE_SECRET={EXPORT_PRIVACY_SECRET}\nMY_API_KEY={EXPORT_PRIVACY_SECRET}\nclientSecret: {EXPORT_PRIVACY_SECRET}\nrefreshToken = {EXPORT_PRIVACY_SECRET}\nredisPassword={EXPORT_PRIVACY_SECRET}\ntenantApiKey='{EXPORT_PRIVACY_SECRET}'\nhttps://url-user:{EXPORT_PRIVACY_SECRET}@export-public-endpoint.invalid/repo\nhttps://{EXPORT_PRIVACY_SECRET}@example.invalid/token\nrediss://:{EXPORT_PRIVACY_SECRET}@[::1]:6379/0")}]}}),
+        serde_json::json!({"timestamp":"2026-10-27T12:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"exportprivacycanary ordinary-kept-marker; discuss password rotation; accessKeyCount=1234567890"}]}}),
     ];
     let mut bytes = Vec::new();
     for record in records {
@@ -244,7 +244,7 @@ fn export_redaction_parity_for_live_and_archived_sources() -> Result<(), Box<dyn
     let secret_hits: Value = serde_json::from_slice(&secret_query.stdout)?;
     assert!(
         secret_hits["hits"].as_array().is_some_and(Vec::is_empty),
-        "prefixed credential assignments remained searchable: {secret_hits}"
+        "credentials remained searchable: {secret_hits}"
     );
 
     let db_path = root.path().join("data/agent_search.db");
@@ -281,6 +281,8 @@ fn export_redaction_parity_for_live_and_archived_sources() -> Result<(), Box<dyn
                 "{label}/{format} lost benign content"
             );
             assert!(exported.contains("password rotation"));
+            assert!(exported.contains("accessKeyCount=1234567890"));
+            assert!(exported.contains("export-public-endpoint.invalid/repo"));
             assert!(String::from_utf8_lossy(&output.stderr).contains("redact-secrets"));
         }
         let (receipt, html) = export_privacy_html(root.path(), &session, source, false, false)?;
@@ -290,6 +292,8 @@ fn export_redaction_parity_for_live_and_archived_sources() -> Result<(), Box<dyn
         );
         assert!(!receipt.to_string().contains(EXPORT_PRIVACY_SECRET));
         assert!(html.contains("ordinary-kept-marker"));
+        assert!(html.contains("accessKeyCount=1234567890"));
+        assert!(html.contains("export-public-endpoint.invalid/repo"));
         assert!(html.contains("café 界"));
     }
     assert_eq!(fs::read(&session)?, source_bytes);
@@ -376,6 +380,124 @@ fn export_redaction_covers_tool_arguments_results_and_nested_metadata()
 }
 
 #[test]
+fn export_redaction_covers_multiline_and_overlapping_credential_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-multiline-export-privacy-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let cases = [
+        (
+            "double-lf",
+            format!(
+                "DB_PASSWORD=\"synthetic-first-piece\n{EXPORT_PRIVACY_SECRET}\"\nmultiline-suffix-kept"
+            ),
+            EXPORT_PRIVACY_SECRET,
+            "[REDACTED]\nmultiline-suffix-kept",
+        ),
+        (
+            "single-crlf",
+            format!(
+                "AWS_SESSION_TOKEN='synthetic-first-piece\r\n{EXPORT_PRIVACY_SECRET}'\r\nmultiline-suffix-kept"
+            ),
+            EXPORT_PRIVACY_SECRET,
+            "[REDACTED]\r\nmultiline-suffix-kept",
+        ),
+        (
+            "aws-prefix",
+            format!(
+                "AWS_SECRET_ACCESS_KEY=\"{}\n{EXPORT_PRIVACY_SECRET}\"\nmultiline-suffix-kept",
+                "A".repeat(40)
+            ),
+            EXPORT_PRIVACY_SECRET,
+            "[REDACTED]\nmultiline-suffix-kept",
+        ),
+        (
+            "compact-overlap",
+            "awsSecretAccessKey=\"AKIAABCDEFGHIJKLMNOP abcdefghijklmnopqrst\nTAIL\"\nmultiline-suffix-kept"
+                .to_owned(),
+            "abcdefghijklmnopqrst",
+            "[REDACTED]\nmultiline-suffix-kept",
+        ),
+    ];
+    for (case, payload, sentinel, expected) in cases {
+        let session = root.path().join(format!("multiline-{case}.jsonl"));
+        let events = [
+            serde_json::json!({"type":"user","message":{"role":"user","content":"multiline-context-kept café 界"}}),
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","id":"call-multiline","name":"read_config","input":{"path":"fixture.env"}}
+            ]}}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call-multiline","content":payload}
+            ]}}),
+        ];
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, &event)?;
+            bytes.push(b'\n');
+        }
+        fs::write(&session, &bytes)?;
+        for include_secrets in [false, true] {
+            for format in ["markdown", "text", "json", "html"] {
+                let mut cmd = export_privacy_command(root.path());
+                cmd.arg("export")
+                    .arg(&session)
+                    .args(["--format", format, "--include-tools"]);
+                if include_secrets {
+                    cmd.arg("--include-secrets");
+                }
+                let output = cmd.output()?;
+                assert!(output.status.success(), "{case}/{format}: {output:?}");
+                let exported = String::from_utf8(output.stdout)?;
+                assert_eq!(
+                    exported.contains(sentinel),
+                    include_secrets,
+                    "{case}/{format}"
+                );
+                assert!(exported.contains("multiline-context-kept"));
+                assert!(exported.contains("multiline-suffix-kept"));
+                let stderr = String::from_utf8(output.stderr)?;
+                let announcement = stderr
+                    .lines()
+                    .find_map(|line| line.strip_prefix("note: export privacy: "))
+                    .ok_or("export privacy announcement missing")?;
+                let privacy: Value = serde_json::from_str(announcement)?;
+                assert_eq!(privacy["redaction_applied"], !include_secrets);
+                assert_eq!(privacy["sensitive_output"], include_secrets);
+                if format == "json" {
+                    let messages: Value = serde_json::from_str(&exported)?;
+                    assert_eq!(messages[1]["message"]["content"][0]["id"], "call-multiline");
+                    assert_eq!(
+                        messages[2]["message"]["content"][0]["content"].as_str(),
+                        Some(if include_secrets {
+                            payload.as_str()
+                        } else {
+                            expected
+                        })
+                    );
+                }
+            }
+            let (receipt, html) =
+                export_privacy_html(root.path(), &session, None, include_secrets, false)?;
+            assert_eq!(
+                html.contains(sentinel),
+                include_secrets,
+                "{case}/export-html"
+            );
+            assert!(html.contains("multiline-context-kept"));
+            assert!(html.contains("multiline-suffix-kept"));
+            assert_eq!(receipt["privacy"]["redaction_applied"], !include_secrets);
+        }
+        assert_eq!(
+            fs::read(&session)?,
+            bytes,
+            "export changed the source session"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn gh551_export_redaction_covers_json_titles() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::Builder::new()
         .prefix("cass-gh551-json-title-")
@@ -413,11 +535,22 @@ fn gh551_export_redaction_covers_json_titles() -> Result<(), Box<dyn std::error:
         "token_count":42
     })
     .to_string();
-    for wrappers in 0..=2 {
+    for (wrappers, prefix, suffix) in (0..=2).flat_map(|wrappers| {
+        [
+            (wrappers, "", ""),
+            (wrappers, "title-prefix-kept ", " title-suffix-kept"),
+            (
+                wrappers,
+                "title-prefix-kept\n~~~json\n",
+                "\n~~~\ntitle-suffix-kept",
+            ),
+        ]
+    }) {
         let mut title = structured_title.clone();
         for _ in 0..wrappers {
             title = serde_json::to_string(&title)?;
         }
+        let title = format!("{prefix}{title}{suffix}");
         fs::write(
             &session,
             serde_json::to_vec(&serde_json::json!({
@@ -458,6 +591,10 @@ fn gh551_export_redaction_covers_json_titles() -> Result<(), Box<dyn std::error:
                 assert!(exported.contains("export-title-clean-body"));
                 if renders_title {
                     assert!(exported.contains("title-kept"));
+                    if !prefix.is_empty() {
+                        assert!(exported.contains("title-prefix-kept"));
+                        assert!(exported.contains("title-suffix-kept"));
+                    }
                 }
                 let stderr = String::from_utf8(output.stderr)?;
                 let announcement = stderr
@@ -472,6 +609,10 @@ fn gh551_export_redaction_covers_json_titles() -> Result<(), Box<dyn std::error:
                 export_privacy_html(root.path(), &session, None, include_secrets, false)?;
             assert_eq!(html.contains(EXPORT_PRIVACY_SECRET), include_secrets);
             assert!(html.contains("title-kept"));
+            if !prefix.is_empty() {
+                assert!(html.contains("title-prefix-kept"));
+                assert!(html.contains("title-suffix-kept"));
+            }
             assert!(html.contains("export-title-clean-body"));
             assert_eq!(receipt["privacy"]["redaction_applied"], !include_secrets);
         }
@@ -505,11 +646,25 @@ fn gh551_export_redaction_covers_embedded_json_tool_results()
         "records": [{"passphrase": "tiny", "enabled": true}]
     })
     .to_string();
-    for wrappers in 0..=2 {
+    for (wrappers, prefix, suffix) in (0..=2)
+        .flat_map(|wrappers| {
+            [
+                (wrappers, "", ""),
+                (wrappers, "tool-prefix-kept ", " tool-suffix-kept"),
+                (
+                    wrappers,
+                    "tool-prefix-kept\n~~~json\n",
+                    "\n~~~\ntool-suffix-kept",
+                ),
+            ]
+        })
+        .chain(std::iter::once((0, "r#\"", "\"#")))
+    {
         let mut payload = tool_result.clone();
         for _ in 0..wrappers {
             payload = serde_json::to_string(&payload)?;
         }
+        let payload = format!("{prefix}{payload}{suffix}");
         let events = [
             serde_json::json!({"type":"user","message":{"role":"user","content":"Register this agent"}}),
             serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
@@ -548,6 +703,10 @@ fn gh551_export_redaction_covers_embedded_json_tool_results()
                     "{format}, include_secrets={include_secrets}"
                 );
                 assert!(exported.contains("tool-json-kept"));
+                if prefix.starts_with("tool-prefix-kept") {
+                    assert!(exported.contains("tool-prefix-kept"));
+                    assert!(exported.contains("tool-suffix-kept"));
+                }
                 let stderr = String::from_utf8(output.stderr)?;
                 let announcement = stderr
                     .lines()
@@ -563,7 +722,12 @@ fn gh551_export_redaction_covers_embedded_json_tool_results()
                     let embedded = messages[2]["message"]["content"][0]["content"]
                         .as_str()
                         .ok_or("tool result changed JSON type")?;
-                    let mut decoded = embedded.to_owned();
+                    let mut decoded = embedded
+                        .strip_prefix(prefix)
+                        .ok_or("tool result lost its public prefix")?
+                        .strip_suffix(suffix)
+                        .ok_or("tool result lost its public suffix")?
+                        .to_owned();
                     for _ in 0..wrappers {
                         decoded = serde_json::from_str::<String>(&decoded)?;
                     }
@@ -594,6 +758,10 @@ fn gh551_export_redaction_covers_embedded_json_tool_results()
                 export_privacy_html(root.path(), &session, None, include_secrets, false)?;
             assert_eq!(html.contains(EXPORT_PRIVACY_SECRET), include_secrets);
             assert!(html.contains("tool-json-kept"));
+            if prefix.starts_with("tool-prefix-kept") {
+                assert!(html.contains("tool-prefix-kept"));
+                assert!(html.contains("tool-suffix-kept"));
+            }
             assert_eq!(receipt["privacy"]["redaction_applied"], !include_secrets);
         }
         assert_eq!(
@@ -742,6 +910,20 @@ fn export_redaction_covers_unredacted_archive_with_never_created_source()
             },
             Message {
                 id: None,
+                idx: 8,
+                role: MessageRole::Agent,
+                author: None,
+                created_at: None,
+                content: "ARCHIVED_PRIVATE_NARRATIVE".into(),
+                extra_json: serde_json::json!({
+                    "type": "message",
+                    "message": {"role": "assistant", "content": "ARCHIVED_PRIVATE_NARRATIVE"},
+                    "metadata": {"source": "Base directory for this skill: /synthetic/archive"}
+                }),
+                snippets: Vec::new(),
+            },
+            Message {
+                id: None,
                 idx: 9,
                 role: MessageRole::Agent,
                 author: None,
@@ -755,6 +937,17 @@ fn export_redaction_covers_unredacted_archive_with_never_created_source()
         origin_host: None,
     };
     storage.insert_conversation_tree(agent_id, None, &conversation)?;
+    let title_source = root.path().join("never-created-title.jsonl");
+    let mut titled = conversation.clone();
+    titled.source_path = title_source.clone();
+    titled.external_id = Some("archived-skill-derived-title".into());
+    titled.title = Some("ARCHIVED_PRIVATE…".into());
+    titled
+        .messages
+        .first_mut()
+        .ok_or("no archive prompt")?
+        .content = "ARCHIVED_TITLE_ORDINARY café 界".into();
+    storage.insert_conversation_tree(agent_id, None, &titled)?;
     drop(storage);
     let db_before = fs::read(&db_path)?;
     let wal_path = root.path().join("data/agent_search.db-wal");
@@ -776,6 +969,7 @@ fn export_redaction_covers_unredacted_archive_with_never_created_source()
             );
             let exported = String::from_utf8(output.stdout)?;
             assert_eq!(exported.contains(EXPORT_PRIVACY_SECRET), include_secrets);
+            assert!(!exported.contains("ARCHIVED_PRIVATE_NARRATIVE"), "{format}");
             assert!(exported.contains("ordinary-kept-marker"));
             assert!(exported.contains("café 界"));
         }
@@ -788,10 +982,847 @@ fn export_redaction_covers_unredacted_archive_with_never_created_source()
         );
         assert!(html.contains("ordinary-kept-marker"));
         assert!(html.contains("café 界"));
+        assert!(!html.contains("ARCHIVED_PRIVATE_NARRATIVE"));
     }
+    let output = export_privacy_command(root.path())
+        .arg("export")
+        .arg(&absent)
+        .args(["--source", "local", "--format", "json", "--include-skills"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = String::from_utf8(output.stdout)?;
+    assert!(exported.contains("ARCHIVED_PRIVATE_NARRATIVE"));
+    assert!(!exported.contains(EXPORT_PRIVACY_SECRET));
+    assert!(!exported.contains("/synthetic/archive"));
+    for include_skills in [false, true] {
+        for markdown in [false, true] {
+            let mut cmd = export_privacy_command(root.path());
+            if markdown {
+                cmd.arg("export")
+                    .arg(&title_source)
+                    .args(["--format", "markdown"]);
+            } else {
+                cmd.arg("export-html")
+                    .arg(&title_source)
+                    .arg("--output-dir")
+                    .arg(root.path().join("title-exports"))
+                    .arg("--json");
+            }
+            cmd.args(["--source", "local"]);
+            if include_skills {
+                cmd.arg("--include-skills");
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let rendered = if markdown {
+                String::from_utf8(output.stdout)?
+            } else {
+                let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                let path = Path::new(
+                    receipt["exported"]["output_path"]
+                        .as_str()
+                        .ok_or("output path missing")?,
+                );
+                let name = path
+                    .file_name()
+                    .ok_or("filename missing")?
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                assert_eq!(name.contains("private"), include_skills, "{name}");
+                fs::read_to_string(path)?
+            };
+            let title = if include_skills {
+                "ARCHIVED_PRIVATE…"
+            } else {
+                "ARCHIVED_TITLE_ORDINARY café 界"
+            };
+            if markdown {
+                assert!(rendered.starts_with(&format!("# {title}\n")));
+            } else {
+                assert!(rendered.contains(&format!("<title>{title}</title>")));
+            }
+            assert_eq!(rendered.contains("ARCHIVED_PRIVATE"), include_skills);
+            assert!(rendered.contains("ordinary-kept-marker"));
+        }
+    }
+    assert!(!title_source.exists());
     assert!(!absent.exists());
     assert_eq!(fs::read(&db_path)?, db_before);
     assert_eq!(fs::read(&wal_path).ok(), wal_before);
+    Ok(())
+}
+
+#[test]
+fn messages_only_export_keeps_prose_and_source_identity_without_mutating_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    use coding_agent_search::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};
+    use coding_agent_search::storage::sqlite::SqliteStorage;
+
+    let root = tempfile::Builder::new()
+        .prefix("cass-messages-only-export-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let raw = root.path().join("direct.jsonl");
+    let archived_path = root.path().join("unavailable-source.jsonl");
+    let db_path = root.path().join("data/agent_search.db");
+    fs::create_dir_all(root.path().join("data"))?;
+    let records = [
+        serde_json::json!({"role":"system", "content":"PRIVATE_SYSTEM_INSTRUCTIONS"}),
+        serde_json::json!({"role":"user", "id":"prompt-1", "content":"Ordinary prompt café 界"}),
+        serde_json::json!({"type":"assistant", "uuid":"reply-1", "message":{
+            "role":"assistant", "content":[
+                {"type":"text", "text":"Ordinary reply before"},
+                {"type":"tool_use", "id":"call-1", "name":"Read", "input":{"path":"PRIVATE_TOOL_ARGUMENT"}},
+                {"type":"thinking", "thinking":"PRIVATE_REASONING"},
+                {"type":"text", "text":"Ordinary reply after"}
+            ]
+        }, "metadata":{"tool_result":"PRIVATE_NESTED_METADATA"}}),
+        serde_json::json!({"type":"user", "message":{"role":"user", "content":[
+            {"type":"tool_result", "tool_use_id":"call-1", "content":"PRIVATE_RESULT_BODY"}
+        ]}}),
+        serde_json::json!({"role":"tool", "content":"PRIVATE_FILE_CONTENTS"}),
+        serde_json::json!({"role":"assistant", "content":[
+            {"type":"toolCall", "name":"Read", "arguments":{"text":"PRIVATE_TOOL_ONLY"}}
+        ]}),
+        serde_json::json!({"role":"assistant", "content":"Ordinary final reply"}),
+        serde_json::json!({"type":"response_item", "payload":{
+            "type":"message", "role":"assistant", "channel":"analysis",
+            "content":[{"type":"output_text", "text":"PRIVATE_ANALYSIS_MESSAGE"}]
+        }}),
+        serde_json::json!({"role":"assistant", "recipient":"functions.exec",
+            "message":{"content":"PRIVATE_DIRECTED_TOOL_INPUT"}}),
+        serde_json::json!({"role":"assistant", "content":[
+            {"type":"text", "channel":"analysis", "text":"PRIVATE_ANALYSIS_BLOCK"},
+            {"type":"text", "recipient":"python", "text":"PRIVATE_DIRECTED_TOOL_BLOCK"}
+        ]}),
+        serde_json::json!({"role":"assistant", "channel":"commentary", "recipient":"all",
+            "content":"Ordinary visible commentary"}),
+    ];
+    let mut source_bytes = Vec::new();
+    for record in &records {
+        serde_json::to_writer(&mut source_bytes, record)?;
+        source_bytes.push(b'\n');
+    }
+    fs::write(&raw, &source_bytes)?;
+    let roles = [
+        MessageRole::System,
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageRole::Tool,
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageRole::Agent,
+    ];
+    let storage = SqliteStorage::open(&db_path)?;
+    let agent = storage.ensure_agent(&Agent {
+        id: None,
+        slug: "claude_code".into(),
+        name: "Claude Code".into(),
+        version: None,
+        kind: AgentKind::Cli,
+    })?;
+    storage.insert_conversation_tree(
+        agent,
+        None,
+        &Conversation {
+            id: None,
+            agent_slug: "claude_code".into(),
+            workspace: None,
+            external_id: Some("messages-only-export".into()),
+            title: Some("PRIVATE_TITLE_FROM_TOOL".into()),
+            source_path: archived_path.clone(),
+            started_at: None,
+            ended_at: None,
+            approx_tokens: None,
+            metadata_json: serde_json::json!({}),
+            messages: records.iter().zip(roles).enumerate().map(|(index, (record, role))| Message {
+                id: None,
+                idx: index as i64,
+                role,
+                author: None,
+                created_at: Some(1767225600000_i64 + index as i64),
+                content: if index == 2 {
+                    "Ordinary reply before\n[Tool: Read] PRIVATE_TOOL_ARGUMENT\nOrdinary reply after".into()
+                } else {
+                    record["content"].as_str().unwrap_or("PRIVATE_FLATTENED_TOOL").into()
+                },
+                extra_json: record.clone(),
+                snippets: Vec::new(),
+            }).collect(),
+            source_id: "local".into(),
+            origin_host: None,
+        },
+    )?;
+    drop(storage);
+    let db_before = fs::read(&db_path)?;
+    let wal_path = db_path.with_extension("db-wal");
+    let wal_before = fs::read(&wal_path).ok();
+    let expected_projection = serde_json::json!({
+        "mode":"messages-only", "canonical_history_preserved":true,
+        "input_records":11, "retained_messages":4, "omitted_records":7
+    });
+    for (path, archive_only) in [(&raw, false), (&archived_path, true)] {
+        for format in ["json", "markdown", "text", "html", "export-html"] {
+            let mut cmd = export_privacy_command(root.path());
+            if format == "export-html" {
+                cmd.arg("export-html")
+                    .arg(path)
+                    .arg("--output-dir")
+                    .arg(root.path().join(format!("html-{archive_only}")))
+                    .arg("--json");
+            } else {
+                cmd.arg("export").arg(path).args(["--format", format]);
+            }
+            cmd.arg("--messages-only");
+            if archive_only {
+                cmd.args(["--source", "local"]);
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "{format}, archive={archive_only}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let rendered = match format {
+                "json" => {
+                    let payload: Value = serde_json::from_slice(&output.stdout)?;
+                    assert_eq!(payload["projection"], expected_projection);
+                    let messages = payload["messages"]
+                        .as_array()
+                        .ok_or("normalized messages")?;
+                    assert_eq!(messages.len(), 4);
+                    for (message, original_index) in messages.iter().zip([1, 2, 6, 10]) {
+                        assert_eq!(message["source_index"], original_index);
+                        if archive_only {
+                            assert_eq!(message["message_index"], original_index + 1);
+                        } else {
+                            assert!(message.get("message_index").is_none());
+                        }
+                        assert!(matches!(
+                            message["role"].as_str(),
+                            Some("user" | "assistant")
+                        ));
+                        assert!(message["content"].is_string());
+                        assert!(message.get("message").is_none());
+                        assert!(message.get("metadata").is_none());
+                    }
+                    assert_eq!(messages[0]["id"], "prompt-1");
+                    assert_eq!(messages[1]["id"], "reply-1");
+                    String::from_utf8(output.stdout)?
+                }
+                "export-html" => {
+                    let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                    assert_eq!(receipt["projection"], expected_projection);
+                    let path = receipt["exported"]["output_path"]
+                        .as_str()
+                        .ok_or("HTML path")?;
+                    assert!(!path.to_ascii_lowercase().contains("private_title"));
+                    fs::read_to_string(path)?
+                }
+                _ => {
+                    let stderr = String::from_utf8(output.stderr)?;
+                    assert!(
+                        stderr.contains("messages-only"),
+                        "projection must be announced"
+                    );
+                    String::from_utf8(output.stdout)?
+                }
+            };
+            for text in [
+                "Ordinary prompt café 界",
+                "Ordinary reply before",
+                "Ordinary reply after",
+                "Ordinary final reply",
+                "Ordinary visible commentary",
+            ] {
+                assert!(rendered.contains(text), "{format}: missing {text}");
+            }
+            assert!(
+                !rendered.contains("PRIVATE_"),
+                "{format}: omitted content leaked"
+            );
+        }
+        // The opt-in view must not change ordinary JSON's complete-record array.
+        let mut default = export_privacy_command(root.path());
+        default.arg("export").arg(path).args(["--format", "json"]);
+        if archive_only {
+            default.args(["--source", "local"]);
+        }
+        let output = default.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let full: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(full.as_array().ok_or("default raw array")?.len(), 11);
+        assert!(full.to_string().contains("PRIVATE_TOOL_ARGUMENT"));
+        assert!(full.to_string().contains("PRIVATE_ANALYSIS_MESSAGE"));
+    }
+    assert_eq!(fs::read(raw)?, source_bytes);
+    assert!(!archived_path.exists());
+    assert_eq!(fs::read(db_path)?, db_before);
+    assert_eq!(fs::read(wal_path).ok(), wal_before);
+    Ok(())
+}
+
+#[test]
+fn messages_only_reports_an_empty_projection_without_erasing_source_records()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-messages-only-empty-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let session = root.path().join("tool-only.jsonl");
+    let original = concat!(
+        "{\"role\":\"system\",\"content\":\"OMITTED_SYSTEM\"}\n",
+        "{\"role\":\"tool\",\"content\":\"OMITTED_TOOL\"}\n",
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"path\":\"OMITTED_ARGUMENT\"}}]}\n"
+    );
+    fs::write(&session, original)?;
+    let output = export_privacy_command(root.path())
+        .arg("export")
+        .arg(&session)
+        .args(["--messages-only", "--format", "json"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        payload["projection"],
+        serde_json::json!({
+            "mode":"messages-only", "canonical_history_preserved":true,
+            "input_records":3, "retained_messages":0, "omitted_records":3
+        })
+    );
+    assert_eq!(payload["messages"], serde_json::json!([]));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("OMITTED_"));
+    assert_eq!(fs::read_to_string(session)?, original);
+    Ok(())
+}
+
+#[test]
+fn messages_only_rejects_conflicting_export_options() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-messages-only-conflicts-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    for command in ["export", "export-html"] {
+        for option in [
+            "--include-tools",
+            "--include-skills",
+            "--include-system-reminders",
+        ] {
+            let output = export_privacy_command(root.path())
+                .args([command, "absent.jsonl", "--messages-only", option])
+                .output()?;
+            assert!(!output.status.success(), "{command} must reject {option}");
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(stderr.contains("messages-only"), "{stderr}");
+            assert!(stderr.contains(option), "{stderr}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nd6pc_raw_and_indexed_export_privacy_flags_are_independent()
+-> Result<(), Box<dyn std::error::Error>> {
+    use coding_agent_search::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};
+    use coding_agent_search::storage::sqlite::SqliteStorage;
+
+    let root = tempfile::Builder::new()
+        .prefix("cass-export-injection-opt-ins-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let raw = root.path().join("direct.jsonl");
+    let indexed = root.path().join("indexed-only.jsonl");
+    let db_path = root.path().join("data/agent_search.db");
+    fs::create_dir_all(root.path().join("data"))?;
+    let records = [
+        serde_json::json!({"role":"user", "content":"SKILLBODYPRIVATE\nBase directory for this skill: /home/private-user/.claude/skills/example-skill/"}),
+        serde_json::json!({"role":"user", "content":"HOOKBODYPRIVATE", "metadata":{"skillInjection":{"matchedSkills":["review"]}}}),
+        serde_json::json!({"role":"user", "content":"Base directory for this skill: C:\\private-user\\mixed-skill\n<system-reminder>MIXEDBODYPRIVATE</system-reminder>"}),
+        serde_json::json!({"role":"user", "content":"Ordinary prompt café 界"}),
+    ];
+    let mut bytes = Vec::new();
+    for record in &records {
+        serde_json::to_writer(&mut bytes, record)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&raw, &bytes)?;
+
+    let storage = SqliteStorage::open(&db_path)?;
+    let agent = storage.ensure_agent(&Agent {
+        id: None,
+        slug: "codex".into(),
+        name: "Codex".into(),
+        version: None,
+        kind: AgentKind::Cli,
+    })?;
+    let indexed_messages = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| Message {
+            id: None,
+            idx: index as i64,
+            role: MessageRole::User,
+            author: None,
+            created_at: None,
+            content: record["content"].as_str().unwrap_or_default().into(),
+            extra_json: if record.get("metadata").is_some() {
+                serde_json::json!({"source_line": record.to_string()})
+            } else {
+                record.clone()
+            },
+            snippets: Vec::new(),
+        })
+        .collect();
+    storage.insert_conversation_tree(
+        agent,
+        None,
+        &Conversation {
+            id: None,
+            agent_slug: "codex".into(),
+            workspace: None,
+            external_id: Some("injection-independence".into()),
+            title: Some("HOOKBODYPRIVATE…".into()),
+            source_path: indexed.clone(),
+            started_at: None,
+            ended_at: None,
+            approx_tokens: None,
+            metadata_json: serde_json::json!({}),
+            messages: indexed_messages,
+            source_id: "local".into(),
+            origin_host: None,
+        },
+    )?;
+    drop(storage);
+    let db_before = fs::read(&db_path)?;
+    let wal_path = db_path.with_extension("db-wal");
+    let wal_before = fs::read(&wal_path).ok();
+    for (path, archive_only) in [(&raw, false), (&indexed, true)] {
+        for (skills, reminders) in [(false, false), (true, false), (false, true), (true, true)] {
+            for format in ["markdown", "json", "export-html"] {
+                let mut cmd = export_privacy_command(root.path());
+                if format == "export-html" {
+                    cmd.arg("export-html")
+                        .arg(path)
+                        .arg("--output-dir")
+                        .arg(root.path().join("exports"))
+                        .arg("--json");
+                } else {
+                    cmd.arg("export").arg(path).args(["--format", format]);
+                }
+                if archive_only {
+                    cmd.args(["--source", "local"]);
+                }
+                if skills {
+                    cmd.arg("--include-skills");
+                }
+                if reminders {
+                    cmd.arg("--include-system-reminders");
+                }
+                let output = cmd.output()?;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let rendered = if format == "export-html" {
+                    let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                    let out = Path::new(
+                        receipt["exported"]["output_path"]
+                            .as_str()
+                            .ok_or("export path")?,
+                    );
+                    let name = out
+                        .file_name()
+                        .ok_or("filename")?
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    assert_eq!(
+                        name.contains("hookbodyprivate"),
+                        reminders && (archive_only || !skills)
+                    );
+                    fs::read_to_string(out)?
+                } else {
+                    String::from_utf8(output.stdout)?
+                };
+                assert!(rendered.contains("Ordinary prompt café 界"));
+                assert_eq!(
+                    rendered.contains("SKILLBODYPRIVATE"),
+                    skills,
+                    "{archive_only} {format}"
+                );
+                assert_eq!(
+                    rendered.contains("HOOKBODYPRIVATE"),
+                    reminders,
+                    "{archive_only} {format}"
+                );
+                assert_eq!(rendered.contains("MIXEDBODYPRIVATE"), skills && reminders);
+                assert_eq!(rendered.contains("[Skill loaded: example-skill]"), !skills);
+                assert_eq!(
+                    rendered.contains("[Skill loaded: mixed-skill]"),
+                    !skills && reminders
+                );
+                assert_eq!(rendered.contains("/home/private-user/"), skills);
+            }
+        }
+    }
+    assert_eq!(fs::read(raw)?, bytes);
+    assert!(!indexed.exists());
+    assert_eq!(fs::read(db_path)?, db_before);
+    assert_eq!(fs::read(wal_path).ok(), wal_before);
+    Ok(())
+}
+
+#[test]
+fn nd6pc_export_preserves_single_blocks_and_tool_visibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-export-single-text-block-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let session = root.path().join("session.jsonl");
+    let records = [
+        serde_json::json!({"role":"user","content":"ORDINARY_STRING"}),
+        serde_json::json!({"type":"user","message":{"role":"user","content":{
+            "type":"text","text":"Base directory for this skill: /private/synthetic/object-skill\nPRIVATE_OBJECT_BODY"
+        }}}),
+        serde_json::json!({"type":"response_item","payload":{"role":"assistant","content":{
+            "type":"output_text","text":"ORDINARY_CODEX_OBJECT café 界"
+        }}}),
+        serde_json::json!({"role":"user","content":{"type":"input_text","text":"ORDINARY_INPUT_OBJECT"}}),
+        serde_json::json!({"role":"assistant","content":{"text":"ORDINARY_UNTYPED_OBJECT"}}),
+        serde_json::json!({"role":"assistant","content":{"type":"tool_result","text":"TOOL_OBJECT_CANARY"}}),
+        serde_json::json!({"role":"assistant","content":[
+            {"type":"text","text":"ORDINARY_MIXED_ARRAY"},
+            {"type":"tool_use","id":"array","name":"Read","input":{"description":"ARRAY_TOOL_DETAIL"}}
+        ]}),
+        serde_json::json!({"type":"response_item","payload":{"role":"assistant","content":{
+            "type":"tool_use","id":"scalar","name":"ScalarRead","input":{"query":"example"}
+        }}}),
+        serde_json::json!({"type":"user","message":{"role":"user","content":{
+            "type":"tool_result","tool_use_id":"scalar","content":"SCALAR_TOOL_RESULT","is_error":true
+        }}}),
+        serde_json::json!({"role":"tool","content":"STANDALONE_TOOL_DETAIL"}),
+    ];
+    let mut bytes = Vec::new();
+    for record in &records {
+        serde_json::to_writer(&mut bytes, record)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&session, &bytes)?;
+
+    for format in ["markdown", "text", "html", "export-html"] {
+        for (include_skills, include_tools) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut cmd = export_privacy_command(root.path());
+            if format == "export-html" {
+                cmd.arg("export-html")
+                    .arg(&session)
+                    .arg("--output-dir")
+                    .arg(
+                        root.path()
+                            .join(format!("output-{include_skills}-{include_tools}")),
+                    )
+                    .arg("--json")
+                    .arg(format!("--include-tools={include_tools}"));
+            } else {
+                cmd.arg("export").arg(&session).args(["--format", format]);
+                if include_tools {
+                    cmd.arg("--include-tools");
+                }
+            }
+            if include_skills {
+                cmd.arg("--include-skills");
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "{format}, skills={include_skills}, tools={include_tools}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let rendered = if format == "export-html" {
+                let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                fs::read_to_string(
+                    receipt["exported"]["output_path"]
+                        .as_str()
+                        .ok_or("output path")?,
+                )?
+            } else {
+                String::from_utf8(output.stdout)?
+            };
+            for expected in [
+                "ORDINARY_STRING",
+                "ORDINARY_CODEX_OBJECT café 界",
+                "ORDINARY_INPUT_OBJECT",
+                "ORDINARY_UNTYPED_OBJECT",
+                "ORDINARY_MIXED_ARRAY",
+            ] {
+                assert!(rendered.contains(expected), "{format}: missing {expected}");
+            }
+            assert!(!rendered.contains("TOOL_OBJECT_CANARY"), "{format}");
+            for detail in [
+                "ARRAY_TOOL_DETAIL",
+                "SCALAR_TOOL_RESULT",
+                "STANDALONE_TOOL_DETAIL",
+                "ScalarRead",
+            ] {
+                assert_eq!(
+                    rendered.contains(detail),
+                    include_tools,
+                    "{format}: {detail}"
+                );
+            }
+            if format == "export-html" && include_tools {
+                assert!(rendered.contains(r#"aria-label="ScalarRead: error""#));
+                let prompts = if include_skills {
+                    "3 prompts"
+                } else {
+                    "2 prompts"
+                };
+                assert!(rendered.contains(&format!("<span>{prompts}, ")));
+                assert!(rendered.contains("2 tool uses</span>"));
+            }
+            assert_eq!(
+                rendered.contains("PRIVATE_OBJECT_BODY"),
+                include_skills,
+                "{format}"
+            );
+            assert_eq!(
+                rendered.contains("/private/synthetic/"),
+                include_skills,
+                "{format}"
+            );
+            assert_eq!(
+                rendered.contains("[Skill loaded: object-skill]"),
+                !include_skills,
+                "{format}"
+            );
+        }
+    }
+    assert_eq!(fs::read(session)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn nd6pc_indexed_pi_tool_visibility_applies_to_narrative_and_titles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-indexed-pi-export-tools-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let pi_home = root.path().join(".pi/agent");
+    let source = pi_home.join("sessions/workspace/2026-01-01T00-00-00_export.jsonl");
+    fs::create_dir_all(source.parent().ok_or("Pi session directory")?)?;
+    let records = [
+        serde_json::json!({
+            "type":"session", "version":3, "id":"export-tools", "cwd":"/synthetic/workspace",
+            "timestamp":"2026-01-01T00:00:00.000Z"
+        }),
+        serde_json::json!({
+            "type":"message", "id":"first", "parentId":null,
+            "timestamp":"2026-01-01T00:00:01.000Z", "message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"call","name":"TitleLeak","arguments":{
+                    "input":"PRIVATE_TOOL_ARGUMENT\nPRIVATE_TOOL_CONTINUATION"
+                }},
+                {"type":"text","text":"Ordinary narrative café 界\n[Tool: literal discussion] KEEP_LITERAL"}
+            ]}
+        }),
+    ];
+    let mut bytes = Vec::new();
+    for record in &records {
+        serde_json::to_writer(&mut bytes, record)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&source, &bytes)?;
+
+    let data = root.path().join("data");
+    let command = || {
+        let mut cmd = base_cmd();
+        cmd.env_clear()
+            .current_dir(root.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "SYSTEMROOT",
+                std::env::var_os("SYSTEMROOT").unwrap_or_default(),
+            )
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("PI_CODING_AGENT_DIR", &pi_home)
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("local-share"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(std::time::Duration::from_secs(120));
+        cmd
+    };
+    let index = command().args(["index", "--full", "--json"]).output()?;
+    assert!(
+        index.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&index.stdout)?;
+    assert_eq!(receipt["indexing_stats"]["total_messages"], 1);
+    let retained = root.path().join("retained-session.jsonl");
+    fs::rename(&source, &retained)?;
+    let db = data.join("agent_search.db");
+    let db_before = fs::read(&db)?;
+    let wal = data.join("agent_search.db-wal");
+    let wal_before = fs::read(&wal).ok();
+
+    for format in ["markdown", "text", "html", "json", "export-html"] {
+        for include_tools in [false, true] {
+            let mut cmd = command();
+            if format == "export-html" {
+                cmd.arg(format)
+                    .arg(&source)
+                    .arg("--output-dir")
+                    .arg(root.path().join(format!("html-{include_tools}")))
+                    .args(["--source", "local", "--json"])
+                    .arg(format!("--include-tools={include_tools}"));
+            } else {
+                cmd.arg("export")
+                    .arg(&source)
+                    .args(["--source", "local", "--format", format]);
+                if include_tools {
+                    cmd.arg("--include-tools");
+                }
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "{format}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let rendered = if format == "export-html" {
+                let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                let path = Path::new(
+                    receipt["exported"]["output_path"]
+                        .as_str()
+                        .ok_or("output path")?,
+                );
+                assert_eq!(
+                    path.file_name()
+                        .ok_or("output filename")?
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("titleleak"),
+                    include_tools,
+                );
+                fs::read_to_string(path)?
+            } else {
+                String::from_utf8(output.stdout)?
+            };
+            assert!(rendered.contains("Ordinary narrative café 界"), "{format}");
+            assert!(
+                rendered.contains("[Tool: literal discussion] KEEP_LITERAL"),
+                "{format}"
+            );
+            for detail in [
+                "TitleLeak",
+                "PRIVATE_TOOL_ARGUMENT",
+                "PRIVATE_TOOL_CONTINUATION",
+            ] {
+                assert_eq!(
+                    rendered.contains(detail),
+                    include_tools || format == "json",
+                    "{format}: {detail}"
+                );
+            }
+        }
+    }
+    assert_eq!(fs::read(retained)?, bytes);
+    assert!(!source.exists());
+    assert_eq!(fs::read(db)?, db_before);
+    assert_eq!(fs::read(wal).ok(), wal_before);
+    Ok(())
+}
+
+#[test]
+fn nd6pc_html_omits_an_all_filtered_session_without_writing_an_artifact()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let session = root.path().join("reminder.jsonl");
+    let bytes =
+        br#"{"role":"user","content":"<system-reminder>ONLY_PRIVATE_REMINDER</system-reminder>"}
+"#;
+    fs::write(&session, bytes)?;
+    let directory = root.path().join("exports");
+    for option in [
+        None,
+        Some("--dry-run"),
+        Some("--explain"),
+        Some("--include-skills"),
+    ] {
+        let mut cmd = export_privacy_command(root.path());
+        cmd.arg("export-html")
+            .arg(&session)
+            .arg("--output-dir")
+            .arg(&directory)
+            .arg("--json");
+        if let Some(option) = option {
+            cmd.arg(option);
+        }
+        let output = cmd.output()?;
+        assert_eq!(output.status.code(), Some(9));
+        let receipt: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(receipt["success"], false);
+        assert_eq!(receipt["error"]["kind"], "empty-session");
+        assert!(!directory.exists());
+    }
+    let output = export_privacy_command(root.path())
+        .arg("export-html")
+        .arg(&session)
+        .arg("--output-dir")
+        .arg(&directory)
+        .args(["--json", "--include-system-reminders"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout)?;
+    let result = fs::read_to_string(
+        receipt["exported"]["output_path"]
+            .as_str()
+            .ok_or("output path missing")?,
+    )?;
+    assert!(result.contains("ONLY_PRIVATE_REMINDER"));
+    assert_eq!(fs::read(session)?, bytes);
+
+    let session = root.path().join("skill.jsonl");
+    let bytes = br#"{"role":"user","content":"Base directory for this skill: /synthetic/only-skill\nONLY_PRIVATE_SKILL"}
+"#;
+    fs::write(&session, bytes)?;
+    let (_, html) = export_privacy_html(root.path(), &session, None, false, false)?;
+    assert!(html.contains("[Skill loaded: only-skill]"));
+    assert!(!html.contains("ONLY_PRIVATE_SKILL"));
+    assert!(!html.contains("/synthetic/"));
+    assert_eq!(fs::read(session)?, bytes);
     Ok(())
 }
 
@@ -1163,6 +2194,146 @@ fn test_color_contrast_indicators() {
 // ============================================================================
 
 #[test]
+fn nd6pc_explicit_titles_follow_skill_policy() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-skill-title-policy-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let session = root
+        .path()
+        .join("storage/session/project-title/title-session.json");
+    let message = root
+        .path()
+        .join("storage/message/title-session/message.json");
+    let part = root.path().join("storage/part/message/part.json");
+    for path in [&session, &message, &part] {
+        fs::create_dir_all(path.parent().ok_or("fixture parent missing")?)?;
+    }
+    fs::write(
+        &message,
+        serde_json::to_vec(&serde_json::json!({
+            "id":"message", "sessionID":"title-session", "role":"user",
+            "time":{"created":1733000001000_i64}
+        }))?,
+    )?;
+    fs::write(
+        &part,
+        serde_json::to_vec(&serde_json::json!({
+            "id":"part", "messageID":"message", "type":"text",
+            "text":"TITLE_ORDINARY_PROMPT café 界"
+        }))?,
+    )?;
+    for (title, html_title, opt_in) in [
+        (
+            "Base directory for this skill: /synthetic/TITLESECRETALPHA",
+            "Base directory for this skill: /synthetic/TITLESECRETALPHA",
+            Some("--include-skills"),
+        ),
+        (
+            "<system-reminder>TITLESECRETALPHA</system-reminder>",
+            "&lt;system-reminder&gt;TITLESECRETALPHA&lt;/system-reminder&gt;",
+            Some("--include-system-reminders"),
+        ),
+        (
+            "Ordinary explicit title café 界",
+            "Ordinary explicit title café 界",
+            None,
+        ),
+    ] {
+        fs::write(
+            &session,
+            serde_json::to_vec(&serde_json::json!({
+                "id":"title-session", "title":title,
+                "time":{"created":1733000000000_i64, "updated":1733000002000_i64}
+            }))?,
+        )?;
+        let originals = [&session, &message, &part]
+            .into_iter()
+            .map(|path| Ok((path, fs::read(path)?, fs::metadata(path)?)))
+            .collect::<Result<Vec<_>, std::io::Error>>()?;
+        for flags in [
+            [].as_slice(),
+            ["--include-skills"].as_slice(),
+            ["--include-system-reminders"].as_slice(),
+            ["--include-skills", "--include-system-reminders"].as_slice(),
+        ] {
+            let reveal_private = opt_in.is_some_and(|flag| flags.contains(&flag));
+            for format in ["markdown", "html", "export-html"] {
+                let mut cmd = export_privacy_command(root.path());
+                if format == "export-html" {
+                    cmd.arg("export-html")
+                        .arg(&session)
+                        .arg("--output-dir")
+                        .arg(root.path().join("exports"))
+                        .arg("--json");
+                } else {
+                    cmd.arg("export").arg(&session).args(["--format", format]);
+                }
+                cmd.args(flags);
+                let output = cmd.output()?;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let exported = if format == "export-html" {
+                    let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                    let path = Path::new(
+                        receipt
+                            .get("exported")
+                            .and_then(|exported| exported.get("output_path"))
+                            .and_then(Value::as_str)
+                            .ok_or("output path missing")?,
+                    );
+                    if !reveal_private {
+                        assert!(
+                            !path
+                                .file_name()
+                                .ok_or("filename missing")?
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .contains("titlesecretalpha")
+                        );
+                    }
+                    fs::read_to_string(path)?
+                } else {
+                    String::from_utf8(output.stdout)?
+                };
+                assert!(exported.contains("TITLE_ORDINARY_PROMPT café 界"));
+                assert_eq!(
+                    exported.contains("TITLESECRETALPHA"),
+                    reveal_private,
+                    "{format}, {title}, {flags:?}"
+                );
+                let expected_title = if opt_in.is_some() && !reveal_private {
+                    "TITLE_ORDINARY_PROMPT café 界"
+                } else {
+                    title
+                };
+                if format == "markdown" {
+                    assert!(exported.starts_with(&format!("# {expected_title}\n")));
+                } else {
+                    let expected = if opt_in.is_some() && !reveal_private {
+                        "TITLE_ORDINARY_PROMPT café 界"
+                    } else {
+                        html_title
+                    };
+                    assert!(exported.contains(&format!("<title>{expected}</title>")));
+                }
+            }
+        }
+        for (path, bytes, before) in originals {
+            assert_eq!(fs::read(path)?, bytes);
+            let after = fs::metadata(path)?;
+            assert_eq!(before.modified()?, after.modified()?);
+            assert_eq!(before.permissions(), after.permissions());
+        }
+    }
+    assert!(!root.path().join("data/agent_search.db").exists());
+    Ok(())
+}
+
+#[test]
 fn nd6pc_all_export_formats_share_complete_message_skill_policy()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = TempDir::new()?;
@@ -1185,6 +2356,7 @@ fn nd6pc_all_export_formats_share_complete_message_skill_policy()
         let case_root = root.path().join(variant.to_string());
         fs::create_dir_all(&case_root)?;
         let session = case_root.join("session.jsonl");
+        let tool_record = injection["type"] == "tool";
         let records = [
             serde_json::json!({"id":"prompt","role":"user","content":"FORMATS_ORDINARY_PROMPT café 界"}),
             serde_json::json!({"id":"answer","role":"assistant","content":"FORMATS_ORDINARY_ANSWER: discuss skills and the matchedSkills field.","metadata":{"ok":true,"count":7,"missing":null,"tags":["ordinary"]}}),
@@ -1204,7 +2376,7 @@ fn nd6pc_all_export_formats_share_complete_message_skill_policy()
                     let mut cmd = export_privacy_command(&case_root);
                     cmd.arg("export").arg(&session).args(["--format", format]);
                     if include_skills {
-                        cmd.arg("--include-skills");
+                        cmd.args(["--include-skills", "--include-system-reminders"]);
                     }
                     if include_tools {
                         cmd.arg("--include-tools");
@@ -1229,8 +2401,8 @@ fn nd6pc_all_export_formats_share_complete_message_skill_policy()
                     }
                     assert_eq!(
                         exported.contains("WHOLEMESSAGE_BYSTANDER"),
-                        include_skills,
-                        "variant {variant}/{format}"
+                        include_skills && (format == "json" || include_tools || !tool_record),
+                        "variant {variant}/{format}, skills={include_skills}, tools={include_tools}"
                     );
                     if !include_skills {
                         assert!(
@@ -1261,6 +2433,92 @@ fn nd6pc_all_export_formats_share_complete_message_skill_policy()
         assert_eq!(before.permissions(), after.permissions());
         assert!(!case_root.join("data/agent_search.db").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn nd6pc_skill_selection_precedes_credential_redaction() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new()
+        .prefix("cass-export-skill-order-")
+        .disable_cleanup(true)
+        .tempdir()?;
+    let session = root.path().join("session.jsonl");
+    let marker = "Base directory for this skill: /synthetic/marker";
+    let credential = "synthetic-credential-order-canary";
+    let prompt = serde_json::json!({
+        "id": "prompt", "role": "user", "content": "ORDER_ORDINARY café 界",
+        "metadata": {"registration_token": credential}
+    });
+    let private = serde_json::json!({
+        "id": "private", "role": "assistant", "content": "ORDER_PRIVATE_CANARY",
+        "metadata": {"registration_token": marker}
+    });
+    let bytes = format!("{prompt}\n{private}\n");
+    fs::write(&session, &bytes)?;
+    let before = fs::metadata(&session)?;
+    for (case, (skills, secrets)) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        for html in [false, true] {
+            let mut cmd = export_privacy_command(root.path());
+            if html {
+                cmd.arg("export-html")
+                    .arg(&session)
+                    .arg("--output-dir")
+                    .arg(root.path().join(format!("html-{case}")))
+                    .arg("--json");
+            } else {
+                cmd.arg("export").arg(&session).args(["--format", "json"]);
+            }
+            if skills {
+                cmd.arg("--include-skills");
+            }
+            if secrets {
+                cmd.arg("--include-secrets");
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "{case}/{html}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout)?;
+            if html {
+                let path = result["exported"]["output_path"]
+                    .as_str()
+                    .ok_or("HTML output path missing")?;
+                let rendered = fs::read_to_string(path)?;
+                assert!(rendered.contains("ORDER_ORDINARY café 界"));
+                assert_eq!(rendered.contains("ORDER_PRIVATE_CANARY"), skills);
+                let count = if skills { 1 } else { 0 };
+                assert!(rendered.contains(&format!("<span>1 prompt, {count} response")));
+                assert_eq!(result["privacy"]["redaction_applied"], !secrets);
+            } else {
+                let records = result.as_array().ok_or("exported JSON is not an array")?;
+                let ids: Vec<_> = records
+                    .iter()
+                    .filter_map(|record| record["id"].as_str())
+                    .collect();
+                let expected: &[_] = if skills {
+                    &["prompt", "private"]
+                } else {
+                    &["prompt"]
+                };
+                assert_eq!(ids, expected);
+                let rendered = String::from_utf8(output.stdout)?;
+                assert!(rendered.contains("ORDER_ORDINARY café 界"));
+                assert_eq!(rendered.contains("ORDER_PRIVATE_CANARY"), skills);
+                assert_eq!(rendered.contains(credential), secrets);
+                assert_eq!(rendered.contains(marker), skills && secrets);
+            }
+        }
+    }
+    assert_eq!(fs::read(&session)?, bytes.as_bytes());
+    let after = fs::metadata(&session)?;
+    assert_eq!(before.modified()?, after.modified()?);
+    assert_eq!(before.permissions(), after.permissions());
+    assert!(!root.path().join("data/agent_search.db").exists());
     Ok(())
 }
 

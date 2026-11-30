@@ -108,6 +108,9 @@ use std::time::{Duration, Instant};
 use ftui::runtime::input_macro::{MacroPlayback, MacroRecorder};
 use ftui::runtime::{StopSignal, SubId, Subscription};
 
+use crate::html_export::{
+    FilenameMetadata, FilenameOptions, generate_filename, get_downloads_dir, unique_filename,
+};
 use crate::model::types::MessageRole;
 use crate::search::model_manager::SemanticAvailability;
 use crate::search::query::{MatchType, QuerySuggestion, SearchFilters, SearchHit, SearchMode};
@@ -133,12 +136,6 @@ use crate::ui::time_parser::parse_time_input;
 use crate::update_check::{UpdateInfo, open_in_browser, skip_version};
 #[cfg(not(test))]
 use crate::update_check::{run_self_update, spawn_update_check};
-use crate::{
-    html_export::{
-        FilenameMetadata, FilenameOptions, generate_filename, get_downloads_dir, unique_filename,
-    },
-    smart_truncate,
-};
 use ftui::render::drawing::Draw;
 use ftui::widgets::Widget;
 use ftui::widgets::block::{Alignment, Block};
@@ -251,6 +248,7 @@ const INPUT_AUTOCOMPLETE_AGENT_HINTS: &[&str] = &[
     "prime_agent",
     "qwen",
     "vibe",
+    "zcode",
 ];
 const PANEL_RATIO_MIN: f64 = 0.25;
 const PANEL_RATIO_MAX: f64 = 0.75;
@@ -3110,6 +3108,7 @@ fn legacy_agent_color(agent: &str) -> ftui::PackedRgba {
         "goose" => ftui::PackedRgba::rgb(210, 170, 110), // tan/bronze
         "kimi" => ftui::PackedRgba::rgb(190, 220, 80), // yellow-green
         "qwen" => ftui::PackedRgba::rgb(80, 210, 180), // mint
+        "zcode" => ftui::PackedRgba::rgb(120, 180, 255), // light blue
         _ => ftui::PackedRgba::rgb(169, 169, 169),     // gray fallback
     }
 }
@@ -3570,6 +3569,8 @@ impl ResultItem {
             MatchType::Substring => "substr",
             MatchType::Wildcard => "wild",
             MatchType::ImplicitWildcard => "auto",
+            MatchType::SemanticTitle => "title",
+            MatchType::SemanticTitleBody => "title+body",
         }
     }
 
@@ -3834,7 +3835,9 @@ impl RenderItem for ResultItem {
         let source_is_remote = self.source_kind() == "remote";
         let match_chip_style = match hit.match_type {
             MatchType::Exact => self.success_style.bold(),
-            MatchType::Prefix => self.score_style.bold(),
+            MatchType::Prefix | MatchType::SemanticTitle | MatchType::SemanticTitleBody => {
+                self.score_style.bold()
+            }
             MatchType::ImplicitWildcard
             | MatchType::Wildcard
             | MatchType::Suffix
@@ -5449,6 +5452,11 @@ pub struct CassApp {
     pub show_export_modal: bool,
     /// State of the export modal form.
     pub export_modal_state: Option<ExportModalState>,
+    /// The hit that opened the export form, even if search results change.
+    export_modal_hit: Option<SearchHit>,
+    /// The background write that can update the current export form.
+    export_modal_task: Option<u64>,
+    next_export_task: u64,
     /// Pending screenshot capture (set in update, consumed in view).
     pub screenshot_pending: Option<ScreenshotFormat>,
     /// Buffer for screenshot data captured during view() (RefCell for &self access).
@@ -5613,6 +5621,8 @@ pub struct CassApp {
     // -- Macro recording/playback -----------------------------------------
     /// Active macro recorder (when interactive recording is in progress).
     pub macro_recorder: Option<MacroRecorder>,
+    /// Recorder for the whole session when launched with --record-macro.
+    launch_macro_recorder: Option<MacroRecorder>,
     /// Active macro playback scheduler (when replaying a macro).
     pub macro_playback: Option<MacroPlayback>,
     /// Whether to redact absolute paths when saving macros.
@@ -5750,6 +5760,9 @@ impl Default for CassApp {
             has_seen_help: false,
             show_export_modal: false,
             export_modal_state: None,
+            export_modal_hit: None,
+            export_modal_task: None,
+            next_export_task: 0,
             screenshot_pending: None,
             screenshot_result: RefCell::new(None),
             show_bulk_modal: false,
@@ -5841,6 +5854,7 @@ impl Default for CassApp {
             first_run_index_probed_at: None,
             live_search_request: None,
             macro_recorder: None,
+            launch_macro_recorder: None,
             macro_playback: None,
             macro_redact_paths: false,
             latency_trace: None,
@@ -7607,6 +7621,12 @@ impl CassApp {
             ) {
                 tracing::debug!(error = %err, "tui semantic context unavailable");
                 let _ = client.clear_semantic_context();
+            } else {
+                let titles = crate::search::title_fusion::TitleSearchConfig::from_env()
+                    .map_err(|error| format!("Invalid title search configuration: {error}"))?;
+                client
+                    .set_title_search_config(&self.data_dir, titles)
+                    .map_err(|error| format!("Title search unavailable: {error}"))?;
             }
         } else {
             let _ = client.clear_semantic_context();
@@ -8747,17 +8767,19 @@ impl CassApp {
         let mut exact = 0usize;
         let mut prefix = 0usize;
         let mut fuzzy = 0usize;
+        let mut title = 0usize;
         for hit in self.filtered_result_hits_for_stats() {
             match hit.match_type {
                 MatchType::Exact => exact += 1,
                 MatchType::Prefix => prefix += 1,
+                MatchType::SemanticTitle | MatchType::SemanticTitleBody => title += 1,
                 MatchType::ImplicitWildcard
                 | MatchType::Wildcard
                 | MatchType::Suffix
                 | MatchType::Substring => fuzzy += 1,
             }
         }
-        let total_match_kinds = exact + prefix + fuzzy;
+        let total_match_kinds = exact + prefix + fuzzy + title;
         let mix_token = if total_match_kinds == 0 {
             "···".to_string()
         } else {
@@ -8770,7 +8792,17 @@ impl CassApp {
                 let idx = (ratio * (BLOCKS.len() - 1) as f64).round() as usize;
                 BLOCKS[idx.min(BLOCKS.len() - 1)]
             };
-            format!("{}{}{}", level(exact), level(prefix), level(fuzzy))
+            if title > 0 {
+                format!(
+                    "{}{}{}{}",
+                    level(exact),
+                    level(prefix),
+                    level(fuzzy),
+                    level(title)
+                )
+            } else {
+                format!("{}{}{}", level(exact), level(prefix), level(fuzzy))
+            }
         };
         let mix_style = if total_match_kinds == 0 {
             value_s
@@ -9812,6 +9844,8 @@ impl CassApp {
             MatchType::Wildcard => ("wildcard", warning_style),
             MatchType::Suffix => ("suffix", muted_style),
             MatchType::Substring => ("substring", muted_style),
+            MatchType::SemanticTitle => ("title", info_style.bold()),
+            MatchType::SemanticTitleBody => ("title+body", info_style.bold()),
         };
         let top_lanes = vec![
             FooterHudLane {
@@ -11157,18 +11191,9 @@ impl CassApp {
         }
 
         let downloads = get_downloads_dir();
-        let mut fallback_title = hit_title_display(hit)
-            .or_else(|| search_hit_snippet_fallback_text_opt(hit))
-            .unwrap_or("Untitled Session")
-            .to_string();
-        // Inspect the complete JSON payload before truncation can turn a
-        // quoted credential object into ordinary, unparseable prose.
+        // The indexed excerpt can lose a marker that survives only in the
+        // stored message envelope. Wait for verified details before using it.
         let mut privacy = crate::export::ExportPrivacy::new(false);
-        privacy.redact_text(&mut fallback_title);
-        let export_title = serde_json::from_str::<serde_json::Value>(&fallback_title)
-            .is_ok()
-            .then(|| fallback_title.clone());
-        let fallback_title = smart_truncate(&fallback_title, 60);
         let created_date = hit
             .created_at
             .and_then(smart_timestamp)
@@ -11188,14 +11213,14 @@ impl CassApp {
             agent: (!agent_name.is_empty()).then(|| agent_name.clone()),
             date: created_date,
             project: (!workspace.is_empty()).then(|| workspace.clone()),
-            topic: Some(fallback_title.clone()),
+            topic: None,
             title: None,
         };
         let options = FilenameOptions {
             include_date: true,
             include_agent: true,
             include_project: true,
-            include_topic: true,
+            include_topic: false,
             ..Default::default()
         };
         let base_filename = format!("{}.html", generate_filename(&metadata, &options));
@@ -11213,10 +11238,112 @@ impl CassApp {
             workspace,
             timestamp,
             message_count: 0,
-            title_preview: fallback_title,
-            export_title,
+            title_preview: "Untitled Session".to_string(),
             ..Default::default()
         }
+    }
+
+    fn export_hit_for_action(&self) -> Option<&SearchHit> {
+        if self.show_export_modal {
+            self.export_modal_hit.as_ref()
+        } else {
+            self.selected_hit()
+        }
+    }
+
+    fn record_macro_event(&mut self, event: &super::ftui_adapter::Event, msg: &CassMsg) {
+        use super::ftui_adapter::Event;
+
+        // A release may arrive after password focus moves. Keep interactive controls out of macros.
+        if matches!(event, Event::Tick)
+            || matches!(event, Event::Key(key) if key.kind == ftui::KeyEventKind::Release)
+            || matches!(
+                msg,
+                CassMsg::ExportPasswordVisibilityToggled | CassMsg::MacroRecordingToggled
+            )
+        {
+            return;
+        }
+
+        if matches!(msg, CassMsg::QueryChanged(_))
+            && self.show_export_modal
+            && !self.source_filter_menu_open
+            && !self.show_saved_views_modal
+            && self
+                .export_modal_state
+                .as_ref()
+                .is_some_and(|state| state.focused == ExportField::Password)
+        {
+            return;
+        }
+
+        if let Some(recorder) = self
+            .launch_macro_recorder
+            .take_if(|recorder| recorder.event_count() == 0)
+        {
+            let (width, height) = self.last_terminal_size.get();
+            self.launch_macro_recorder = Some(recorder.with_terminal_size(width, height));
+        }
+        for recorder in [&mut self.macro_recorder, &mut self.launch_macro_recorder]
+            .into_iter()
+            .flatten()
+        {
+            recorder.record_event(event.clone());
+        }
+    }
+
+    fn close_export_modal(&mut self) {
+        if self.show_export_modal {
+            self.focus_manager.pop_trap();
+        }
+        self.show_export_modal = false;
+        self.export_modal_state = None;
+        self.export_modal_hit = None;
+        self.export_modal_task = None;
+    }
+
+    fn begin_export_modal_task(&mut self) -> u64 {
+        let task = self.next_export_task;
+        self.next_export_task = self.next_export_task.wrapping_add(1);
+        self.export_modal_task = Some(task);
+        task
+    }
+
+    fn finish_export_task(&mut self, modal_task: Option<u64>, result: Result<PathBuf, String>) {
+        use crate::ui::components::toast::Toast;
+
+        let owns_form = modal_task.is_some() && modal_task == self.export_modal_task;
+        if owns_form {
+            self.export_modal_task = None;
+        }
+        let toast = match result {
+            Ok(output_path) => {
+                let toast = Toast::success(format!("Exported to {}", output_path.display()));
+                if owns_form {
+                    if self.focus_manager.is_focused(focus_ids::EXPORT_MODAL) {
+                        self.close_export_modal();
+                    } else if let Some(state) = self.export_modal_state.as_mut() {
+                        // Leave the covering overlay's focus trap in place.
+                        state.progress = ExportProgress::Complete(output_path);
+                    }
+                }
+                toast
+            }
+            Err(err) => {
+                let toast = Toast::error(format!("Export failed: {err}"));
+                if owns_form && let Some(state) = self.export_modal_state.as_mut() {
+                    state.progress = ExportProgress::Error(err);
+                }
+                toast
+            }
+        };
+        if self.export_modal_task.is_none()
+            && !self.source_filter_menu_open
+            && !self.show_saved_views_modal
+        {
+            self.status.clone_from(&toast.message);
+        }
+        self.toast_manager.push(toast);
     }
 
     /// Derive the markdown filename from the HTML filename suggestion.
@@ -11231,11 +11358,22 @@ impl CassApp {
     /// Refresh export-modal metadata after detail data becomes available.
     ///
     /// Preserves user-toggled options while updating derived session metadata.
-    fn refresh_open_export_modal_for_hit(&mut self, hit: &SearchHit) {
+    fn refresh_open_export_modal_for_hit(&mut self, loaded_key: &SelectedHitKey) {
         if !self.show_export_modal {
             return;
         }
-        let refreshed = self.detail_export_state_for_hit(hit);
+        let Some(hit) = self
+            .export_modal_hit
+            .as_ref()
+            .filter(|hit| SelectedHitKey::from_hit(hit) == *loaded_key)
+        else {
+            return;
+        };
+        let Some(view) = self.cached_detail_for_render(hit) else {
+            return;
+        };
+        let mut refreshed = ExportModalState::from_hit(hit, view);
+        refreshed.prepare_tool_off_preview(view);
         let Some(state) = self.export_modal_state.as_mut() else {
             return;
         };
@@ -11252,6 +11390,7 @@ impl CassApp {
         state.message_count = refreshed.message_count;
         state.title_preview = refreshed.title_preview;
         state.export_title = refreshed.export_title;
+        state.title_has_hidden_tools = refreshed.title_has_hidden_tools;
     }
 
     fn detail_clipboard_width(&self) -> u16 {
@@ -11338,7 +11477,8 @@ impl CassApp {
 
         let export_state = self.detail_export_state_for_hit(hit);
         let html_path = export_state.output_path();
-        let markdown_filename = Self::markdown_filename_from_html(&export_state.filename_preview);
+        let markdown_filename =
+            Self::markdown_filename_from_html(export_state.suggested_html_filename());
         let markdown_path = unique_filename(&export_state.output_dir, &markdown_filename);
         let max_path_chars = inner_width.saturating_sub(14).clamp(24, 160) as usize;
         let truncate_path = |path: &Path| {
@@ -11420,7 +11560,7 @@ impl CassApp {
             lines.push(ftui::text::Line::from(""));
             lines.push(ftui::text::Line::from_spans(vec![
                 ftui::text::Span::styled(
-                    "Conversation details are still loading; file names are derived from indexed metadata for now.",
+                    "Suggested file names use a neutral title until conversation details are available.",
                     muted_style,
                 ),
             ]));
@@ -13478,7 +13618,7 @@ impl CassApp {
                 .render(Rect::new(x, y, w, 1), frame);
             y += 1;
 
-            let title_text = &state.title_preview;
+            let title_text = state.displayed_title();
             Paragraph::new(title_text.to_string())
                 .style(text_style)
                 .render(Rect::new(x, y, w, 1), frame);
@@ -13568,13 +13708,13 @@ impl CassApp {
             let display = if state.password_visible {
                 state.password.clone()
             } else {
-                "\u{2022}".repeat(state.password.len())
+                "\u{2022}".repeat(state.password.chars().count())
             };
             let cursor = if focused { "_" } else { "" };
             let vis_hint = if state.password_visible {
-                "(Ctrl+H hide)"
+                "(Alt+X hide)"
             } else {
-                "(Ctrl+H show)"
+                "(Alt+X show)"
             };
             let line = format!("     Password: {display}{cursor} {vis_hint}");
             let row_style = if focused { accent_style } else { text_style };
@@ -13609,7 +13749,7 @@ impl CassApp {
         }
 
         if y < inner.y + inner.height {
-            Paragraph::new(state.filename_preview.clone())
+            Paragraph::new(state.suggested_html_filename().to_string())
                 .style(text_style)
                 .render(Rect::new(x, y, w, 1), frame);
             y += 1;
@@ -14682,22 +14822,19 @@ pub enum CassMsg {
     },
     /// Toggle an export modal checkbox.
     ExportFieldToggled(crate::ui::components::export_modal::ExportField),
+    /// Temporarily show or hide the focused export password.
+    ExportPasswordVisibilityToggled,
     /// Move focus within the export modal.
     ExportFocusMoved { forward: bool },
     /// Execute the export.
     ExportExecuted,
     /// Quick-export the current session as Markdown.
     ExportMarkdownExecuted,
-    /// Export progress update from background task.
-    ExportProgressUpdated(ExportProgress),
-    /// Export completed successfully.
-    ExportCompleted {
-        output_path: PathBuf,
-        file_size: usize,
-        encrypted: bool,
+    /// Export finished. Quick exports have no modal task ID.
+    ExportTaskFinished {
+        modal_task: Option<u64>,
+        result: Result<PathBuf, String>,
     },
-    /// Export failed.
-    ExportFailed(String),
 
     // -- Source filter menu ------------------------------------------------
     /// Toggle the source filter popup menu.
@@ -15984,9 +16121,14 @@ impl SearchService for TantivySearchService {
                     .map(|result| (result, None))
                     .map_err(|e| e.to_string()),
                 SearchMode::Semantic => {
-                    let (hits, ann_stats, coverage) = self
+                    let crate::search::query::SemanticSearchOutcome {
+                        hits,
+                        ann_stats,
+                        coverage,
+                        titles: title_search,
+                    } = self
                         .client
-                        .search_semantic_with_tier_and_coverage(
+                        .search_semantic_with_metadata(
                             &params.query,
                             params.filters.clone(),
                             limit,
@@ -16005,6 +16147,7 @@ impl SearchService for TantivySearchService {
                             ann_stats,
                             ann_unavailable_reason: None,
                             total_count: None,
+                            title_search,
                         },
                         coverage,
                     ))
@@ -16030,7 +16173,10 @@ impl SearchService for TantivySearchService {
         // An explicit Semantic request must preserve the backend failure.
         let (backend, semantic_coverage) = match execute_mode(requested_mode) {
             Ok(result) => result,
-            Err(err) if matches!(requested_mode, SearchMode::Hybrid) => {
+            Err(err)
+                if matches!(requested_mode, SearchMode::Hybrid)
+                    && !crate::search::privacy::is_privacy_error_message(&err) =>
+            {
                 execute_mode(SearchMode::Lexical).map_err(|fallback_err| {
                     format!("search failed ({err}); lexical fallback failed: {fallback_err}")
                 })?
@@ -16074,10 +16220,14 @@ const QUERY_HISTORY_CAP: usize = 50;
 
 impl From<super::ftui_adapter::Event> for CassMsg {
     fn from(event: super::ftui_adapter::Event) -> Self {
-        use super::ftui_adapter::{Event, KeyCode, Modifiers};
-
-        // Stash raw event for model-level macro recording.
         stash_raw_event(&event);
+        Self::decode_terminal_event(event)
+    }
+}
+
+impl CassMsg {
+    fn decode_terminal_event(event: super::ftui_adapter::Event) -> Self {
+        use super::ftui_adapter::{Event, KeyCode, Modifiers};
 
         match event {
             Event::Key(key) => {
@@ -16276,6 +16426,9 @@ impl From<super::ftui_adapter::Event> for CassMsg {
                     KeyCode::Char('e') if ctrl && shift => CassMsg::ExportMarkdownExecuted,
                     KeyCode::Char('E') if ctrl && shift => CassMsg::ExportMarkdownExecuted,
                     KeyCode::Char('e') if ctrl => CassMsg::ExportModalOpened,
+                    KeyCode::Char('x' | 'X') if alt && !ctrl => {
+                        CassMsg::ExportPasswordVisibilityToggled
+                    }
 
                     // -- Clipboard ------------------------------------------------
                     KeyCode::Char('Y') if ctrl => CassMsg::CopyQuery,
@@ -16464,11 +16617,14 @@ impl super::ftui_adapter::Model for CassApp {
     fn update(&mut self, msg: CassMsg) -> ftui::Cmd<CassMsg> {
         let raw_event = take_raw_event();
 
-        // Record raw event for model-level macro recording.
-        if let Some(ref mut recorder) = self.macro_recorder
-            && let Some(ref raw_event) = raw_event
-        {
-            recorder.record_event(raw_event.clone());
+        // Background export results must cross overlays that capture keyboard input.
+        if let CassMsg::ExportTaskFinished { modal_task, result } = msg {
+            self.finish_export_task(modal_task, result);
+            return ftui::Cmd::none();
+        }
+
+        if let Some(ref raw_event) = raw_event {
+            self.record_macro_event(raw_event, &msg);
         }
 
         let raw_alt_update_shortcut = matches!(
@@ -16517,6 +16673,8 @@ impl super::ftui_adapter::Model for CassApp {
 
         // Export modal intercepts keyboard input for form navigation and text editing.
         if self.show_export_modal
+            && !self.source_filter_menu_open
+            && !self.show_saved_views_modal
             && let Some(ref mut state) = self.export_modal_state
         {
             match &msg {
@@ -16551,11 +16709,9 @@ impl super::ftui_adapter::Model for CassApp {
                     state.toggle_current();
                     return ftui::Cmd::none();
                 }
-                CassMsg::QueryChanged(text) => {
-                    // Non-editing mode: check for Ctrl+H (password visibility toggle).
-                    if text == "\x08" {
-                        state.toggle_password_visibility();
-                    }
+                CassMsg::QueryChanged(_) => return ftui::Cmd::none(),
+                CassMsg::ExportPasswordVisibilityToggled => {
+                    state.toggle_password_visibility();
                     return ftui::Cmd::none();
                 }
                 CassMsg::QuerySubmitted | CassMsg::DetailOpened => {
@@ -16598,9 +16754,11 @@ impl super::ftui_adapter::Model for CassApp {
                     // conversation view underneath the modal.
                     return ftui::Cmd::none();
                 }
+                CassMsg::QuitRequested => {
+                    return self.update(CassMsg::ExportModalClosed);
+                }
                 _ => {
-                    // Let non-intercepted messages (like Tick, QuitRequested,
-                    // ExportModalOpened/Closed, etc.) fall through to normal handling.
+                    // Let non-intercepted messages fall through to normal handling.
                 }
             }
         }
@@ -16803,7 +16961,18 @@ impl super::ftui_adapter::Model for CassApp {
         // ── Detail modal intercept ──────────────────────────────────
         // When the full-screen detail modal is open, remap navigation and
         // provide find-in-detail text search (Ctrl+F or /).
-        if self.show_detail_modal {
+        if self.show_detail_modal
+            && !matches!(
+                msg,
+                CassMsg::ExportModalOpened
+                    | CassMsg::ExportModalClosed
+                    | CassMsg::ExportFieldChanged { .. }
+                    | CassMsg::ExportFieldToggled(_)
+                    | CassMsg::ExportFocusMoved { .. }
+                    | CassMsg::ExportExecuted
+                    | CassMsg::ExportMarkdownExecuted
+            )
+        {
             // Sub-intercept: when find bar is active, route text input there.
             if self.detail_find.is_some() && self.input_mode == InputMode::DetailFind {
                 match &msg {
@@ -16835,8 +17004,6 @@ impl super::ftui_adapter::Model for CassApp {
                     | CassMsg::DetailClosed
                     | CassMsg::DetailLoadRequested { .. }
                     | CassMsg::DetailTabChanged(_)
-                    | CassMsg::ExportModalOpened
-                    | CassMsg::ExportMarkdownExecuted
                     | CassMsg::DetailScrolled { .. }
                     | CassMsg::DetailWrapToggled
                     | CassMsg::DetailPaneToggled
@@ -16994,8 +17161,6 @@ impl super::ftui_adapter::Model for CassApp {
                     CassMsg::DetailClosed
                     | CassMsg::DetailLoadRequested { .. }
                     | CassMsg::DetailTabChanged(_)
-                    | CassMsg::ExportModalOpened
-                    | CassMsg::ExportMarkdownExecuted
                     | CassMsg::DetailScrolled { .. }
                     | CassMsg::DetailWrapToggled
                     | CassMsg::DetailPaneToggled
@@ -18407,10 +18572,10 @@ impl super::ftui_adapter::Model for CassApp {
                     && hit_source_id_display(&hit) == loaded_source_id
                 {
                     self.sync_detail_session_hit_state(&hit);
-                    self.refresh_open_export_modal_for_hit(&hit);
                     self.detail_session_hit_scroll_pending.set(true);
                     self.detail_pending_scroll_to.set(None);
                 }
+                self.refresh_open_export_modal_for_hit(&loaded_key);
                 self.clear_loading_context(LoadingContext::DetailModal);
                 ftui::Cmd::none()
             }
@@ -18777,25 +18942,7 @@ impl super::ftui_adapter::Model for CassApp {
                     }
                     2 => {
                         let selected_hits = self.selected_hits();
-                        let export: Vec<serde_json::Value> = selected_hits
-                            .iter()
-                            .map(|h| {
-                                serde_json::json!({
-                                    "source_id": h.source_id,
-                                    "origin_kind": h.origin_kind,
-                                    "origin_host": h.origin_host,
-                                    "source_path": h.source_path,
-                                    "line_number": h.line_number,
-                                    "created_at": h.created_at,
-                                    "content_hash": h.content_hash,
-                                    "title": h.title,
-                                    "agent": h.agent,
-                                    "workspace": h.workspace,
-                                    "score": h.score,
-                                    "snippet": h.snippet,
-                                })
-                            })
-                            .collect();
+                        let export = crate::export::bulk_export_records(&selected_hits);
                         let count = export.len();
                         match serde_json::to_string_pretty(&export) {
                             Ok(json) => match copy_to_clipboard(&json) {
@@ -19343,23 +19490,28 @@ impl super::ftui_adapter::Model for CassApp {
 
             // -- Export modal -------------------------------------------------
             CassMsg::ExportModalOpened => {
-                // Initialize modal state from the currently selected hit + conversation.
-                if let Some(hit) = self.selected_hit().cloned() {
-                    let state = self.detail_export_state_for_hit(&hit);
+                if !self.show_export_modal
+                    && let Some(hit) = self.selected_hit().cloned()
+                {
+                    let view = self.cached_detail_for_render(&hit);
+                    let load_details = view.is_none() && self.db_path.exists();
+                    let mut state = self.detail_export_state_for_hit(&hit);
+                    if let Some(view) = view {
+                        state.prepare_tool_off_preview(view);
+                    }
                     self.export_modal_state = Some(state);
+                    self.export_modal_hit = Some(hit.clone());
                     self.show_export_modal = true;
                     self.focus_manager.push_trap(focus_ids::GROUP_EXPORT);
                     self.focus_manager.focus(focus_ids::EXPORT_MODAL);
+                    if load_details {
+                        return ftui::Cmd::msg(CassMsg::DetailLoadRequested { hit });
+                    }
                 }
                 ftui::Cmd::none()
             }
             CassMsg::ExportModalClosed => {
-                let was_open = self.show_export_modal;
-                self.show_export_modal = false;
-                self.export_modal_state = None;
-                if was_open {
-                    self.focus_manager.pop_trap();
-                }
+                self.close_export_modal();
                 ftui::Cmd::none()
             }
             CassMsg::ExportFieldChanged { field, value } => {
@@ -19396,28 +19548,55 @@ impl super::ftui_adapter::Model for CassApp {
                 ftui::Cmd::none()
             }
             CassMsg::ExportMarkdownExecuted => {
-                let Some(hit) = self.selected_hit().cloned() else {
+                let Some(export_hit) = self.export_hit_for_action().cloned() else {
                     self.status = "No active result to export.".to_string();
                     return ftui::Cmd::none();
+                };
+                let modal_task = if self.show_export_modal {
+                    let Some(state) = self.export_modal_state.as_mut() else {
+                        return ftui::Cmd::none();
+                    };
+                    if state.progress.is_busy() {
+                        return ftui::Cmd::none();
+                    }
+                    if state.encrypt {
+                        self.toast_manager
+                            .push(crate::ui::components::toast::Toast::warning(
+                                "Clear Encrypt before saving Markdown.",
+                            ));
+                        return ftui::Cmd::none();
+                    }
+                    state.progress = ExportProgress::Preparing;
+                    Some(self.begin_export_modal_task())
+                } else {
+                    None
                 };
                 let export_state = self
                     .export_modal_state
                     .clone()
-                    .unwrap_or_else(|| self.detail_export_state_for_hit(&hit));
+                    .unwrap_or_else(|| self.detail_export_state_for_hit(&export_hit));
                 let db_path = self.db_path.clone();
-                let export_hit = hit.clone();
                 let output_dir = export_state.output_dir.clone();
                 let output_filename =
-                    Self::markdown_filename_from_html(&export_state.filename_preview);
+                    Self::markdown_filename_from_html(export_state.suggested_html_filename());
                 let output_path = unique_filename(&output_dir, &output_filename);
                 let include_tools = export_state.include_tools;
+                let preview_title =
+                    (!export_state.withholds_title()).then_some(export_state.title_preview);
                 self.status = "Exporting markdown...".to_string();
-                ftui::Cmd::task(move || {
-                    export_session_markdown_task(&db_path, &export_hit, &output_path, include_tools)
+                ftui::Cmd::task(move || CassMsg::ExportTaskFinished {
+                    modal_task,
+                    result: export_session_markdown_task(
+                        &db_path,
+                        &export_hit,
+                        &output_path,
+                        include_tools,
+                        preview_title.as_deref(),
+                    ),
                 })
             }
             CassMsg::ExportExecuted => {
-                let Some(export_hit) = self.selected_hit().cloned() else {
+                let Some(export_hit) = self.export_hit_for_action().cloned() else {
                     self.status = "No active result to export.".to_string();
                     return ftui::Cmd::none();
                 };
@@ -19426,9 +19605,8 @@ impl super::ftui_adapter::Model for CassApp {
                         return ftui::Cmd::none();
                     }
                     state.progress = ExportProgress::Preparing;
-                    let output_dir = state.output_dir.clone();
-                    let output_filename = state.filename_preview.clone();
-                    let output_path = unique_filename(&output_dir, &output_filename);
+                    let output_path =
+                        unique_filename(&state.output_dir, state.suggested_html_filename());
                     let options = state.to_export_options();
                     let encrypt = options.encrypt;
                     let password = if encrypt {
@@ -19438,16 +19616,18 @@ impl super::ftui_adapter::Model for CassApp {
                     };
                     let show_timestamps = options.show_timestamps;
                     let include_tools = options.show_tool_calls;
-                    let title = options.title.unwrap_or_else(|| state.title_preview.clone());
+                    let title = options.title;
                     let agent_name = options
                         .agent_name
                         .unwrap_or_else(|| state.agent_name.clone());
                     let db_path = self.db_path.clone();
+                    let modal_task = Some(self.begin_export_modal_task());
                     self.status = "Exporting HTML...".to_string();
 
                     // Dispatch the export as a background task.
-                    return ftui::Cmd::task(move || {
-                        export_session_task(
+                    return ftui::Cmd::task(move || CassMsg::ExportTaskFinished {
+                        modal_task,
+                        result: export_session_task(
                             &db_path,
                             &export_hit,
                             &output_path,
@@ -19455,46 +19635,17 @@ impl super::ftui_adapter::Model for CassApp {
                             password.as_deref(),
                             show_timestamps,
                             include_tools,
-                            &title,
+                            title.as_deref(),
                             &agent_name,
-                        )
+                        ),
                     });
                 }
                 ftui::Cmd::none()
             }
-            CassMsg::ExportProgressUpdated(progress) => {
-                if let Some(ref mut state) = self.export_modal_state {
-                    state.progress = progress;
-                }
-                ftui::Cmd::none()
-            }
-            CassMsg::ExportCompleted {
-                output_path,
-                file_size: _,
-                encrypted: _,
-            } => {
-                let was_open = self.show_export_modal;
-                self.show_export_modal = false;
-                self.export_modal_state = None;
-                if was_open {
-                    self.focus_manager.pop_trap();
-                }
-                self.status = format!("Exported to {}", output_path.display());
-                self.toast_manager
-                    .push(crate::ui::components::toast::Toast::success(format!(
-                        "Exported to {}",
-                        output_path.display()
-                    )));
-                ftui::Cmd::none()
-            }
-            CassMsg::ExportFailed(err) => {
-                self.status = format!("Export failed: {err}");
-                self.toast_manager
-                    .push(crate::ui::components::toast::Toast::error(format!(
-                        "Export failed: {err}"
-                    )));
-                ftui::Cmd::none()
-            }
+            // Delivered before modal input routing.
+            CassMsg::ExportTaskFinished { .. } => ftui::Cmd::none(),
+            // Only the active form accepts this shortcut.
+            CassMsg::ExportPasswordVisibilityToggled => ftui::Cmd::none(),
 
             // -- Screenshot export --------------------------------------------
             CassMsg::ScreenshotRequested(format) => {
@@ -20088,6 +20239,7 @@ impl super::ftui_adapter::Model for CassApp {
                 let db_reader = self.db_reader.clone();
                 let known_workspaces = self.known_workspaces.clone();
                 let next_state_save_token = self.next_state_save_token;
+                let next_export_task = self.next_export_task;
                 let state_file_io_epoch = Arc::clone(&self.state_file_io_epoch);
                 let state_file_io_lock = Arc::clone(&self.state_file_io_lock);
                 state_file_io_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -20105,8 +20257,10 @@ impl super::ftui_adapter::Model for CassApp {
                     db_reader,
                     known_workspaces,
                     next_state_save_token,
+                    next_export_task,
                     state_file_io_epoch,
                     state_file_io_lock: state_file_io_lock_for_reset,
+                    launch_macro_recorder: self.launch_macro_recorder.take(),
                     ..CassApp::default()
                 };
                 *self = reset;
@@ -20300,8 +20454,15 @@ impl super::ftui_adapter::Model for CassApp {
                 if let Some(ref mut playback) = self.macro_playback {
                     let events = playback.advance(dt);
                     for event in events {
-                        let msg = CassMsg::from(event);
-                        cmds.push(ftui::Cmd::msg(msg));
+                        // Queued replay messages do not own the live raw-event slot.
+                        let msg = CassMsg::decode_terminal_event(event);
+                        if !matches!(
+                            msg,
+                            CassMsg::MacroRecordingToggled
+                                | CassMsg::ExportPasswordVisibilityToggled
+                        ) {
+                            cmds.push(ftui::Cmd::msg(msg));
+                        }
                     }
                     if playback.is_done() {
                         self.macro_playback = None;
@@ -21449,9 +21610,7 @@ impl super::ftui_adapter::Model for CassApp {
                     return ftui::Cmd::none();
                 }
                 if self.show_export_modal {
-                    self.show_export_modal = false;
-                    self.export_modal_state = None;
-                    self.focus_manager.pop_trap();
+                    self.close_export_modal();
                     return ftui::Cmd::none();
                 }
                 if self.show_bulk_modal {
@@ -23141,82 +23300,26 @@ fn tui_prefers_direct_followup_file(hit: &SearchHit) -> bool {
 fn load_local_export_raw_messages(
     session_path: &std::path::Path,
 ) -> Result<(Vec<serde_json::Value>, Option<String>, Option<i64>), String> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader};
-
     if !session_path.exists() {
         return Err(format!("Session not found: {}", session_path.display()));
     }
 
     if crate::detect_opencode_session(session_path) {
-        return crate::load_opencode_session_for_export(session_path)
+        // The TUI export is the full transcript, never the messages-only view.
+        return crate::load_opencode_session_for_export(session_path, false)
             .map(|(title, start, _end, msgs)| (msgs, title, start))
             .map_err(|err| format!("Failed to parse OpenCode session: {err}"));
     }
 
-    let file = File::open(session_path).map_err(|err| format!("Cannot open session: {err}"))?;
-    let reader = BufReader::new(file);
-    let mut messages = Vec::new();
-    let mut session_start = None;
-    // GH #427: apply the indexer's per-line policy. A record that fails to
-    // decode is skipped (and logged) rather than aborting the export; only a
-    // file with no decodable record at all is rejected, so the indexed
-    // fallback still engages for genuinely non-JSONL paths.
-    let mut skipped: usize = 0;
-    let mut first_parse_error: Option<String> = None;
-
-    for (line_index, line_result) in reader.lines().enumerate() {
-        let line = line_result.map_err(|err| {
-            format!(
-                "Failed to read session: {err}. The session file may be truncated or contain invalid UTF-8."
-            )
-        })?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(message) => message,
-            Err(err) => {
-                let line_number = line_index + 1;
-                tracing::warn!(
-                    source_path = %session_path.display(),
-                    line_no = line_number,
-                    error = %err,
-                    "session JSONL line failed to parse; skipping (GH #427)"
-                );
-                skipped += 1;
-                if first_parse_error.is_none() {
-                    first_parse_error = Some(format!(
-                        "Failed to parse session JSONL at line {line_number}: {err}"
-                    ));
-                }
-                continue;
+    let (messages, session_start, _, skipped) =
+        crate::parse_followup_jsonl_messages_tolerant(session_path).map_err(|error| {
+            if let Some(hint) = error.hint {
+                format!("{} ({hint})", error.message)
+            } else {
+                error.message
             }
-        };
-        if let Some(ts) = crate::extract_message_timestamp(&message)
-            && session_start.is_none_or(|start| ts < start)
-        {
-            session_start = Some(ts);
-        }
-        messages.push(message);
-    }
-
-    if messages.is_empty()
-        && let Some(first) = first_parse_error
-    {
-        return Err(format!(
-            "{first} (none of the {skipped} non-empty line(s) decoded as JSON)"
-        ));
-    }
-    if skipped > 0 {
-        tracing::warn!(
-            source_path = %session_path.display(),
-            skipped,
-            decoded = messages.len(),
-            "export skipped malformed JSONL record(s); rendered the rest (GH #427)"
-        );
-    }
-
+        })?;
+    crate::trace_skipped_jsonl_lines(session_path, &skipped);
     Ok((messages, None, session_start))
 }
 
@@ -23250,7 +23353,7 @@ mod gh427_tui_export_loader_tests {
 
         let err = load_local_export_raw_messages(&path).unwrap_err();
         assert!(err.contains("at line 1"), "{err}");
-        assert!(err.contains("none of the 1"), "{err}");
+        assert!(err.contains("None of the 1 non-empty line(s)"), "{err}");
     }
 }
 
@@ -23265,8 +23368,8 @@ fn load_indexed_export_view(
         return Ok(None);
     }
 
-    let storage =
-        FrankenStorage::open(db_path).map_err(|err| format!("Failed to open database: {err}"))?;
+    let storage = FrankenStorage::open_readonly(db_path)
+        .map_err(|err| format!("Failed to open database: {err}"))?;
     load_conversation_for_hit(&storage, hit).map_err(|err| format!("Failed to load session: {err}"))
 }
 
@@ -23282,9 +23385,9 @@ fn export_session_task(
     password: Option<&str>,
     show_timestamps: bool,
     include_tools: bool,
-    title: &str,
+    title: Option<&str>,
     agent_name: &str,
-) -> CassMsg {
+) -> Result<PathBuf, String> {
     use crate::html_export::{
         ExportOptions as HtmlExportOptions, HtmlExporter, Message as HtmlMessage, TemplateMetadata,
     };
@@ -23292,51 +23395,63 @@ fn export_session_task(
     let session_path = std::path::Path::new(&hit.source_path);
     let allow_direct_file = hit_is_local_source(hit);
     let prefer_direct_file = tui_prefers_direct_followup_file(hit);
+    // A verified preview can withhold a tool-derived title even when a newer
+    // local file no longer carries the message that originally supplied it.
+    let title_withheld = title.is_none();
+    let title = title.unwrap_or_default();
 
-    let convert_raw = |raw: &mut [serde_json::Value], pi_family_export| {
-        for message in raw.iter_mut() {
-            let explicit_role = message
-                .get("role")
-                .or_else(|| message.get("message").and_then(|inner| inner.get("role")))
-                .or_else(|| message.get("payload").and_then(|inner| inner.get("role")))
-                .and_then(serde_json::Value::as_str);
-            if explicit_role.is_some() {
-                let role = crate::extract_role(message);
-                let normalized = match role.as_str() {
-                    "user" | "assistant" | "system" | "tool" | "unknown" => continue,
-                    "agent" => "assistant",
-                    "function" => "tool",
-                    _ => "unknown",
-                };
-                // The TUI already retained canonical custom-role messages.
-                // Keep those as unknown without admitting bookkeeping types.
-                message["role"] = serde_json::json!(normalized);
-            }
-        }
-        crate::export::ExportPrivacy::new(false).redact_messages(raw);
-        crate::export::html_messages_from_raw(
-            raw.iter().enumerate(),
-            include_tools,
-            false,
-            pi_family_export,
-        )
-    };
+    let convert_raw =
+        |raw: &mut [serde_json::Value], archived: Option<&[crate::model::types::Message]>| {
+            let mut privacy = crate::export::ExportPrivacy::new(false);
+            let selected = crate::export::select_export_records(raw, archived, Default::default())
+                .map(|(index, message)| {
+                    let explicit_role = message
+                        .get("role")
+                        .or_else(|| message.get("message").and_then(|inner| inner.get("role")))
+                        .or_else(|| message.get("payload").and_then(|inner| inner.get("role")))
+                        .and_then(serde_json::Value::as_str);
+                    if explicit_role.is_some() {
+                        let role = crate::extract_role(message);
+                        let normalized = match role.as_str() {
+                            "user" | "assistant" | "system" | "tool" | "unknown" => None,
+                            "agent" => Some("assistant"),
+                            "function" => Some("tool"),
+                            _ => Some("unknown"),
+                        };
+                        // The TUI already retained canonical custom-role messages.
+                        // Keep those as unknown without admitting bookkeeping types.
+                        if let Some(normalized) = normalized {
+                            message["role"] = serde_json::json!(normalized);
+                        }
+                    }
+                    privacy.redact_message(message);
+                    (index, &*message)
+                });
+            crate::export::html_messages_from_raw(selected, include_tools)
+        };
 
     let html_messages_from_view = |view: crate::ui::data::ConversationView| {
-        let mut raw = crate::conversation_view_to_html_raw_messages(&view);
-        let mut messages = convert_raw(
-            &mut raw,
-            matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp"),
-        );
+        let mut raw = crate::conversation_view_to_rendered_raw_messages(&view, include_tools);
+        let filename_hidden = title_withheld
+            || (!crate::export::is_skill_injection(title)
+                && crate::export::title_is_skill_injection(title, &view.messages))
+            || (!include_tools
+                && crate::export::archived_title_has_hidden_pi_tools(title, &view, &raw));
+        let mut messages = convert_raw(&mut raw, Some(&view.messages));
         // A source record can expand into several correlated tool messages.
         // Retain its canonical index and author on every expanded message.
         for message in &mut messages {
             if let Some(archived) = message.index.and_then(|i| view.messages.get(i)) {
                 message.index = Some(archived.idx.max(0) as usize);
-                message.author.clone_from(&archived.author);
+                // A replacement system message must not inherit the hidden author.
+                if message.role != "system"
+                    || archived.role != crate::model::types::MessageRole::User
+                {
+                    message.author.clone_from(&archived.author);
+                }
             }
         }
-        messages
+        (messages, filename_hidden)
     };
 
     let indexed_view = if !prefer_direct_file {
@@ -23346,7 +23461,7 @@ fn export_session_task(
                 if allow_direct_file && session_path.exists() {
                     None
                 } else {
-                    return CassMsg::ExportFailed(err);
+                    return Err(err);
                 }
             }
         }
@@ -23354,15 +23469,22 @@ fn export_session_task(
         None
     };
 
-    let mut messages: Vec<HtmlMessage> = if let Some(view) = indexed_view {
+    let (mut messages, filename_hidden): (Vec<HtmlMessage>, bool) = if let Some(view) = indexed_view
+    {
         html_messages_from_view(view)
     } else if allow_direct_file && session_path.exists() {
         match load_local_export_raw_messages(session_path) {
             Ok((mut raw_messages, _, _)) => {
-                let mut messages = convert_raw(
-                    &mut raw_messages,
-                    matches!(hit.agent.as_str(), "pi_agent" | "omp"),
-                );
+                let filename_hidden = title_withheld
+                    || (!crate::export::is_skill_injection(title)
+                        && crate::export::raw_title_is_skill_injection(title, &raw_messages))
+                    || (!include_tools
+                        && crate::export::raw_title_has_hidden_pi_tools(
+                            title,
+                            &hit.agent,
+                            &raw_messages,
+                        ));
+                let mut messages = convert_raw(&mut raw_messages, None);
                 for message in &mut messages {
                     message.author = message
                         .index
@@ -23371,24 +23493,22 @@ fn export_session_task(
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string);
                 }
-                messages
+                (messages, filename_hidden)
             }
             Err(local_err) => match load_indexed_export_view(db_path, hit) {
                 Ok(Some(view)) => html_messages_from_view(view),
-                Ok(None) => return CassMsg::ExportFailed(local_err),
+                Ok(None) => return Err(local_err),
                 Err(index_err) => {
-                    return CassMsg::ExportFailed(format!(
-                        "{local_err}; indexed fallback failed: {index_err}"
-                    ));
+                    return Err(format!("{local_err}; indexed fallback failed: {index_err}"));
                 }
             },
         }
     } else {
-        return CassMsg::ExportFailed(format!("Session not found: {}", hit.source_path));
+        return Err(format!("Session not found: {}", hit.source_path));
     };
 
     if messages.is_empty() {
-        return CassMsg::ExportFailed("No messages found in session".to_string());
+        return Err("No messages found in session".to_string());
     }
 
     let mut privacy = crate::export::ExportPrivacy::new(false);
@@ -23396,7 +23516,15 @@ fn export_session_task(
         privacy.redact_text(&mut message.content);
         privacy.redact_optional_text(&mut message.author);
     }
-    let mut title = Some(title.to_string());
+    let mut title = if filename_hidden || crate::export::is_skill_injection(title) {
+        messages
+            .iter()
+            .find(|message| message.role == "user" && !message.content.trim().is_empty())
+            .and_then(|message| message.content.lines().next())
+            .map(|line| crate::smart_truncate(line, 80))
+    } else {
+        Some(title.to_string())
+    };
     privacy.redact_optional_text(&mut title);
     let title = title.as_deref().unwrap_or("Conversation Export");
     let mut agent_name = Some(agent_name.to_string());
@@ -23430,19 +23558,16 @@ fn export_session_task(
     };
 
     let groups = crate::group_messages_for_export(messages);
-    let html = match exporter.export_messages(title, &groups, metadata, password) {
-        Ok(h) => h,
-        Err(e) => return CassMsg::ExportFailed(format!("HTML generation failed: {e}")),
-    };
+    let html = exporter
+        .export_messages(title, &groups, metadata, password)
+        .map_err(|e| format!("HTML generation failed: {e}"))?;
 
-    match write_export_bytes_no_overwrite(output_path, html.as_bytes()) {
-        Ok(final_path) => CassMsg::ExportCompleted {
-            output_path: final_path,
-            file_size: html.len(),
-            encrypted: encrypt,
-        },
-        Err(err) => CassMsg::ExportFailed(err),
-    }
+    let safe_output = (encrypt || filename_hidden)
+        .then(|| output_path.with_file_name(crate::export::SAFE_HTML_EXPORT_FILENAME));
+    write_export_bytes_no_overwrite(
+        safe_output.as_deref().unwrap_or(output_path),
+        html.as_bytes(),
+    )
 }
 
 /// Background task: export a session to Markdown.
@@ -23454,29 +23579,75 @@ fn export_session_markdown_task(
     hit: &SearchHit,
     output_path: &std::path::Path,
     include_tools: bool,
-) -> CassMsg {
+    preview_title: Option<&str>,
+) -> Result<PathBuf, String> {
     let session_path = std::path::Path::new(&hit.source_path);
     let allow_direct_file = hit_is_local_source(hit);
     let prefer_direct_file = tui_prefers_direct_followup_file(hit);
-
+    let title_withheld = preview_title.is_none();
+    let preview_title = preview_title.unwrap_or_default();
+    // When tools are excluded, only the verified Pi-family preview can
+    // supply an indexed fallback title. The hit itself may be out of date.
+    let fallback_title = if !include_tools && matches!(hit.agent.as_str(), "pi_agent" | "omp") {
+        preview_title
+    } else {
+        &hit.title
+    }
+    .trim();
+    let fallback_title = (!fallback_title.is_empty()).then_some(fallback_title);
+    let load_local = || {
+        load_local_export_raw_messages(session_path).map(|(messages, title, start)| {
+            let title_hidden = |title: &str| {
+                crate::export::raw_title_is_skill_injection(title, &messages)
+                    || (!include_tools
+                        && crate::export::raw_title_has_hidden_pi_tools(
+                            title, &hit.agent, &messages,
+                        ))
+            };
+            let filename_hidden =
+                title_withheld || (!preview_title.is_empty() && title_hidden(preview_title));
+            let title = title
+                .or_else(|| fallback_title.map(str::to_string))
+                .filter(|title| !title_withheld && !title_hidden(title));
+            (messages, title, start, filename_hidden, None)
+        })
+    };
     let indexed_markdown_view = |view: crate::ui::data::ConversationView| {
+        let messages = if include_tools {
+            crate::conversation_view_to_raw_messages(&view)
+        } else {
+            crate::conversation_view_to_rendered_raw_messages(&view, false)
+        };
+        let title_hidden = |title: &str| {
+            crate::export::title_is_skill_injection(title, &view.messages)
+                || (!include_tools
+                    && crate::export::archived_title_has_hidden_pi_tools(title, &view, &messages))
+        };
+        let filename_hidden = title_withheld || title_hidden(preview_title);
+        let title = view
+            .convo
+            .title
+            .as_deref()
+            .or(fallback_title)
+            .filter(|title| !title_withheld && !title_hidden(title))
+            .map(str::to_string);
         (
-            crate::conversation_view_to_raw_messages(&view),
-            view.convo.title.clone(),
+            messages,
+            title,
             view.convo.started_at,
+            filename_hidden,
+            Some(view.messages),
         )
     };
 
-    let (mut messages, mut session_title, session_start) = if prefer_direct_file {
-        match load_local_export_raw_messages(session_path) {
+    let loaded = if prefer_direct_file {
+        match load_local() {
             Ok(loaded) => loaded,
             Err(local_err) => match load_indexed_export_view(db_path, hit) {
                 Ok(Some(view)) => indexed_markdown_view(view),
-                Ok(None) => return CassMsg::ExportFailed(local_err),
+                Ok(None) => return Err(local_err),
                 Err(index_err) => {
-                    return CassMsg::ExportFailed(format!(
-                        "{local_err}; indexed fallback failed: {index_err}"
-                    ));
+                    return Err(format!("{local_err}; indexed fallback failed: {index_err}"));
                 }
             },
         }
@@ -23485,58 +23656,53 @@ fn export_session_markdown_task(
             Ok(Some(view)) => indexed_markdown_view(view),
             Ok(None) => {
                 if allow_direct_file && session_path.exists() {
-                    match load_local_export_raw_messages(session_path) {
-                        Ok(loaded) => loaded,
-                        Err(err) => return CassMsg::ExportFailed(err),
-                    }
+                    load_local()?
                 } else {
-                    return CassMsg::ExportFailed(format!(
-                        "Session not found in index: {}",
-                        hit.source_path
-                    ));
+                    return Err(format!("Session not found in index: {}", hit.source_path));
                 }
             }
             Err(err) => {
                 if allow_direct_file && session_path.exists() {
-                    match load_local_export_raw_messages(session_path) {
-                        Ok(loaded) => loaded,
-                        Err(fallback_err) => {
-                            return CassMsg::ExportFailed(format!(
-                                "{fallback_err}; indexed fallback failed: {err}"
-                            ));
-                        }
-                    }
+                    load_local().map_err(|fallback_err| {
+                        format!("{fallback_err}; indexed fallback failed: {err}")
+                    })?
                 } else {
-                    return CassMsg::ExportFailed(err);
+                    return Err(err);
                 }
             }
         }
     } else if allow_direct_file && session_path.exists() {
-        match load_local_export_raw_messages(session_path) {
-            Ok(loaded) => loaded,
-            Err(err) => return CassMsg::ExportFailed(err),
-        }
+        load_local()?
     } else {
-        return CassMsg::ExportFailed(format!("Session not found: {}", hit.source_path));
+        return Err(format!("Session not found: {}", hit.source_path));
     };
 
-    if session_title.is_none() && !hit.title.trim().is_empty() {
-        session_title = Some(hit.title.trim().to_string());
+    let (mut raw_messages, mut session_title, session_start, filename_hidden, archived) = loaded;
+    let mut messages: Vec<_> = crate::export::select_export_records(
+        &mut raw_messages,
+        archived.as_deref(),
+        Default::default(),
+    )
+    .map(|(_, record)| std::mem::take(record))
+    .collect();
+    if session_title
+        .as_deref()
+        .is_some_and(crate::export::is_skill_injection)
+    {
+        session_title = None;
     }
-
     let mut privacy = crate::export::ExportPrivacy::new(false);
     privacy.redact_messages(&mut messages);
     privacy.redact_optional_text(&mut session_title);
 
-    messages.retain(|message| !crate::export::message_is_skill_injection(message));
     if messages.is_empty() {
-        return CassMsg::ExportFailed("No messages found in session".to_string());
+        return Err("No messages found in session".to_string());
     }
 
     if session_title.is_none() {
         for message in &messages {
             if crate::extract_role(message) == "user" {
-                let content = crate::extract_text_content(message);
+                let content = crate::export_rendered_text(message, include_tools);
                 if !content.trim().is_empty() {
                     let first_line = content.lines().next().unwrap_or("Untitled Session");
                     session_title = Some(crate::smart_truncate(first_line, 80));
@@ -23548,14 +23714,12 @@ fn export_session_markdown_task(
 
     let markdown =
         crate::format_as_markdown(&messages, &session_title, session_start, include_tools);
-    match write_export_bytes_no_overwrite(output_path, markdown.as_bytes()) {
-        Ok(final_path) => CassMsg::ExportCompleted {
-            output_path: final_path,
-            file_size: markdown.len(),
-            encrypted: false,
-        },
-        Err(err) => CassMsg::ExportFailed(err),
-    }
+    let safe_output = filename_hidden
+        .then(|| output_path.with_file_name(crate::export::SAFE_MARKDOWN_EXPORT_FILENAME));
+    write_export_bytes_no_overwrite(
+        safe_output.as_deref().unwrap_or(output_path),
+        markdown.as_bytes(),
+    )
 }
 
 /// Configuration for inline TUI mode.
@@ -23835,6 +23999,10 @@ pub fn run_tui_ftui(
         );
         model.macro_playback = Some(MacroPlayback::new(macro_data));
     }
+    if macro_config.record_path.is_some() {
+        // The runtime's raw recorder runs before the export form can filter password input.
+        model.launch_macro_recorder = Some(MacroRecorder::new("cass-session"));
+    }
 
     // Unix: native ftui-tty backend. Non-Unix (Windows): crossterm-compat —
     // ftui_tty::TtyBackend is "Unix-first; Windows deferred", and on non-Unix
@@ -23843,37 +24011,19 @@ pub fn run_tui_ftui(
     // ftui-demo-showcase split.
     let result = {
         #[cfg(unix)]
-        {
-            let mut program = ftui::Program::with_native_backend(model, config)
-                .map_err(|e| anyhow::anyhow!("ftui program creation error: {e}"))?;
-            if macro_config.record_path.is_some() {
-                program.start_recording("cass-session");
-            }
-            let run_result = program.run();
-            if let Some(ref record_path) = macro_config.record_path
-                && let Some(recorded) = program.stop_recording()
-            {
-                macro_file::save_macro(record_path, &recorded, false)?;
-                eprintln!("Macro saved to: {}", record_path.display());
-            }
-            run_result
-        }
+        let program = ftui::Program::with_native_backend(model, config);
         #[cfg(not(unix))]
+        let program = ftui::Program::with_config(model, config);
+        let mut program =
+            program.map_err(|e| anyhow::anyhow!("ftui program creation error: {e}"))?;
+        let run_result = program.run();
+        if let Some(ref record_path) = macro_config.record_path
+            && let Some(recorder) = program.model_mut().launch_macro_recorder.take()
         {
-            let mut program = ftui::Program::with_config(model, config)
-                .map_err(|e| anyhow::anyhow!("ftui program creation error: {e}"))?;
-            if macro_config.record_path.is_some() {
-                program.start_recording("cass-session");
-            }
-            let run_result = program.run();
-            if let Some(ref record_path) = macro_config.record_path
-                && let Some(recorded) = program.stop_recording()
-            {
-                macro_file::save_macro(record_path, &recorded, false)?;
-                eprintln!("Macro saved to: {}", record_path.display());
-            }
-            run_result
+            macro_file::save_macro(record_path, &recorder.finish(), false)?;
+            eprintln!("Macro saved to: {}", record_path.display());
         }
+        run_result
     };
 
     if let Some(recorder) = latency_trace {
@@ -24747,30 +24897,451 @@ mod tests {
     #[test]
     fn export_modal_enter_exports_when_default_focus_is_valid() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let mut app = app_with_hits(1);
-        app.show_export_modal = true;
+        for from_detail in [false, true] {
+            let mut app = app_with_hits(1);
+            if from_detail {
+                let _ = app.update(CassMsg::DetailOpened);
+                assert!(app.show_detail_modal);
+            }
+            let _ = app.update(CassMsg::ExportModalOpened);
+            app.export_modal_state = Some(ExportModalState {
+                output_dir: tmp.path().to_path_buf(),
+                output_dir_buffer: tmp.path().display().to_string(),
+                filename_preview: "session.html".to_string(),
+                focused: ExportField::OutputDir,
+                ..Default::default()
+            });
+
+            let cmd = app.update(CassMsg::DetailOpened);
+
+            assert!(
+                matches!(cmd, ftui::Cmd::Task(..)),
+                "Enter should execute export from the default focused field when valid"
+            );
+            assert_eq!(app.status, "Exporting HTML...");
+            assert!(matches!(
+                app.export_modal_state
+                    .as_ref()
+                    .expect("export modal state")
+                    .progress,
+                ExportProgress::Preparing
+            ));
+            let _ = app.update(CassMsg::ExportTaskFinished {
+                modal_task: app.export_modal_task,
+                result: Err("cannot write output".to_string()),
+            });
+            assert!(app.export_modal_state.as_ref().unwrap().can_export());
+
+            let _ = app.update(CassMsg::QuitRequested);
+            assert!(!app.show_export_modal);
+            assert!(app.export_modal_state.is_none());
+            assert_eq!(app.show_detail_modal, from_detail);
+        }
+    }
+
+    #[test]
+    fn nd6pc_export_modal_ignores_late_results_from_other_writes() -> anyhow::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("cass-overlapping-exports-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let earlier = root.path().join("earlier.jsonl");
+        let missing = root.path().join("missing.jsonl");
+        let current = root.path().join("current.jsonl");
+        std::fs::write(&earlier, r#"{"role":"user","content":"earlier export"}"#)?;
+        std::fs::write(&current, r#"{"role":"user","content":"current export"}"#)?;
+
+        let mut app = app_with_hits(3);
+        app.db_path = root.path().join("absent.db");
+        app.panes[0].hits = [&earlier, &missing, &current]
+            .into_iter()
+            .map(|path| make_exact_hit(&path.display().to_string(), "local", 1, "fixture"))
+            .collect();
+
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let state = app.export_modal_state.as_mut().unwrap();
+        state.output_dir = root.path().to_path_buf();
+        state.filename_preview = "earlier.html".to_string();
+        let ftui::Cmd::Task(_, earlier_write) = app.update(CassMsg::ExportExecuted) else {
+            anyhow::bail!("earlier export did not dispatch");
+        };
+        let _ = app.update(CassMsg::QuitRequested);
+
+        app.panes[0].selected = 1;
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let state = app.export_modal_state.as_mut().unwrap();
+        state.output_dir = root.path().to_path_buf();
+        let ftui::Cmd::Task(_, failed_write) = app.update(CassMsg::ExportExecuted) else {
+            anyhow::bail!("missing source export did not dispatch");
+        };
+        let _ = app.update(CassMsg::QuitRequested);
+
+        app.panes[0].selected = 0;
+        // Keep the quick export in the fixture directory.
         app.export_modal_state = Some(ExportModalState {
-            output_dir: tmp.path().to_path_buf(),
-            output_dir_buffer: tmp.path().display().to_string(),
-            filename_preview: "session.html".to_string(),
-            focused: ExportField::OutputDir,
+            output_dir: root.path().to_path_buf(),
+            filename_preview: "quick.html".to_string(),
             ..Default::default()
         });
+        let ftui::Cmd::Task(_, quick_write) = app.update(CassMsg::ExportMarkdownExecuted) else {
+            anyhow::bail!("quick export did not dispatch");
+        };
 
-        let cmd = app.update(CassMsg::DetailOpened);
-
-        assert!(
-            matches!(cmd, ftui::Cmd::Task(..)),
-            "Enter should execute export from the default focused field when valid"
-        );
-        assert_eq!(app.status, "Exporting HTML...");
+        app.panes[0].selected = 2;
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let state = app.export_modal_state.as_mut().unwrap();
+        state.output_dir = root.path().to_path_buf();
+        state.filename_preview = "current.html".to_string();
+        let ftui::Cmd::Task(_, current_write) = app.update(CassMsg::ExportMarkdownExecuted) else {
+            anyhow::bail!("current export did not dispatch");
+        };
         assert!(matches!(
-            app.export_modal_state
-                .as_ref()
-                .expect("export modal state")
-                .progress,
-            ExportProgress::Preparing
+            app.update(CassMsg::ExportMarkdownExecuted),
+            ftui::Cmd::None
         ));
+        assert!(matches!(
+            app.update(CassMsg::ExportExecuted),
+            ftui::Cmd::None
+        ));
+
+        let earlier_result = earlier_write();
+        let failure = failed_write();
+        let quick_result = quick_write();
+        assert!(matches!(
+            earlier_result,
+            CassMsg::ExportTaskFinished { result: Ok(_), .. }
+        ));
+        assert!(matches!(
+            failure,
+            CassMsg::ExportTaskFinished { result: Err(_), .. }
+        ));
+        assert!(matches!(
+            quick_result,
+            CassMsg::ExportTaskFinished {
+                modal_task: None,
+                result: Ok(_),
+            }
+        ));
+        for result in [earlier_result, failure, quick_result] {
+            let _ = app.update(result);
+            assert!(app.show_export_modal);
+            assert!(app.export_modal_state.as_ref().unwrap().progress.is_busy());
+            assert_eq!(app.status, "Exporting markdown...");
+        }
+        assert!(
+            std::fs::read_to_string(root.path().join("earlier.html"))?.contains("earlier export")
+        );
+        assert!(std::fs::read_to_string(root.path().join("quick.md"))?.contains("earlier export"));
+
+        let result = current_write();
+        assert!(matches!(
+            result,
+            CassMsg::ExportTaskFinished { result: Ok(_), .. }
+        ));
+        let _ = app.update(result);
+        assert!(!app.show_export_modal);
+        assert!(app.export_modal_task.is_none());
+        let markdown = std::fs::read_to_string(root.path().join("current.md"))?;
+        assert!(markdown.contains("current export"));
+        assert!(!markdown.contains("earlier export"));
+        Ok(())
+    }
+
+    #[test]
+    fn nd6pc_export_results_cross_source_and_saved_view_overlays() -> anyhow::Result<()> {
+        use crate::ui::components::toast::ToastType;
+
+        let root = tempfile::Builder::new()
+            .prefix("cass-covered-export-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let session = root.path().join("session.jsonl");
+        let input = r#"{"role":"user","content":"export under a covering overlay"}"#;
+        std::fs::write(&session, input)?;
+        for (name, open_overlay, focus, rename) in [
+            (
+                "source",
+                CassMsg::SourceFilterMenuToggled,
+                focus_ids::SOURCE_FILTER_MENU,
+                false,
+            ),
+            (
+                "saved",
+                CassMsg::SavedViewsOpened,
+                focus_ids::SAVED_VIEWS_MODAL,
+                false,
+            ),
+            (
+                "rename",
+                CassMsg::SavedViewsOpened,
+                focus_ids::SAVED_VIEWS_MODAL,
+                true,
+            ),
+        ] {
+            let mut app = app_with_hits(1);
+            app.db_path = root.path().join("absent.db");
+            app.panes[0].hits[0] =
+                make_exact_hit(&session.display().to_string(), "local", 1, "fixture");
+            if rename {
+                let _ = app.update(CassMsg::ViewSaved(1));
+            }
+            // Give the quick export an isolated output directory.
+            app.export_modal_state = Some(ExportModalState {
+                output_dir: root.path().to_path_buf(),
+                filename_preview: format!("quick-{name}.html"),
+                ..Default::default()
+            });
+            let ftui::Cmd::Task(_, quick) = app.update(CassMsg::ExportMarkdownExecuted) else {
+                anyhow::bail!("quick export did not dispatch");
+            };
+
+            let _ = app.update(CassMsg::ExportModalOpened);
+            let state = app.export_modal_state.as_mut().unwrap();
+            // Use a real file as the output directory to force a write error.
+            state.output_dir = if rename {
+                session.clone()
+            } else {
+                root.path().to_path_buf()
+            };
+            state.filename_preview = format!("form-{name}.html");
+            let ftui::Cmd::Task(_, form) = app.update(CassMsg::ExportExecuted) else {
+                anyhow::bail!("form export did not dispatch");
+            };
+            let _ = app.update(open_overlay);
+            assert!(app.focus_manager.is_focused(focus));
+            if rename {
+                let _ = app.update(CassMsg::SavedViewRenameStarted);
+                assert!(app.saved_view_rename_mode);
+                let _ = app.update(CassMsg::QueryChanged(" draft".to_string()));
+                assert!(app.saved_view_rename_buffer.ends_with(" draft"));
+            }
+            let status = app.status.clone();
+            let rename_buffer = app.saved_view_rename_buffer.clone();
+
+            let _ = app.update(quick());
+            assert!(
+                std::fs::read_to_string(root.path().join(format!("quick-{name}.md")))?
+                    .contains("export under a covering overlay")
+            );
+            assert!(app.export_modal_state.as_ref().unwrap().progress.is_busy());
+            assert!(
+                app.toast_manager
+                    .visible()
+                    .any(|toast| toast.toast_type == ToastType::Success
+                        && toast.message.contains(&format!("quick-{name}.md")))
+            );
+
+            let _ = app.update(form());
+            assert!(app.show_export_modal);
+            assert!(app.export_modal_task.is_none());
+            assert!(app.focus_manager.is_focused(focus));
+            assert_eq!(app.status, status);
+            assert_eq!(app.saved_view_rename_buffer, rename_buffer);
+            let state = app.export_modal_state.as_ref().unwrap();
+            if rename {
+                assert!(app.saved_view_rename_mode);
+                assert!(matches!(state.progress, ExportProgress::Error(_)));
+                assert!(state.can_export());
+                assert!(
+                    app.toast_manager
+                        .visible()
+                        .any(|toast| toast.toast_type == ToastType::Error)
+                );
+                let _ = app.update(CassMsg::QuitRequested);
+                assert!(!app.saved_view_rename_mode);
+            } else {
+                let path = root.path().join(format!("form-{name}.html"));
+                assert!(matches!(&state.progress, ExportProgress::Complete(p) if p == &path));
+                assert!(std::fs::read_to_string(path)?.contains("export under a covering overlay"));
+            }
+
+            if let ftui::Cmd::Msg(close) = app.update(CassMsg::QuitRequested) {
+                let _ = app.update(close);
+            }
+            assert!(app.show_export_modal);
+            assert!(app.focus_manager.is_focused(focus_ids::EXPORT_MODAL));
+            let _ = app.update(CassMsg::QuitRequested);
+            assert!(!app.show_export_modal);
+            assert!(app.focus_manager.is_focused(focus_ids::RESULTS_LIST));
+        }
+        assert_eq!(std::fs::read_to_string(session)?, input);
+        Ok(())
+    }
+
+    #[test]
+    fn nd6pc_export_refuses_to_initialize_an_unrelated_database() -> anyhow::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("cass-readonly-export-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let db_path = root.path().join("unrelated.db");
+        let conn = crate::franken_sync::Connection::open(db_path.to_string_lossy().into_owned())?;
+        conn.execute("CREATE TABLE sentinel (value TEXT)")?;
+        conn.execute("INSERT INTO sentinel (value) VALUES ('retain me')")?;
+        drop(conn);
+        let before = std::fs::read(&db_path)?;
+        let hit = make_exact_hit(
+            &root.path().join("absent.jsonl").display().to_string(),
+            "local",
+            1,
+            "fixture",
+        );
+        let html_path = root.path().join("out.html");
+        let md_path = root.path().join("out.md");
+        assert!(
+            export_session_task(
+                &db_path,
+                &hit,
+                &html_path,
+                false,
+                None,
+                true,
+                true,
+                Some("Untitled Session"),
+                "Codex",
+            )
+            .is_err()
+        );
+        assert!(export_session_markdown_task(&db_path, &hit, &md_path, true, Some("")).is_err());
+        assert_eq!(std::fs::read(db_path)?, before);
+        assert!(!html_path.exists() && !md_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn nd6pc_export_modal_validates_preview_and_keeps_the_opened_session() -> anyhow::Result<()> {
+        use crate::franken_sync::SqliteValue;
+
+        let root = tempfile::Builder::new()
+            .prefix("cass-pinned-export-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let first_path = root.path().join("first.jsonl");
+        let second_path = root.path().join("second.jsonl");
+        let db_path = root.path().join("archive.db");
+        let private = "PINNED_PRIVATE_TITLE";
+        let first_prompt = "PINNED_ORDINARY_PROMPT café 界";
+        let second_prompt = "OTHER_RESULT_FROM_REFRESH";
+        let private_envelope = serde_json::json!({
+            "metadata": {"source":"Base directory for this skill: /synthetic/pinned"}
+        })
+        .to_string();
+
+        let storage = FrankenStorage::open(&db_path)?;
+        let conn = storage.raw();
+        conn.execute("INSERT INTO agents (id, slug, name, kind, created_at, updated_at) VALUES (1, 'codex', 'Codex', 'local', 0, 0)")?;
+        for (id, path, title) in [(1, &first_path, private), (2, &second_path, second_prompt)] {
+            conn.execute_with_params(
+                "INSERT INTO conversations (id, agent_id, title, source_path, source_id, approx_tokens) VALUES (?1, 1, ?2, ?3, 'local', 10)",
+                &[
+                    SqliteValue::Integer(id),
+                    SqliteValue::Text(title.into()),
+                    SqliteValue::Text(path.display().to_string().into()),
+                ],
+            )?;
+        }
+        for (id, idx, content, extra) in [
+            (1, 0, private, private_envelope.as_str()),
+            (1, 1, first_prompt, "null"),
+            (2, 0, second_prompt, "null"),
+        ] {
+            conn.execute_with_params(
+                "INSERT INTO messages (conversation_id, idx, role, content, extra_json) VALUES (?1, ?2, 'user', ?3, ?4)",
+                &[
+                    SqliteValue::Integer(id),
+                    SqliteValue::Integer(idx),
+                    SqliteValue::Text(content.into()),
+                    SqliteValue::Text(extra.into()),
+                ],
+            )?;
+        }
+        drop(storage);
+        let mut first = make_exact_hit(&first_path.display().to_string(), "local", 1, private);
+        first.conversation_id = Some(1);
+        first.title = private.to_string();
+        let mut second = make_exact_hit(
+            &second_path.display().to_string(),
+            "local",
+            1,
+            second_prompt,
+        );
+        second.conversation_id = Some(2);
+        second.title = second_prompt.to_string();
+        let before = std::fs::read(&db_path)?;
+
+        for (from_detail, action) in [
+            (false, CassMsg::ExportExecuted),
+            (false, CassMsg::ExportMarkdownExecuted),
+            (true, CassMsg::ExportExecuted),
+            (true, CassMsg::ExportMarkdownExecuted),
+        ] {
+            let mut app = app_with_hits(2);
+            app.db_path = db_path.clone();
+            app.panes[0].hits = vec![first.clone(), second.clone()];
+            let open = if from_detail {
+                let _ = app.update(CassMsg::DetailOpened);
+                let _ = app.update(CassMsg::DetailTabChanged(DetailTab::Export));
+                assert!(app.show_detail_modal);
+                CassMsg::QueryChanged("h".to_string())
+            } else {
+                CassMsg::ExportModalOpened
+            };
+            let ftui::Cmd::Msg(load) = app.update(open) else {
+                anyhow::bail!("export modal did not request the conversation");
+            };
+            let state = app.export_modal_state.as_mut().unwrap();
+            assert_eq!(state.title_preview, "Untitled Session");
+            assert!(
+                !state
+                    .filename_preview
+                    .to_ascii_lowercase()
+                    .contains("private")
+            );
+            state.output_dir = root.path().to_path_buf();
+            state.include_tools = false;
+
+            app.panes[0].selected = 1;
+            let _ = app.update(CassMsg::DetailLoadRequested {
+                hit: second.clone(),
+            });
+            assert_eq!(
+                app.export_modal_state.as_ref().unwrap().title_preview,
+                "Untitled Session"
+            );
+            let _ = app.update(load);
+            let state = app.export_modal_state.as_ref().unwrap();
+            assert_eq!(state.title_preview, first_prompt);
+            assert_eq!(state.output_dir, root.path());
+            assert!(!state.include_tools);
+            assert_eq!(
+                app.selected_hit().and_then(|hit| hit.conversation_id),
+                Some(2)
+            );
+
+            let ftui::Cmd::Task(_, task) = app.update(action) else {
+                anyhow::bail!("export did not dispatch the pinned session");
+            };
+            let completion = task();
+            let CassMsg::ExportTaskFinished {
+                result: Ok(ref output_path),
+                ..
+            } = completion
+            else {
+                anyhow::bail!("pinned export failed: {completion:?}");
+            };
+            assert_eq!(output_path.parent(), Some(root.path()));
+            let output = std::fs::read_to_string(output_path)?;
+            assert!(output.contains(first_prompt));
+            assert!(!output.contains(private));
+            assert!(!output.contains(second_prompt));
+            let _ = app.update(completion);
+            assert!(app.export_modal_hit.is_none());
+            assert!(app.export_modal_state.is_none());
+            assert_eq!(app.show_detail_modal, from_detail);
+        }
+        assert_eq!(std::fs::read(db_path)?, before);
+        assert!(!first_path.exists() && !second_path.exists());
+        Ok(())
     }
 
     #[test]
@@ -31482,6 +32053,144 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encryption")]
+    fn export_redaction_tui_honors_encryption_for_saves() -> anyhow::Result<()> {
+        use crate::ui::ftui_adapter::{Event, KeyCode, KeyEvent, Modifiers};
+
+        let root = tempfile::Builder::new()
+            .prefix("cass-encrypted-export-modal-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let source = root.path().join("session.jsonl");
+        let out = root.path().join("exports");
+        let title = "fixtureprivatetitle";
+        let workspace = "fixtureprivateworkspace";
+        let body = "fixture-private-body-canary";
+        let password = "fixture-share-password";
+        let record = serde_json::json!({"role":"user", "content":body});
+        std::fs::write(&source, format!("{record}\n"))?;
+
+        let mut app = app_with_hits(1);
+        app.db_path = root.path().join("absent.db");
+        let hit = make_exact_hit(&source.display().to_string(), "local", 1, body);
+        app.panes[0].hits[0] = hit.clone();
+        let mut view = export_preview_view(body);
+        view.convo.title = Some(title.to_string());
+        view.convo.workspace = Some(PathBuf::from(workspace));
+        anchor_selected_hit_to_detail(&mut app, &mut view);
+        app.cached_detail = Some((hit.source_path.clone(), view));
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let state = app.export_modal_state.as_mut().expect("open export modal");
+        state.output_dir.clone_from(&out);
+        let ordinary_filename = state.suggested_html_filename().to_string();
+        assert!(ordinary_filename.contains(title));
+        assert!(ordinary_filename.contains(workspace));
+
+        let markdown_shortcut = || {
+            CassMsg::from(Event::Key(KeyEvent {
+                code: KeyCode::Char('e'),
+                modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+                kind: ftui::KeyEventKind::Press,
+            }))
+        };
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        for password in ["", password] {
+            let _ = app.update(CassMsg::ExportFieldChanged {
+                field: ExportField::Password,
+                value: password.to_string(),
+            });
+            assert!(matches!(app.update(markdown_shortcut()), ftui::Cmd::None));
+            assert!(app.export_modal_task.is_none());
+            assert!(!out.exists());
+            let state = app.export_modal_state.as_ref().expect("open export modal");
+            assert!(state.encrypt);
+            assert_eq!(state.suggested_html_filename(), "conversation-export.html");
+            assert!(matches!(state.progress, ExportProgress::Idle));
+            assert!(app.toast_manager.visible().any(|toast| {
+                toast.toast_type == crate::ui::components::toast::ToastType::Warning
+                    && toast.message == "Clear Encrypt before saving Markdown."
+            }));
+        }
+
+        let ftui::Cmd::Task(_, write_html) = app.update(CassMsg::ExportExecuted) else {
+            anyhow::bail!("encrypted HTML export did not dispatch");
+        };
+        let pending = app.export_modal_task;
+        assert!(pending.is_some());
+        assert!(matches!(app.update(markdown_shortcut()), ftui::Cmd::None));
+        assert_eq!(app.export_modal_task, pending);
+        assert!(
+            app.export_modal_state
+                .as_ref()
+                .is_some_and(|state| state.progress.is_busy())
+        );
+        let finished = write_html();
+        let CassMsg::ExportTaskFinished {
+            result: Ok(path), ..
+        } = &finished
+        else {
+            anyhow::bail!("encrypted HTML export did not complete: {finished:?}");
+        };
+        assert_eq!(path, &out.join("conversation-export.html"));
+        let encrypted = std::fs::read_to_string(path)?;
+        assert!(encrypted.contains("<title>Encrypted conversation</title>"));
+        assert!(encrypted.contains(r#"<div id="encrypted-content" hidden>"#));
+        for marker in [title, workspace, body, password] {
+            assert!(!encrypted.contains(marker));
+        }
+
+        // A queued or precomputed plaintext name must also be replaced by the writer.
+        let earlier = path.clone();
+        let stale_path = out.join(&ordinary_filename);
+        let second = export_session_task(
+            &app.db_path,
+            &hit,
+            &stale_path,
+            true,
+            Some(password),
+            true,
+            true,
+            Some(title),
+            "Claude Code",
+        )
+        .map_err(anyhow::Error::msg)?;
+        assert_ne!(second, earlier);
+        assert!(!stale_path.exists());
+        assert!(
+            second
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("conversation-export"))
+        );
+        assert_eq!(std::fs::read_to_string(&earlier)?, encrypted);
+        let _ = app.update(finished);
+
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        app.export_modal_state
+            .as_mut()
+            .expect("open export modal")
+            .output_dir
+            .clone_from(&out);
+        let ftui::Cmd::Task(_, write_markdown) = app.update(markdown_shortcut()) else {
+            anyhow::bail!("Markdown export did not dispatch after clearing Encrypt");
+        };
+        let CassMsg::ExportTaskFinished {
+            result: Ok(path), ..
+        } = write_markdown()
+        else {
+            anyhow::bail!("plaintext Markdown export did not complete");
+        };
+        assert_eq!(
+            path,
+            out.join(CassApp::markdown_filename_from_html(&ordinary_filename))
+        );
+        assert!(std::fs::read_to_string(path)?.contains(body));
+        Ok(())
+    }
+
+    #[test]
     fn detail_modal_quick_markdown_export_status_stays_path_agnostic() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let mut app = app_with_hits(1);
@@ -31523,11 +32232,9 @@ mod tests {
 
         let missing_db = tmp.path().join("missing.db");
         let export_hit = make_exact_hit(&session_path.display().to_string(), "local", 1, "hello");
-        let msg = export_session_markdown_task(&missing_db, &export_hit, &existing_path, false);
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let msg =
+            export_session_markdown_task(&missing_db, &export_hit, &existing_path, false, Some(""));
+        let exported_path = msg.expect("export should succeed");
 
         assert_ne!(
             exported_path, existing_path,
@@ -31658,11 +32365,9 @@ mod tests {
             1,
             "remote markdown body",
         );
-        let msg = export_session_markdown_task(&db_path, &export_hit, &output_path, false);
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let msg =
+            export_session_markdown_task(&db_path, &export_hit, &output_path, false, Some(""));
+        let exported_path = msg.expect("export should succeed");
         let markdown = std::fs::read_to_string(exported_path).expect("read exported markdown");
         assert!(
             markdown.contains("remote markdown body"),
@@ -31707,11 +32412,9 @@ mod tests {
             1,
             "new markdown body",
         );
-        let msg = export_session_markdown_task(&db_path, &export_hit, &output_path, false);
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let msg =
+            export_session_markdown_task(&db_path, &export_hit, &output_path, false, Some(""));
+        let exported_path = msg.expect("export should succeed");
         let markdown = std::fs::read_to_string(exported_path).expect("read exported markdown");
         assert!(
             markdown.contains("new markdown body"),
@@ -31741,7 +32444,8 @@ mod tests {
         let db = temp.path().join("absent.db");
         let mut hit = make_exact_hit(&session.display().to_string(), "local", 1, "fixture");
         hit.title.clone_from(&title);
-        let markdown = export_session_markdown_task(&db, &hit, &temp.path().join("safe.md"), true);
+        let markdown =
+            export_session_markdown_task(&db, &hit, &temp.path().join("safe.md"), true, Some(""));
         let html = export_session_task(
             &db,
             &hit,
@@ -31750,11 +32454,11 @@ mod tests {
             None,
             false,
             true,
-            &title,
+            Some(&title),
             "Codex",
         );
         for result in [markdown, html] {
-            let CassMsg::ExportCompleted { output_path, .. } = result else {
+            let Ok(output_path) = result else {
                 panic!("export did not complete: {result:?}");
             };
             let output = std::fs::read_to_string(output_path).unwrap();
@@ -31768,7 +32472,73 @@ mod tests {
     }
 
     #[test]
-    fn nd6pc_tui_markdown_omits_skills_from_source_and_archive() -> anyhow::Result<()> {
+    fn gh553_tui_export_keeps_complete_records_after_a_torn_write() -> anyhow::Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("cass-tui-torn-export-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let session = root.path().join("torn.jsonl");
+        let bytes = concat!(
+            "{\"id\":\"first\",\"role\":\"user\",\"content\":\"TUI_FIRST_PROMPT\"}\n",
+            "{\"id\":\"torn\",\"role\":\"assistant\",\"content\":\"TORN_PREFIX_ONLY",
+            "{\"id\":\"suffix\",\"role\":\"user\",\"content\":\"TUI_RECOVERED_PROMPT café 界\"}",
+            "{\"id\":\"reply\",\"role\":\"assistant\",\"content\":\"TUI_RECOVERED_RESPONSE\"}\n",
+        );
+        let mut source = bytes.as_bytes().to_vec();
+        source.extend_from_slice(
+            b"\xff\n{\"role\":\"assistant\",\"content\":\"TUI_FINAL_RESPONSE\"}\n",
+        );
+        std::fs::write(&session, &source)?;
+        let before = std::fs::metadata(&session)?;
+        let db = root.path().join("absent.db");
+        let hit = make_exact_hit(
+            &session.display().to_string(),
+            "local",
+            1,
+            "TUI_FIRST_PROMPT",
+        );
+        let markdown =
+            export_session_markdown_task(&db, &hit, &root.path().join("torn.md"), false, Some(""));
+        let html = export_session_task(
+            &db,
+            &hit,
+            &root.path().join("torn.html"),
+            false,
+            None,
+            false,
+            true,
+            Some("Recovered session"),
+            "pi_agent",
+        );
+        for result in [markdown, html] {
+            let Ok(output_path) = result else {
+                anyhow::bail!("torn session export failed: {result:?}");
+            };
+            let exported = std::fs::read_to_string(output_path)?;
+            let mut remainder = exported.as_str();
+            for expected in [
+                "TUI_FIRST_PROMPT",
+                "TUI_RECOVERED_PROMPT café 界",
+                "TUI_RECOVERED_RESPONSE",
+                "TUI_FINAL_RESPONSE",
+            ] {
+                let Some((_, after)) = remainder.split_once(expected) else {
+                    anyhow::bail!("missing or out of order in export: {expected}");
+                };
+                remainder = after;
+            }
+            assert!(!exported.contains("TORN_PREFIX_ONLY"));
+        }
+        assert_eq!(std::fs::read(&session)?, source);
+        let after = std::fs::metadata(&session)?;
+        assert_eq!(before.modified()?, after.modified()?);
+        assert_eq!(before.permissions(), after.permissions());
+        assert!(!db.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn nd6pc_tui_exports_withhold_skill_bodies_from_source_and_archive() -> anyhow::Result<()> {
         use crate::franken_sync::{SqliteValue, compat::RowExt};
         use crate::storage::sqlite::FrankenStorage;
 
@@ -31788,6 +32558,7 @@ mod tests {
             ]}}),
             serde_json::json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"private-call","content":"Base directory for this skill: /synthetic/private\nRESULT_PRIVATE_BODY"}]}),
             serde_json::json!({"role":"assistant","content":"META_PRIVATE_NARRATIVE","metadata":{"document":body}}),
+            serde_json::json!({"role":"assistant","content":"REDACTION_ORDER_PRIVATE_NARRATIVE","metadata":{"registration_token":body}}),
         ];
         let bytes = events
             .iter()
@@ -31804,21 +32575,101 @@ mod tests {
                 &hit,
                 &root.path().join(format!("source-{include_tools}.md")),
                 include_tools,
+                Some(""),
             );
-            let CassMsg::ExportCompleted { output_path, .. } = result else {
+            let Ok(output_path) = result else {
                 anyhow::bail!("source markdown export failed: {result:?}");
             };
             let markdown = std::fs::read_to_string(output_path)?;
             assert!(markdown.starts_with("# MARKDOWN_ORDINARY_PROMPT café 界\n"));
             assert!(markdown.contains("MARKDOWN_ORDINARY_ANSWER"));
+            assert!(markdown.contains("[Skill loaded: private]"));
             for omitted in [
                 "PLAIN_PRIVATE_BODY",
                 "ARG_PRIVATE_NARRATIVE",
                 "RESULT_PRIVATE_BODY",
                 "META_PRIVATE_NARRATIVE",
+                "REDACTION_ORDER_PRIVATE_NARRATIVE",
             ] {
                 assert!(!markdown.contains(omitted), "source leaked {omitted}");
             }
+        }
+        let encoded_title = serde_json::json!({
+            "registration_token": body,
+            "note": "REDACTION_ORDER_PRIVATE_TITLE"
+        })
+        .to_string();
+        for (case, (cached_title, expected_title)) in [
+            (body, "MARKDOWN_ORDINARY_PROMPT café 界"),
+            (encoded_title.as_str(), "MARKDOWN_ORDINARY_PROMPT café 界"),
+            (
+                "Ordinary cached title café 界",
+                "Ordinary cached title café 界",
+            ),
+            (
+                "REDACTION_ORDER_PRIVATE_NARR…",
+                "MARKDOWN_ORDINARY_PROMPT café 界",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut titled_hit = hit.clone();
+            titled_hit.title = cached_title.to_string();
+            let derived = case == 3;
+            let output_dir = if derived {
+                root.path().join("raw-derived")
+            } else {
+                root.path().to_path_buf()
+            };
+            let markdown_path = output_dir.join(format!("source-titled-{case}.md"));
+            let result = export_session_markdown_task(
+                &absent_db,
+                &titled_hit,
+                &markdown_path,
+                true,
+                Some(if derived { cached_title } else { "" }),
+            );
+            let Ok(output_path) = result else {
+                anyhow::bail!("titled markdown export failed: {result:?}");
+            };
+            if derived {
+                assert_eq!(output_path, output_dir.join("conversation-export.md"));
+                assert!(!markdown_path.exists());
+            }
+            let markdown = std::fs::read_to_string(output_path)?;
+            assert!(markdown.starts_with(&format!("# {expected_title}\n")));
+            assert!(!markdown.contains("PLAIN_PRIVATE_BODY"));
+            assert!(!markdown.contains("REDACTION_ORDER_PRIVATE_NARRATIVE"));
+            assert!(!markdown.contains("REDACTION_ORDER_PRIVATE_TITLE"));
+            let html_path = output_dir.join(format!("source-titled-{case}.html"));
+            let result = export_session_task(
+                &absent_db,
+                &titled_hit,
+                &html_path,
+                false,
+                None,
+                false,
+                true,
+                Some(cached_title),
+                "claude_code",
+            );
+            let Ok(output_path) = result else {
+                anyhow::bail!("titled HTML export failed: {result:?}");
+            };
+            if derived {
+                assert_eq!(output_path, output_dir.join("conversation-export.html"));
+                assert!(!html_path.exists());
+            }
+            let html = std::fs::read_to_string(output_path)?;
+            assert!(html.contains(&format!("<title>{expected_title}</title>")));
+            assert!(html.contains("MARKDOWN_ORDINARY_ANSWER"));
+            assert!(!html.contains("PLAIN_PRIVATE_BODY"));
+            assert!(html.contains("[Skill loaded: private]"));
+            assert!(!html.contains("REDACTION_ORDER_PRIVATE_NARRATIVE"));
+            assert!(!html.contains("REDACTION_ORDER_PRIVATE_TITLE"));
+            assert!(!html.contains("REDACTION_ORDER_PRIVATE_NARR…"));
+            assert!(!markdown.contains("REDACTION_ORDER_PRIVATE_NARR…"));
         }
         assert_eq!(std::fs::read(&session)?, bytes.as_bytes());
         let after = std::fs::metadata(&session)?;
@@ -31829,14 +32680,35 @@ mod tests {
         let only_skill = root.path().join("only-skill.jsonl");
         let only_bytes = format!("{}\n", events[0]);
         std::fs::write(&only_skill, &only_bytes)?;
-        let only_hit = make_exact_hit(&only_skill.display().to_string(), "local", 1, "fixture");
+        let mut only_hit = make_exact_hit(&only_skill.display().to_string(), "local", 1, "fixture");
+        only_hit.title.clear();
         let only_output = root.path().join("only-skill.md");
-        let result = export_session_markdown_task(&absent_db, &only_hit, &only_output, true);
-        assert!(
-            matches!(result, CassMsg::ExportFailed(ref message) if message == "No messages found in session")
-        );
-        assert!(!only_output.exists());
+        let output =
+            export_session_markdown_task(&absent_db, &only_hit, &only_output, true, Some(""))
+                .map_err(anyhow::Error::msg)?;
+        let markdown = std::fs::read_to_string(output)?;
+        assert!(markdown.starts_with("# Conversation Export\n"));
+        assert!(markdown.contains("[Skill loaded: private]"));
+        assert!(!markdown.contains("PLAIN_PRIVATE_BODY"));
+        assert!(!markdown.contains("/synthetic/"));
         assert_eq!(std::fs::read(&only_skill)?, only_bytes.as_bytes());
+
+        let reminder = root.path().join("only-reminder.jsonl");
+        let reminder_bytes =
+            r#"{"role":"user","content":"<system-reminder>PRIVATE_REMINDER</system-reminder>"}"#;
+        std::fs::write(&reminder, reminder_bytes)?;
+        let reminder_hit = make_exact_hit(&reminder.display().to_string(), "local", 1, "fixture");
+        let reminder_output = root.path().join("only-reminder.md");
+        let result = export_session_markdown_task(
+            &absent_db,
+            &reminder_hit,
+            &reminder_output,
+            true,
+            Some(""),
+        );
+        assert_eq!(result.unwrap_err(), "No messages found in session");
+        assert!(!reminder_output.exists());
+        assert_eq!(std::fs::read_to_string(&reminder)?, reminder_bytes);
 
         let db = root.path().join("archive.db");
         let missing = root.path().join("missing.jsonl");
@@ -31847,42 +32719,149 @@ mod tests {
             "INSERT INTO conversations (id, agent_id, external_id, title, source_path, source_id, approx_tokens) VALUES (1, 1, 'skill-policy', 'Indexed ordinary', ?1, 'local', 10)",
             &[SqliteValue::Text(missing.display().to_string().into())],
         )?;
-        for (idx, role, content) in [
-            (0, "user", body),
-            (1, "user", "INDEXED_ORDINARY_PROMPT café 界"),
-            (2, "assistant", "INDEXED_ORDINARY_ANSWER"),
+        let private_envelope = serde_json::json!({"metadata": {"source": body}}).to_string();
+        for (idx, role, content, extra_json) in [
+            (0, "user", body, "null"),
+            (1, "user", "INDEXED_ORDINARY_PROMPT café 界", "null"),
+            (
+                2,
+                "assistant",
+                "ARCHIVED_PRIVATE_NARRATIVE",
+                private_envelope.as_str(),
+            ),
+            (3, "assistant", "INDEXED_ORDINARY_ANSWER", "null"),
         ] {
             conn.execute_with_params(
-                "INSERT INTO messages (conversation_id, idx, role, content) VALUES (1, ?1, ?2, ?3)",
+                "INSERT INTO messages (conversation_id, idx, role, content, extra_json) VALUES (1, ?1, ?2, ?3, ?4)",
                 &[
                     SqliteValue::Integer(idx),
                     SqliteValue::Text(role.into()),
                     SqliteValue::Text(content.into()),
+                    SqliteValue::Text(extra_json.into()),
                 ],
             )?;
         }
-        let indexed_hit = make_exact_hit(&missing.display().to_string(), "local", 2, "fixture");
+        let indexed_hit = make_exact_hit(
+            &missing.display().to_string(),
+            "local",
+            2,
+            "INDEXED_ORDINARY_PROMPT café 界",
+        );
         for include_tools in [false, true] {
             let result = export_session_markdown_task(
                 &db,
                 &indexed_hit,
                 &root.path().join(format!("archive-{include_tools}.md")),
                 include_tools,
+                Some(""),
             );
-            let CassMsg::ExportCompleted { output_path, .. } = result else {
+            let Ok(output_path) = result else {
                 anyhow::bail!("indexed markdown export failed: {result:?}");
             };
             let markdown = std::fs::read_to_string(output_path)?;
             assert!(markdown.starts_with("# Indexed ordinary\n"));
             assert!(markdown.contains("INDEXED_ORDINARY_PROMPT café 界"));
             assert!(markdown.contains("INDEXED_ORDINARY_ANSWER"));
+            assert!(markdown.contains("[Skill loaded: private]"));
             assert!(!markdown.contains("PLAIN_PRIVATE_BODY"));
+            assert!(!markdown.contains("ARCHIVED_PRIVATE_NARRATIVE"));
+        }
+        for (case, title) in [
+            body,
+            "<system-reminder>ARCHIVE_PRIVATE_TITLE</system-reminder>",
+            "ARCHIVED_PRIVATE…",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute_with_params(
+                "UPDATE conversations SET title = ?1 WHERE id = 1",
+                &[SqliteValue::Text(title.into())],
+            )?;
+            let title_was_generated = case == 2;
+            let filename_title = if title_was_generated { title } else { "" };
+            let stem = if title_was_generated {
+                "archived-private"
+            } else {
+                "archive-titled"
+            };
+            let markdown_path = root.path().join(format!("{stem}-{case}.md"));
+            let result = export_session_markdown_task(
+                &db,
+                &indexed_hit,
+                &markdown_path,
+                true,
+                Some(filename_title),
+            );
+            let Ok(output_path) = result else {
+                anyhow::bail!("titled archive markdown export failed: {result:?}");
+            };
+            if title_was_generated {
+                assert!(!markdown_path.exists());
+                assert_eq!(output_path.file_name().unwrap(), "conversation-export.md");
+            }
+            let markdown = std::fs::read_to_string(output_path)?;
+            assert!(markdown.starts_with("# INDEXED_ORDINARY_PROMPT café 界\n"));
+            assert!(markdown.contains("INDEXED_ORDINARY_ANSWER"));
+            let html_path = root.path().join(format!("{stem}-{case}.html"));
+            let result = export_session_task(
+                &db,
+                &indexed_hit,
+                &html_path,
+                false,
+                None,
+                false,
+                true,
+                Some(title),
+                "claude_code",
+            );
+            let Ok(output_path) = result else {
+                anyhow::bail!("titled archive HTML export failed: {result:?}");
+            };
+            if title_was_generated {
+                assert!(!html_path.exists());
+                assert_eq!(output_path.file_name().unwrap(), "conversation-export.html");
+                let mut cached_hit = indexed_hit.clone();
+                cached_hit.title = title.to_string();
+                let view = load_indexed_export_view(&db, &cached_hit)
+                    .map_err(anyhow::Error::msg)?
+                    .ok_or_else(|| anyhow::anyhow!("missing archive controls"))?;
+                let state = ExportModalState::from_hit(&cached_hit, &view);
+                assert_eq!(state.title_preview, "INDEXED_ORDINARY_PROMPT café 界");
+                assert!(
+                    !state
+                        .filename_preview
+                        .to_ascii_lowercase()
+                        .contains("archived")
+                );
+            }
+            let html = std::fs::read_to_string(output_path)?;
+            assert!(html.contains("<title>INDEXED_ORDINARY_PROMPT café 界</title>"));
+            assert!(html.contains("INDEXED_ORDINARY_ANSWER"));
+            assert!(html.contains("[Skill loaded: private]"));
+            for omitted in [
+                "PLAIN_PRIVATE_BODY",
+                "ARCHIVE_PRIVATE_TITLE",
+                "ARCHIVED_PRIVATE_NARRATIVE",
+                "ARCHIVED_PRIVATE…",
+            ] {
+                assert!(!markdown.contains(omitted));
+                assert!(!html.contains(omitted));
+            }
+            let archived_title: String = conn
+                .query_row("SELECT title FROM conversations WHERE id = 1")?
+                .get_typed(0)?;
+            assert_eq!(archived_title, title);
         }
         assert!(!missing.exists());
         let archived: String = conn
             .query_row("SELECT content FROM messages WHERE idx = 0")?
             .get_typed(0)?;
         assert_eq!(archived, body);
+        let envelope: String = conn
+            .query_row("SELECT extra_json FROM messages WHERE idx = 2")?
+            .get_typed(0)?;
+        assert_eq!(envelope, private_envelope);
         Ok(())
     }
 
@@ -31908,7 +32887,7 @@ mod tests {
                 {"type":"tool_result","tool_use_id":"call-beta","content":"result-beta-kept"}
             ]}),
             serde_json::json!({"role":"tool","content":"standalone-tool-kept"}),
-            serde_json::json!({"role":"user","content":"Base directory for this skill: private-skill-omitted"}),
+            serde_json::json!({"role":"user","content":"Base directory for this skill: /synthetic/private-skill\nprivate-skill-body-omitted"}),
             serde_json::json!({"role":"custom-role","content":"custom-role-kept café 界"}),
             serde_json::json!({"role":"function","content":"function-tool-kept"}),
             serde_json::json!({"role":"agent","content":"agent-alias-kept"}),
@@ -31931,10 +32910,10 @@ mod tests {
                 None,
                 true,
                 include_tools,
-                "Tool transcript",
+                Some("Tool transcript"),
                 "Claude Code",
             );
-            let CassMsg::ExportCompleted { output_path, .. } = result else {
+            let Ok(output_path) = result else {
                 anyhow::bail!("HTML export did not complete: {result:?}");
             };
             let html = std::fs::read_to_string(output_path)?;
@@ -31964,7 +32943,9 @@ mod tests {
                 );
             }
             assert!(!html.contains("synthetic-tools-551"));
-            assert!(!html.contains("private-skill-omitted"));
+            assert!(html.contains("[Skill loaded: private-skill]"));
+            assert!(!html.contains("private-skill-body-omitted"));
+            assert!(!html.contains("/synthetic/private-skill"));
             assert!(!html.contains("bookkeeping-omitted"));
             if include_tools {
                 assert!(html.contains("[REDACTED]"));
@@ -31979,7 +32960,7 @@ mod tests {
     }
 
     #[test]
-    fn export_redaction_tui_html_uses_indexed_pi_tool_envelopes() -> anyhow::Result<()> {
+    fn export_redaction_tui_uses_indexed_pi_tool_envelopes() -> anyhow::Result<()> {
         use crate::franken_sync::{SqliteValue, compat::RowExt};
         use crate::storage::sqlite::FrankenStorage;
 
@@ -31992,29 +32973,45 @@ mod tests {
         let storage = FrankenStorage::open(&db)?;
         let conn = storage.raw();
         conn.execute("INSERT INTO agents (id, slug, name, kind, created_at, updated_at) VALUES (1, 'pi_agent', 'Pi', 'local', 0, 0)")?;
+        let argument = "indexed-input-kept password=synthetic-tool-title-551";
+        let continuation = "indexed-input-continuation";
+        let tool_title = format!("[Tool: IndexedTool] note={argument}");
         conn.execute_with_params(
-            "INSERT INTO conversations (id, agent_id, external_id, title, source_path, source_id, approx_tokens) VALUES (1, 1, 'indexed-tools', 'Indexed tools', ?1, 'local', 10)",
-            &[SqliteValue::Text(source.display().to_string().into())],
+            "INSERT INTO conversations (id, agent_id, external_id, title, source_path, source_id, approx_tokens) VALUES (1, 1, 'indexed-tools', ?1, ?2, 'local', 10)",
+            &[
+                SqliteValue::Text(tool_title.as_str().into()),
+                SqliteValue::Text(source.display().to_string().into()),
+            ],
         )?;
-        conn.execute("INSERT INTO messages (id, conversation_id, idx, role, content) VALUES (1, 1, 3, 'user', 'indexed-prompt-kept')")?;
+        let prompt_index = 8;
+        conn.execute_with_params(
+            "INSERT INTO messages (id, conversation_id, idx, role, content) VALUES (1, 1, ?1, 'user', 'indexed-prompt-kept')",
+            &[SqliteValue::Integer(prompt_index)],
+        )?;
+        conn.execute(
+            "INSERT INTO messages (conversation_id, idx, role, content) VALUES (1, 6, 'user', ' ')",
+        )?;
         conn.execute("INSERT INTO messages (conversation_id, idx, role, content) VALUES (1, 12, 'custom-role', 'indexed-custom-role-kept')")?;
         let events = [
             (
                 7,
                 "assistant",
-                "indexed-narrative-kept",
+                format!(
+                    "{tool_title}\n{continuation}\nindexed-narrative-kept café 界\n[Tool: literal discussion] indexed-literal-kept"
+                ),
                 serde_json::json!({
                     "type":"message", "message":{"role":"assistant", "content":[
-                        {"type":"text","text":"indexed-narrative-kept café 界"},
                         {"type":"toolCall","id":"indexed-call","name":"IndexedTool",
-                         "arguments":{"note":"indexed-input-kept","registration_token":"synthetic-indexed-551"}}
+                         "arguments":{"note":format!("{argument}\n{continuation}"),"registration_token":"synthetic-indexed-551"}},
+                        {"type":"text","text":"indexed-narrative-kept café 界"},
+                        {"type":"text","text":"[Tool: literal discussion] indexed-literal-kept"}
                     ]}
                 }),
             ),
             (
                 9,
                 "tool",
-                "indexed-result-kept",
+                "indexed-result-kept".to_string(),
                 serde_json::json!({
                     "type":"message", "message":{"role":"toolResult", "toolName":"IndexedTool",
                         "toolCallId":"indexed-call", "content":[{"type":"text","text":"indexed-result-kept"}], "isError":false}
@@ -32025,45 +33022,121 @@ mod tests {
             conn.execute_with_params(
                 "INSERT INTO messages (conversation_id, idx, role, author, content, extra_json) VALUES (1, ?1, ?2, 'named-scribe', ?3, ?4)",
                 &[SqliteValue::Integer(*idx), SqliteValue::Text((*role).into()),
-                  SqliteValue::Text((*content).into()), SqliteValue::Text(event.to_string().into())],
+                  SqliteValue::Text(content.as_str().into()), SqliteValue::Text(event.to_string().into())],
             )?;
         }
         let hit = make_exact_hit(
             &source.display().to_string(),
             "local",
-            4,
+            crate::ui::data::canonical_message_number(prompt_index).expect("fixture prompt line"),
             "indexed-prompt-kept",
         );
+        let view = load_indexed_export_view(&db, &hit)
+            .map_err(anyhow::Error::msg)?
+            .expect("indexed export view");
+        let state = ExportModalState::from_hit(&hit, &view);
+        assert_eq!(
+            state.title_preview,
+            "[Tool: IndexedTool] note=indexed-input-kept [REDACTED]"
+        );
+        assert!(
+            state
+                .filename_preview
+                .to_ascii_lowercase()
+                .contains("indexedtool")
+        );
+        let mut untitled_view = view.clone();
+        untitled_view.convo.title = None;
+        let mut untitled_hit = hit.clone();
+        untitled_hit.title.clear();
+        let fallback = ExportModalState::from_hit(&untitled_hit, &untitled_view);
+        assert!(fallback.title_preview.contains("[REDACTED]\n"));
+        let projected = crate::conversation_view_to_rendered_raw_messages(&untitled_view, false);
+        assert!(crate::export::archived_title_has_hidden_pi_tools(
+            &fallback.title_preview,
+            &untitled_view,
+            &projected
+        ));
+        let html_title = state.to_export_options().title.expect("modal export title");
         for include_tools in [true, false] {
+            let html_path = root.path().join(&state.filename_preview);
+            let markdown_path = html_path.with_extension("md");
             let result = export_session_task(
                 &db,
                 &hit,
-                &root.path().join(format!("indexed-{include_tools}.html")),
+                &html_path,
                 false,
                 None,
                 true,
                 include_tools,
-                "Indexed tools",
+                Some(&html_title),
                 "Pi",
             );
-            let CassMsg::ExportCompleted { output_path, .. } = result else {
+            let Ok(output_path) = result else {
                 anyhow::bail!("indexed HTML export failed: {result:?}");
             };
+            assert_eq!(
+                output_path,
+                if include_tools {
+                    html_path
+                } else {
+                    root.path().join("conversation-export.html")
+                }
+            );
             let html = std::fs::read_to_string(output_path)?;
             assert!(html.contains("indexed-prompt-kept"));
             assert!(html.contains("indexed-narrative-kept"));
             assert!(html.contains("indexed-custom-role-kept"));
+            assert!(html.contains("indexed-literal-kept"));
             assert!(html.contains("café 界"));
             assert!(html.contains("id=\"msg-7\""));
             assert!(html.contains("named-scribe"));
             for marker in [
                 "indexed-input-kept",
+                "indexed-input-continuation",
                 "indexed-result-kept",
                 "data-tool-name=\"IndexedTool\"",
             ] {
                 assert_eq!(html.contains(marker), include_tools, "{marker}");
             }
             assert!(!html.contains("synthetic-indexed-551"));
+            assert!(!html.contains("synthetic-tool-title-551"));
+
+            let result = export_session_markdown_task(
+                &db,
+                &hit,
+                &markdown_path,
+                include_tools,
+                Some(&state.title_preview),
+            );
+            let Ok(output_path) = result else {
+                anyhow::bail!("indexed Markdown export failed: {result:?}");
+            };
+            assert_eq!(
+                output_path,
+                if include_tools {
+                    markdown_path
+                } else {
+                    root.path().join("conversation-export.md")
+                }
+            );
+            let markdown = std::fs::read_to_string(output_path)?;
+            for narrative in [
+                "indexed-prompt-kept",
+                "indexed-narrative-kept café 界",
+                "[Tool: literal discussion] indexed-literal-kept",
+            ] {
+                assert!(markdown.contains(narrative), "{narrative}");
+            }
+            for detail in [
+                "indexed-input-kept",
+                "indexed-input-continuation",
+                "indexed-result-kept",
+            ] {
+                assert_eq!(markdown.contains(detail), include_tools, "{detail}");
+            }
+            assert!(!markdown.contains("synthetic-indexed-551"));
+            assert!(!markdown.contains("synthetic-tool-title-551"));
         }
         let extra: String = conn
             .query_row("SELECT extra_json FROM messages WHERE idx = 7")?
@@ -32077,6 +33150,258 @@ mod tests {
     }
 
     #[test]
+    fn export_redaction_tui_hides_embedded_tool_in_untitled_session() -> anyhow::Result<()> {
+        use crate::franken_sync::SqliteValue;
+        use crate::storage::sqlite::FrankenStorage;
+        use franken_agent_detection::connectors::pi_wire::flatten_message_content;
+
+        let root = tempfile::Builder::new()
+            .prefix("cass-tui-mixed-title-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let db = root.path().join("archive.db");
+        let source = root.path().join("missing.jsonl");
+        let storage = FrankenStorage::open(&db)?;
+        let conn = storage.raw();
+        conn.execute("INSERT INTO agents (id, slug, name, kind, created_at, updated_at) VALUES (1, 'pi_agent', 'Pi', 'local', 0, 0)")?;
+        conn.execute_with_params(
+            "INSERT INTO conversations (id, agent_id, external_id, source_path, source_id, approx_tokens) VALUES (1, 1, 'mixed-title', ?1, 'local', 10)",
+            &[SqliteValue::Text(source.display().to_string().into())],
+        )?;
+        let blocks = serde_json::json!([
+            {"type":"text", "text":"Public café"},
+            {"type":"toolCall", "id":"mixed-call", "name":"HiddenTitle", "arguments":{"note":"private-canary"}},
+            {"type":"text", "text":"[Tool: literal example] visible after the call"}
+        ]);
+        let content = flatten_message_content(&blocks);
+        let event = serde_json::json!({
+            "type":"message", "message":{"role":"assistant", "content":blocks}
+        });
+        conn.execute_with_params(
+            "INSERT INTO messages (conversation_id, idx, role, content, extra_json) VALUES (1, 0, 'assistant', ?1, ?2)",
+            &[
+                SqliteValue::Text(content.into()),
+                SqliteValue::Text(event.to_string().into()),
+            ],
+        )?;
+        conn.execute("INSERT INTO messages (conversation_id, idx, role, content) VALUES (1, 1, 'user', 'Public user prompt')")?;
+
+        let mut hit = make_exact_hit(
+            &source.display().to_string(),
+            "local",
+            crate::ui::data::canonical_message_number(1).expect("fixture prompt line"),
+            "Public user prompt",
+        );
+        hit.agent = "pi_agent".to_string();
+        hit.title.clear();
+        let view = load_indexed_export_view(&db, &hit)
+            .map_err(anyhow::Error::msg)?
+            .expect("indexed export view");
+        assert!(view.convo.title.is_none());
+        let mut app = app_with_hits(1);
+        app.db_path = db.clone();
+        app.panes[0].hits[0] = hit.clone();
+        app.cached_detail = Some((hit.source_path.clone(), view.clone()));
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let state = app.export_modal_state.as_mut().expect("open export modal");
+        state.output_dir = root.path().to_path_buf();
+        assert!(
+            state
+                .title_preview
+                .starts_with("Public café\n[Tool: HiddenTitle]")
+        );
+        assert!(state.title_preview.contains("private-canary"));
+        assert!(state.title_preview.ends_with("..."));
+        assert!(state.displayed_title().contains("private-canary"));
+        assert!(state.suggested_html_filename().contains("hiddentitle"));
+        let proposed = state.output_path();
+
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::IncludeTools));
+        let state = app.export_modal_state.as_ref().expect("open export modal");
+        assert_eq!(state.displayed_title(), "Conversation Export");
+        assert_eq!(
+            state.output_path(),
+            root.path().join("conversation-export.html")
+        );
+        assert_eq!(
+            CassApp::markdown_filename_from_html(state.suggested_html_filename()),
+            "conversation-export.md"
+        );
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::IncludeTools));
+        let state = app.export_modal_state.as_ref().expect("open export modal");
+        assert!(state.displayed_title().contains("private-canary"));
+        assert_eq!(state.output_path(), proposed);
+
+        // A clean excerpt that ends before the tool remains usable in the preview.
+        let mut titled_view = view.clone();
+        titled_view.convo.title = Some("Public café".to_string());
+        let mut titled = ExportModalState::from_hit(&hit, &titled_view);
+        titled.prepare_tool_off_preview(&titled_view);
+        titled.focused = ExportField::IncludeTools;
+        titled.toggle_current();
+        assert_eq!(titled.displayed_title(), "Public café");
+        assert_eq!(titled.suggested_html_filename(), titled.filename_preview);
+
+        // Details can arrive after the user turns tools off.
+        let _ = app.update(CassMsg::ExportModalClosed);
+        app.cached_detail = None;
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::IncludeTools));
+        let state = app.export_modal_state.as_mut().expect("open export modal");
+        assert_eq!(state.title_preview, "Untitled Session");
+        assert_eq!(state.displayed_title(), "Conversation Export");
+        assert!(state.to_export_options().title.is_none());
+        state.output_dir = root.path().to_path_buf();
+        app.cached_detail = Some((hit.source_path.clone(), view));
+        app.refresh_open_export_modal_for_hit(&SelectedHitKey::from_hit(&hit));
+        let state = app.export_modal_state.as_ref().expect("open export modal");
+        assert_eq!(state.displayed_title(), "Conversation Export");
+        assert_eq!(
+            state.output_path(),
+            root.path().join("conversation-export.html")
+        );
+
+        // The writers also guard a path captured before the toggle.
+        let original_title = state.title_preview.clone();
+        assert!(state.to_export_options().title.is_none());
+        let html = export_session_task(
+            &db,
+            &hit,
+            &proposed,
+            false,
+            None,
+            true,
+            state.include_tools,
+            Some(&original_title),
+            "Pi",
+        )
+        .map_err(anyhow::Error::msg)?;
+        let markdown = export_session_markdown_task(
+            &db,
+            &hit,
+            &proposed.with_extension("md"),
+            state.include_tools,
+            Some(&original_title),
+        )
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(html, root.path().join("conversation-export.html"));
+        assert_eq!(markdown, root.path().join("conversation-export.md"));
+        let html = std::fs::read_to_string(html)?;
+        let markdown = std::fs::read_to_string(markdown)?;
+        assert!(html.contains("<title>Public user prompt</title>"));
+        assert!(markdown.starts_with("# Public user prompt\n"));
+        for body in [html, markdown] {
+            assert!(body.contains("Public café"));
+            assert!(body.contains("[Tool: literal example] visible after the call"));
+            assert!(!body.contains("HiddenTitle"));
+            assert!(!body.contains("private-canary"));
+        }
+
+        let live_prompt = "Updated public prompt";
+        let event = serde_json::json!({
+            "type":"message", "message":{"role":"user", "content":live_prompt}
+        });
+        std::fs::write(&source, format!("{event}\n"))?;
+        assert!(tui_prefers_direct_followup_file(&hit));
+        app.panes[0].hits[0].title.clone_from(&original_title);
+        for (details_loaded, action, filename, expected_title) in [
+            (
+                true,
+                CassMsg::ExportExecuted,
+                "conversation-export.html",
+                "<title>Updated public prompt</title>",
+            ),
+            (
+                true,
+                CassMsg::ExportMarkdownExecuted,
+                "conversation-export.md",
+                "# Updated public prompt\n",
+            ),
+            (
+                false,
+                CassMsg::ExportMarkdownExecuted,
+                "conversation-export.md",
+                "# Updated public prompt\n",
+            ),
+            (
+                false,
+                CassMsg::ExportExecuted,
+                "conversation-export.html",
+                "<title>Updated public prompt</title>",
+            ),
+        ] {
+            let _ = app.update(CassMsg::ExportModalClosed);
+            let live_exports = if details_loaded {
+                root.path().join("live-exports")
+            } else {
+                app.cached_detail = None;
+                root.path().join("cold-live-exports")
+            };
+            let opened = app.update(CassMsg::ExportModalOpened);
+            if !details_loaded {
+                assert!(matches!(
+                    opened,
+                    ftui::Cmd::Msg(CassMsg::DetailLoadRequested { .. })
+                ));
+            }
+            let _ = app.update(CassMsg::ExportFieldToggled(ExportField::IncludeTools));
+            let state = app.export_modal_state.as_mut().expect("open export modal");
+            let title_withheld = state.withholds_title();
+            state.output_dir.clone_from(&live_exports);
+            let ftui::Cmd::Task(_, task) = app.update(action) else {
+                anyhow::bail!("live file export did not dispatch");
+            };
+            let CassMsg::ExportTaskFinished {
+                result: Ok(path), ..
+            } = task()
+            else {
+                anyhow::bail!("live file export did not complete");
+            };
+            let output = std::fs::read_to_string(&path)?;
+            assert!(!output.contains("HiddenTitle"));
+            assert!(!output.contains("private-canary"));
+            assert!(output.contains(expected_title));
+            assert!(!output.contains("Public user prompt"));
+            assert_eq!(path, live_exports.join(filename));
+            assert!(title_withheld);
+        }
+
+        // A detail refresh can find a different safe excerpt while the
+        // selected hit still carries the older, tool-derived title.
+        conn.execute(
+            "UPDATE messages SET content = 'Reviewed archive title', extra_json = '{}' WHERE idx = 0",
+        )?;
+        let retained_hit = app.selected_hit().cloned().expect("retained search hit");
+        assert!(retained_hit.title.contains("private-canary"));
+        let reviewed = load_indexed_export_view(&db, &retained_hit)
+            .map_err(anyhow::Error::msg)?
+            .expect("updated archive details");
+        assert!(reviewed.convo.title.is_none());
+        app.cached_detail = Some((retained_hit.source_path.clone(), reviewed));
+        let _ = app.update(CassMsg::ExportModalClosed);
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::IncludeTools));
+        let state = app.export_modal_state.as_mut().expect("open export modal");
+        state.output_dir = root.path().join("reviewed-exports");
+        assert_eq!(state.displayed_title(), "Reviewed archive title");
+        assert!(state.suggested_html_filename().contains("reviewed"));
+        let ftui::Cmd::Task(_, task) = app.update(CassMsg::ExportMarkdownExecuted) else {
+            anyhow::bail!("reviewed archive title export did not dispatch");
+        };
+        let CassMsg::ExportTaskFinished {
+            result: Ok(path), ..
+        } = task()
+        else {
+            anyhow::bail!("reviewed archive title export did not complete");
+        };
+        let markdown = std::fs::read_to_string(path)?;
+        assert!(markdown.starts_with("# Reviewed archive title\n"));
+        assert!(markdown.contains(live_prompt));
+        assert!(!markdown.contains("private-canary"));
+        Ok(())
+    }
+
+    #[test]
     fn export_redaction_tui_html_preserves_complete_title_after_preview() -> anyhow::Result<()> {
         let root = tempfile::Builder::new()
             .prefix("cass-tui-complete-title-")
@@ -32086,7 +33411,6 @@ mod tests {
         let bytes = b"{\"role\":\"user\",\"content\":\"clean-title-body\"}\n";
         std::fs::write(&session, bytes)?;
         let db = root.path().join("absent.db");
-        let app = CassApp::default();
         let payload = serde_json::json!({
             "registration_token":"tiny-title-551",
             "zz_note":format!("{}title-end-kept", "café 界 ".repeat(20))
@@ -32099,7 +33423,11 @@ mod tests {
             }
             let mut hit = make_exact_hit(&session.display().to_string(), "local", 1, "fixture");
             hit.title.clone_from(&title);
-            let state = app.detail_export_state_for_hit(&hit);
+            let mut view = export_preview_view(&title);
+            let mut preview_hit = hit.clone();
+            preview_hit.title.clear();
+            view.convo.source_path = session.clone();
+            let state = ExportModalState::from_hit(&preview_hit, &view);
             assert!(!state.title_preview.contains("title-end-kept"));
             assert!(!state.filename_preview.contains("tiny-title-551"));
             let options = state.to_export_options();
@@ -32111,13 +33439,15 @@ mod tests {
                 None,
                 options.show_timestamps,
                 options.show_tool_calls,
-                options
-                    .title
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("missing export title"))?,
+                Some(
+                    options
+                        .title
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("missing export title"))?,
+                ),
                 "Codex",
             );
-            let CassMsg::ExportCompleted { output_path, .. } = result else {
+            let Ok(output_path) = result else {
                 anyhow::bail!("HTML export did not complete: {result:?}");
             };
             let html = std::fs::read_to_string(output_path)?;
@@ -32179,11 +33509,9 @@ mod tests {
             "stale indexed markdown body",
         );
         export_hit.title = "Indexed Session".to_string();
-        let msg = export_session_markdown_task(&db_path, &export_hit, &output_path, false);
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let msg =
+            export_session_markdown_task(&db_path, &export_hit, &output_path, false, Some(""));
+        let exported_path = msg.expect("export should succeed");
         let markdown = std::fs::read_to_string(exported_path).expect("read exported markdown");
         assert!(
             markdown.contains("# Indexed Session"),
@@ -32235,11 +33563,9 @@ mod tests {
             1,
             "indexed markdown fallback body",
         );
-        let msg = export_session_markdown_task(&db_path, &export_hit, &output_path, false);
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let msg =
+            export_session_markdown_task(&db_path, &export_hit, &output_path, false, Some(""));
+        let exported_path = msg.expect("export should succeed");
         let markdown = std::fs::read_to_string(exported_path).expect("read exported markdown");
         assert!(
             markdown.contains("indexed markdown fallback body"),
@@ -32289,11 +33615,9 @@ not jsonl",
             1,
             "indexed aider markdown body",
         );
-        let msg = export_session_markdown_task(&db_path, &export_hit, &output_path, false);
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let msg =
+            export_session_markdown_task(&db_path, &export_hit, &output_path, false, Some(""));
+        let exported_path = msg.expect("export should succeed");
         let markdown = std::fs::read_to_string(exported_path).expect("read exported markdown");
         assert!(
             markdown.contains("indexed aider markdown body"),
@@ -32337,13 +33661,10 @@ not jsonl",
             None,
             true,
             false,
-            "Session",
+            Some("Session"),
             "claude_code",
         );
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let exported_path = msg.expect("export should succeed");
 
         assert_ne!(
             exported_path, existing_path,
@@ -32405,13 +33726,10 @@ not jsonl",
             None,
             true,
             false,
-            "Shared Session",
+            Some("Shared Session"),
             "claude_code",
         );
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let exported_path = msg.expect("export should succeed");
         let html = std::fs::read_to_string(exported_path).expect("read exported html");
         assert!(
             html.contains("remote export body"),
@@ -32464,13 +33782,10 @@ not jsonl",
             None,
             true,
             false,
-            "Shared Session",
+            Some("Shared Session"),
             "claude_code",
         );
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let exported_path = msg.expect("export should succeed");
         let html = std::fs::read_to_string(exported_path).expect("read exported html");
         assert!(
             html.contains("new export body"),
@@ -32531,13 +33846,10 @@ not jsonl",
             None,
             true,
             false,
-            "Fresh Session",
+            Some("Fresh Session"),
             "claude_code",
         );
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let exported_path = msg.expect("export should succeed");
         let html = std::fs::read_to_string(exported_path).expect("read exported html");
         assert!(
             html.contains("fresh local html body"),
@@ -32593,13 +33905,10 @@ not jsonl",
             None,
             true,
             false,
-            "Indexed Session",
+            Some("Indexed Session"),
             "claude_code",
         );
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let exported_path = msg.expect("export should succeed");
         let html = std::fs::read_to_string(exported_path).expect("read exported html");
         assert!(
             html.contains("indexed html fallback body"),
@@ -32657,13 +33966,10 @@ not jsonl",
             None,
             true,
             false,
-            "Aider Session",
+            Some("Aider Session"),
             "aider",
         );
-        let exported_path = match msg {
-            CassMsg::ExportCompleted { output_path, .. } => output_path,
-            other => panic!("expected ExportCompleted, got: {other:?}"),
-        };
+        let exported_path = msg.expect("export should succeed");
         let html = std::fs::read_to_string(exported_path).expect("read exported html");
         assert!(
             html.contains("indexed aider html body"),
@@ -33396,6 +34702,23 @@ not jsonl",
             messages: Vec::new(),
             workspace: None,
         }
+    }
+
+    fn export_preview_view(content: &str) -> ConversationView {
+        let mut view = make_test_conversation_view();
+        view.convo.title = None;
+        view.convo.workspace = None;
+        view.messages.push(Message {
+            id: None,
+            idx: 0,
+            role: crate::model::types::MessageRole::User,
+            author: None,
+            created_at: None,
+            content: content.to_string(),
+            extra_json: serde_json::Value::Null,
+            snippets: Vec::new(),
+        });
+        view
     }
 
     /// Stored message ordinals are unique within a conversation.
@@ -34436,7 +35759,7 @@ not jsonl",
     }
 
     #[test]
-    fn detail_export_state_uses_visible_excerpt_when_title_and_snippet_are_empty() {
+    fn detail_export_state_masks_unverified_excerpt() {
         let app = CassApp::default();
         let mut hit = make_test_hit();
         hit.title.clear();
@@ -34447,12 +35770,10 @@ not jsonl",
 
         let state = app.detail_export_state_for_hit(&hit);
 
-        assert!(
-            state
-                .title_preview
-                .contains("export preview content fallback"),
-            "export title preview should reuse the same fallback excerpt the user already sees"
-        );
+        assert_eq!(state.title_preview, "Untitled Session");
+        assert!(!state.filename_preview.contains("fallback"));
+        let verified = ExportModalState::from_hit(&hit, &export_preview_view(&hit.content));
+        assert_eq!(verified.title_preview, "export preview content fallback");
     }
 
     #[test]
@@ -34462,13 +35783,58 @@ not jsonl",
         hit.title = "Session password=synthetic-export-title-84".into();
         hit.workspace = "/tmp/password=synthetic-export-workspace-84".into();
         let before = hit.clone();
-        let state = app.detail_export_state_for_hit(&hit);
+        let cold = app.detail_export_state_for_hit(&hit);
+        assert_eq!(cold.title_preview, "Untitled Session");
+        assert!(!cold.workspace.contains("synthetic-export"));
+        let state = ExportModalState::from_hit(&hit, &export_preview_view("ordinary message"));
         assert!(state.title_preview.contains("[REDACTED]"));
         for value in [state.title_preview, state.workspace, state.filename_preview] {
             assert!(!value.contains("synthetic-export"));
         }
         assert_eq!(hit.title, before.title);
         assert_eq!(hit.workspace, before.workspace);
+
+        let injected = format!(
+            "PRIVATEPREVIEWCANARY{}\nBase directory for this skill: /synthetic/private",
+            "界".repeat(80)
+        );
+        for field in ["title", "snippet", "content", "safe-content"] {
+            let mut hit = make_test_hit();
+            hit.title.clear();
+            hit.snippet.clear();
+            hit.content.clear();
+            match field {
+                "title" => hit.title.clone_from(&injected),
+                "snippet" => hit.snippet.clone_from(&injected),
+                "content" => hit.content.clone_from(&injected),
+                _ => {
+                    hit.title.clone_from(&injected);
+                    hit.snippet.clone_from(&injected);
+                    hit.content = "Ordinary fallback café 界".to_string();
+                }
+            }
+            let before = hit.clone();
+            let state = app.detail_export_state_for_hit(&hit);
+            assert_eq!(state.title_preview, "Untitled Session", "{field}");
+            assert_eq!(
+                state.to_export_options().title.as_deref(),
+                Some("Untitled Session")
+            );
+            assert!(state.export_title.is_none());
+            assert!(
+                !state
+                    .filename_preview
+                    .to_ascii_lowercase()
+                    .contains("privatepreviewcanary")
+            );
+            assert_eq!(hit.title, before.title);
+            assert_eq!(hit.snippet, before.snippet);
+            assert_eq!(hit.content, before.content);
+            if field == "safe-content" {
+                let verified = ExportModalState::from_hit(&hit, &export_preview_view(&hit.content));
+                assert_eq!(verified.title_preview, "Ordinary fallback café 界");
+            }
+        }
     }
 
     #[test]
@@ -34501,11 +35867,14 @@ not jsonl",
                 }
                 let before = hit.clone();
                 let state = app.detail_export_state_for_hit(&hit);
-                assert_eq!(
-                    state.title_preview,
-                    smart_truncate(&expected, 60),
-                    "{field}"
-                );
+                assert_eq!(state.title_preview, "Untitled Session", "{field}");
+                assert!(state.export_title.is_none());
+                let mut preview_hit = hit.clone();
+                preview_hit.title.clear();
+                let state = ExportModalState::from_hit(&preview_hit, &export_preview_view(&text));
+                let expected_preview =
+                    format!("{}...", expected.chars().take(56).collect::<String>());
+                assert_eq!(state.title_preview, expected_preview, "{field}");
                 assert_eq!(state.export_title.as_deref(), Some(expected.as_str()));
                 assert_eq!(
                     state.to_export_options().title.as_deref(),
@@ -34519,24 +35888,26 @@ not jsonl",
         }
         let mut hit = make_test_hit();
         hit.title = "  { \"note\": \"café 界\", \"token_count\": 42 }  ".into();
-        let state = app.detail_export_state_for_hit(&hit);
+        let view = export_preview_view("ordinary message");
+        let state = ExportModalState::from_hit(&hit, &view);
         assert_eq!(state.title_preview, hit.title.trim());
         hit.title = "ordinary prose café 界 ".repeat(20);
-        let state = app.detail_export_state_for_hit(&hit);
+        let state = ExportModalState::from_hit(&hit, &view);
         assert_eq!(state.export_title, None);
         assert_eq!(state.to_export_options().title, Some(state.title_preview));
         Ok(())
     }
 
     #[test]
-    fn detail_export_state_trims_whitespace_hit_title_when_no_cached_detail() {
+    fn detail_export_state_trims_whitespace_after_validation() {
         let app = CassApp::default();
         let mut hit = make_test_hit();
         hit.title = "   Export Session   ".to_string();
 
         let state = app.detail_export_state_for_hit(&hit);
-
-        assert_eq!(state.title_preview, "Export Session");
+        assert_eq!(state.title_preview, "Untitled Session");
+        let verified = ExportModalState::from_hit(&hit, &export_preview_view("ordinary message"));
+        assert_eq!(verified.title_preview, "Export Session");
     }
 
     #[test]
@@ -34716,6 +36087,7 @@ not jsonl",
         anchor_selected_hit_to_detail(&mut app, &mut loaded_view);
         let hit = app.selected_hit().cloned().expect("anchored selected hit");
         app.cached_detail = Some((hit.source_path.clone(), loaded_view));
+        app.export_modal_hit = Some(hit.clone());
 
         let _ = app.update(CassMsg::DetailLoadRequested { hit: hit.clone() });
 
@@ -35195,6 +36567,16 @@ not jsonl",
         app.panes[0].hits[1].source_id = "work-laptop".to_string();
         app.panes[0].hits[1].origin_kind = "ssh".to_string();
         app.panes[0].hits[1].origin_host = Some("work-laptop".to_string());
+        app.panes[0].hits[0].content = "Ordinary indexed message.".to_string();
+        app.panes[0].hits[0].title = "Title password=fixture-bulk-title-credential".to_string();
+        app.panes[0].hits[0].workspace =
+            "/shared/password=fixture-bulk-workspace-credential".to_string();
+        app.panes[0].hits[0].snippet =
+            "**DB_PASSWORD**=fixture-bulk-highlighted-credential".to_string();
+        app.panes[0].hits[1].content =
+            r#"{"registration_token":"fixture-bulk-body-credential"}"#.to_string();
+        app.panes[0].hits[1].title = "fixture-bulk-body-credential".to_string();
+        app.panes[0].hits[1].snippet = "... fixture-bulk-**body-credential** ...".to_string();
 
         app.selected = app.panes[0]
             .hits
@@ -35214,6 +36596,28 @@ not jsonl",
         assert_eq!(rows[1]["origin_host"], "work-laptop");
         assert!(rows[0].get("content_hash").is_some());
         assert!(rows[1].get("created_at").is_some());
+        // The existing capture checks the model's production export payload;
+        // it does not establish operating-system clipboard integration.
+        for secret in [
+            "fixture-bulk-title-credential",
+            "fixture-bulk-workspace-credential",
+            "fixture-bulk-highlighted-credential",
+            "fixture-bulk-body-credential",
+        ] {
+            assert!(!copied.contains(secret), "bulk action exposed {secret}");
+        }
+        assert_eq!(rows[1]["title"], "[REDACTED]");
+        assert_eq!(rows[1]["snippet"], "[REDACTED]");
+        assert!(
+            app.panes[0].hits[0]
+                .title
+                .contains("fixture-bulk-title-credential")
+        );
+        assert!(
+            app.panes[0].hits[1]
+                .content
+                .contains("fixture-bulk-body-credential")
+        );
     }
 
     #[test]
@@ -44458,6 +45862,94 @@ See also: [RFC-2847](https://internal/rfc/2847) for the full design doc.
     }
 
     #[test]
+    fn export_password_visibility_keeps_backspace_and_resets_mask() {
+        use ftui::core::input_parser::InputParser;
+
+        let send = |app: &mut CassApp, bytes: &[u8]| {
+            for event in InputParser::new().parse(bytes) {
+                let _ = app.update(CassMsg::from(event));
+            }
+        };
+        let mut app = app_with_hits(1);
+        let _ = app.update(CassMsg::MacroRecordingToggled);
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        send(&mut app, b"\x1bx\t\t\t");
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert_eq!(state.focused, ExportField::Password);
+        assert!(!state.password_visible);
+
+        send(&mut app, b"qa\x1bx\x08");
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert_eq!(state.password, "q");
+        assert!(state.password_visible);
+        assert_eq!(
+            app.macro_recorder
+                .as_ref()
+                .expect("recording")
+                .event_count(),
+            3
+        );
+
+        send(&mut app, b"\x1bx");
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert!(!state.password_visible);
+        send(&mut app, b"\x1bx\t\x1b[Z"); // Reveal, Tab, Shift+Tab.
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert_eq!(state.focused, ExportField::Password);
+        assert!(!state.password_visible);
+
+        send(&mut app, b"\x1bx");
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert!(state.encrypt);
+        assert!(!state.password_visible);
+        assert!(state.password.is_empty());
+    }
+
+    #[test]
+    fn macro_recording_skips_repeated_password_input_and_late_release() {
+        use ftui::{Event, KeyCode, KeyEvent, KeyEventKind};
+
+        let mut app = app_with_hits(1);
+        let _ = app.update(CassMsg::MacroRecordingToggled);
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        let state = app.export_modal_state.as_mut().expect("open export form");
+        state.focused = ExportField::Password;
+
+        let typing = KeyEvent::new(KeyCode::Char('q'));
+        let repeat = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..typing
+        };
+        for event in [typing, repeat, KeyEvent::new(KeyCode::Backspace)] {
+            let _ = app.update(CassMsg::from(Event::Key(event)));
+        }
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert_eq!(state.password, "q");
+
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab));
+        let _ = app.update(CassMsg::from(tab.clone()));
+        let state = app.export_modal_state.as_ref().expect("open export form");
+        assert_eq!(state.focused, ExportField::ShowTimestamps);
+
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..typing
+        };
+        let _ = app.update(CassMsg::from(Event::Key(release)));
+        let macro_recording = app
+            .macro_recorder
+            .take()
+            .expect("recording active")
+            .finish();
+        assert_eq!(macro_recording.len(), 1);
+        assert_eq!(macro_recording.events()[0].event, tab);
+    }
+
+    #[test]
     fn macro_recording_toggle_stops_and_saves() {
         let mut app = CassApp::default();
 
@@ -44541,6 +46033,48 @@ See also: [RFC-2847](https://internal/rfc/2847) for the full design doc.
         assert!(app.macro_playback.is_none());
         // The cmd should contain batch with messages.
         assert!(!matches!(cmd, ftui::Cmd::None));
+    }
+
+    #[test]
+    fn macro_playback_password_paste_stays_out_of_live_recorders() {
+        use ftui::core::input_parser::InputParser;
+
+        let mut app = app_with_hits(1);
+        let _ = app.update(CassMsg::MacroRecordingToggled);
+        app.launch_macro_recorder = Some(MacroRecorder::new("launch-recording"));
+        let _ = app.update(CassMsg::ExportModalOpened);
+        let _ = app.update(CassMsg::ExportFieldToggled(ExportField::Encrypt));
+        for _ in 0..3 {
+            let _ = app.update(CassMsg::ExportFocusMoved { forward: true });
+        }
+
+        let mut replay = MacroRecorder::new("previous-recording");
+        let events = InputParser::new().parse(b"\x1bm\x1bx\x1b[200~synthetic-replay-only\x1b[201~");
+        for event in events {
+            replay.record_event_with_delay(event, Duration::ZERO);
+        }
+        app.macro_playback = Some(MacroPlayback::new(replay.finish()));
+        let ftui::Cmd::Batch(cmds) = app.update(CassMsg::Tick) else {
+            panic!("expected queued playback messages");
+        };
+        let mut recording_toggle_queued = false;
+        for cmd in cmds {
+            let ftui::Cmd::Msg(msg) = cmd else {
+                continue;
+            };
+            if matches!(msg, CassMsg::MacroRecordingToggled) {
+                recording_toggle_queued = true;
+                continue;
+            }
+            let _ = app.update(msg);
+        }
+
+        assert_eq!(app.macro_recorder.as_ref().unwrap().event_count(), 0);
+        assert_eq!(app.launch_macro_recorder.as_ref().unwrap().event_count(), 0);
+        let state = app.export_modal_state.as_ref().unwrap();
+        assert_eq!(state.password, "synthetic-replay-only");
+        assert!(!state.password_visible);
+        assert!(!recording_toggle_queued);
     }
 
     #[test]

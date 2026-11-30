@@ -10,7 +10,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use frankensearch::index::{HnswConfig, HnswIndex, VectorIndex};
 
-use crate::search::vector_index::{SemanticAnnUnavailableReason, VECTOR_INDEX_DIR};
+use crate::search::semantic_manifest::{
+    ArtifactRecord, SemanticCurrentPointerV1, SemanticManifest, TierKind,
+    semantic_shard_artifact_path_is_safe,
+};
+use crate::search::vector_index::{
+    SemanticAnnUnavailableReason, VECTOR_INDEX_DIR, vector_index_path,
+};
 
 /// Bounded ANN readiness for one selected exact FSVI cohort.
 ///
@@ -189,6 +195,234 @@ pub fn hnsw_index_path(data_dir: &Path, embedder_id: &str) -> PathBuf {
     data_dir
         .join(VECTOR_INDEX_DIR)
         .join(format!("hnsw-{embedder_id}.chsw"))
+}
+
+pub(crate) struct HnswMaintenancePath {
+    pub(crate) path: PathBuf,
+    pub(crate) relative_path: String,
+}
+
+fn maintenance_path_identity(path: &Path, cwd: &Path) -> Result<PathBuf> {
+    let absolute = cwd.join(path);
+    let mut pending: std::collections::VecDeque<_> = absolute
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    // canonicalize alone cannot reserve a missing archive reached through a
+    // dangling symlink. Follow existing links even when their targets are
+    // absent, preserving link/.. semantics and refusing cycles or unreadable
+    // identities instead of treating them as unrelated output names.
+    while let Some(part) = pending.pop_front() {
+        for component in Path::new(&part).components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    resolved.push(component.as_os_str());
+                }
+                std::path::Component::Normal(_) => {
+                    resolved.push(component.as_os_str());
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            anyhow::ensure!(
+                                links < 40,
+                                "HNSW path identity exceeds the symbolic-link resolution limit"
+                            );
+                            links += 1;
+                            let target = std::fs::read_link(&resolved)
+                                .context("reading protected HNSW path identity link")?;
+                            resolved.pop();
+                            for component in target.components().rev() {
+                                pending.push_front(component.as_os_str().to_os_string());
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error).context("inspecting protected HNSW path identity");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(crate::normalize_path_identity(&resolved))
+}
+
+fn portable_path_key(path: &Path, cwd: &Path) -> Result<Vec<String>> {
+    Ok(maintenance_path_identity(path, cwd)?
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect())
+}
+
+/// Maintain the accelerator selected by the same ledger as its vector source.
+/// Revocation changes readiness, not ownership of the declared path. Only an
+/// absent or differently bound declaration permits the conventional location.
+/// This resolves paths and checks file identities without opening SQLite.
+pub(crate) fn hnsw_maintenance_path(
+    data_dir: &Path,
+    db_path: &Path,
+    manifest: &SemanticManifest,
+    tier: TierKind,
+    artifact: &ArtifactRecord,
+) -> Result<HnswMaintenancePath> {
+    anyhow::ensure!(
+        artifact.tier == tier,
+        "semantic artifact tier does not match its ledger slot"
+    );
+    let relative_path = if let Some(record) = manifest
+        .hnsw
+        .as_ref()
+        .filter(|record| record.base_tier == tier && record.embedder_id == artifact.embedder_id)
+    {
+        record.index_path.clone()
+    } else {
+        hnsw_index_path(data_dir, &artifact.embedder_id)
+            .strip_prefix(data_dir)?
+            .to_string_lossy()
+            .into_owned()
+    };
+    anyhow::ensure!(
+        semantic_shard_artifact_path_is_safe(&relative_path),
+        "HNSW accelerator path is not a safe relative path: {relative_path:?}"
+    );
+    let path = data_dir.join(&relative_path);
+    // Independent title and immutable semantic publications have their own
+    // writers. Historical, unselected artifacts remain protected as well.
+    let mut components = Path::new(&relative_path).components();
+    let is_publication_namespace = components.next().is_some_and(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("vector_index")
+    }) && components.next().is_some_and(|component| {
+        let component = component.as_os_str().to_string_lossy();
+        ["titles", "served", "generations"]
+            .iter()
+            .any(|namespace| component.eq_ignore_ascii_case(namespace))
+    });
+    anyhow::ensure!(
+        !is_publication_namespace,
+        "HNSW accelerator path collides with a reserved semantic publication namespace: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        crate::search::semantic_manifest::selection::optional_ann_path_is_safe(data_dir, &path),
+        "HNSW accelerator path has an unsafe entry or parent: {}",
+        path.display()
+    );
+
+    // A manifest controls the accelerator location, not permission to replace
+    // its source vectors, canonical history, publication ledger or privacy fence.
+    let cwd = std::env::current_dir()?;
+    let database_identity = maintenance_path_identity(db_path, &cwd)?;
+    let mut protected = vec![
+        db_path.to_path_buf(),
+        SemanticManifest::path(data_dir),
+        SemanticCurrentPointerV1::path(data_dir),
+        data_dir.join("vector_index/semantic_manifest.json.lock"),
+        data_dir.join("vector_index/semantic_shards.json"),
+        data_dir.join("vector_index/current.lock"),
+        data_dir.join("index-run.lock"),
+        data_dir.join("semantic-backfill-artifacts.lock"),
+        crate::search::privacy::state_path_for_database(db_path),
+        crate::search::privacy::state_path_for_database(&database_identity),
+    ];
+    // Engines may derive sidecar names from the resolved database filename.
+    // Reserve both spellings; appending a suffix to an alias alone misses the
+    // target's WAL/SHM/journal when the database itself is a symbolic link.
+    for database in [db_path, database_identity.as_path()] {
+        // The writer lease owns its open inode. Replacing this pathname with
+        // an accelerator would let another writer acquire a fresh inode while
+        // the first writer still holds the original exclusive lock.
+        for suffix in ["-wal", "-shm", "-journal", ".cass-index-run.lock"] {
+            let mut sidecar = database.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            protected.push(PathBuf::from(sidecar));
+        }
+    }
+    for record in [manifest.fast_tier.as_ref(), manifest.quality_tier.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if semantic_shard_artifact_path_is_safe(&record.index_path) {
+            protected.push(data_dir.join(&record.index_path));
+        }
+        protected.push(vector_index_path(data_dir, &record.embedder_id));
+    }
+    for certificate in manifest.coverage.values() {
+        for relative in [&certificate.artifact_path, &certificate.parent_path] {
+            if semantic_shard_artifact_path_is_safe(relative) {
+                protected.push(data_dir.join(relative));
+            }
+        }
+    }
+    let candidate_metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("inspecting HNSW accelerator path"),
+    };
+    if candidate_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.is_file())
+    {
+        let file =
+            crate::search::semantic_coverage::open_semantic_proof_file(data_dir, &relative_path)?;
+        let links =
+            crate::search::semantic_manifest::semantic_file_link_count(&file, &file.metadata()?)?;
+        anyhow::ensure!(
+            links.is_none_or(|links| links == 1),
+            "HNSW accelerator path is hard-linked to another artifact: {}",
+            path.display()
+        );
+    }
+    // Reserve names before they exist, including aliases through existing or
+    // dangling links and case-insensitive spellings.
+    let candidate_key = portable_path_key(&path, &cwd)?;
+    for protected_path in protected {
+        anyhow::ensure!(
+            candidate_key != portable_path_key(&protected_path, &cwd)?,
+            "HNSW accelerator path collides with protected archive data: {}",
+            protected_path.display()
+        );
+        let Some(candidate) = candidate_metadata
+            .as_ref()
+            .filter(|metadata| metadata.is_file())
+        else {
+            continue;
+        };
+        let protected_metadata = match std::fs::metadata(&protected_path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("inspecting protected archive path"),
+        };
+        #[cfg(unix)]
+        let aliases = {
+            use std::os::unix::fs::MetadataExt;
+            candidate.dev() == protected_metadata.dev()
+                && candidate.ino() == protected_metadata.ino()
+        };
+        #[cfg(not(unix))]
+        let aliases = {
+            let _ = (candidate, protected_metadata);
+            same_file::is_same_file(&path, &protected_path)?
+        };
+        anyhow::ensure!(
+            !aliases,
+            "HNSW accelerator path aliases protected archive data: {}",
+            protected_path.display()
+        );
+    }
+    Ok(HnswMaintenancePath {
+        path,
+        relative_path,
+    })
 }
 
 /// Admissibility of the persisted accelerator, using the runtime's native-only
@@ -434,6 +668,66 @@ mod tests {
             assert_eq!(rejected.reason_code(), Some(reason.code()));
             assert_eq!(rejected.reason(), Some(reason));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn protected_path_identity_follows_missing_targets_and_relative_link_chains() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("data"))?;
+        let target = root.join("data/uncreated/archive.sqlite3");
+        let directory_alias = root.join("directory-alias");
+        std::os::unix::fs::symlink("data/uncreated", &directory_alias)?;
+        let leaf_alias = root.join("leaf-alias");
+        std::os::unix::fs::symlink("directory-alias/archive.sqlite3", &leaf_alias)?;
+        let chain_alias = root.join("chain-alias");
+        std::os::unix::fs::symlink(&leaf_alias, &chain_alias)?;
+        let expected = portable_path_key(&target, root)?;
+        for alias in [
+            directory_alias.join("archive.sqlite3"),
+            leaf_alias,
+            chain_alias,
+            root.join("not-created/../leaf-alias"),
+        ] {
+            assert_eq!(portable_path_key(&alias, root)?, expected);
+        }
+        assert_ne!(
+            portable_path_key(&root.join("other.sqlite3"), root)?,
+            expected
+        );
+        fs::create_dir_all(root.join("different/nested"))?;
+        std::os::unix::fs::symlink("different/nested", root.join("existing-link"))?;
+        assert_eq!(
+            portable_path_key(&root.join("existing-link/../missing.sqlite3"), root)?,
+            portable_path_key(&root.join("different/missing.sqlite3"), root)?
+        );
+        assert!(!target.exists());
+        fs::create_dir(root.join("data/uncreated"))?;
+        fs::write(&target, b"canonical archive control")?;
+        assert_eq!(portable_path_key(&target, root)?, expected);
+        assert_eq!(
+            portable_path_key(&root.join("chain-alias"), root)?,
+            expected
+        );
+        assert_eq!(fs::read(target)?, b"canonical archive control");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn protected_path_identity_refuses_symbolic_link_cycles() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::os::unix::fs::symlink(&second, &first)?;
+        std::os::unix::fs::symlink(&first, &second)?;
+        let error = portable_path_key(&first, temp.path()).expect_err("cycle must be refused");
+        assert!(error.to_string().contains("resolution limit"));
+        assert!(portable_path_key(&first.join("missing.sqlite3"), temp.path()).is_err());
+        assert!(fs::symlink_metadata(first)?.file_type().is_symlink());
+        assert!(fs::symlink_metadata(second)?.file_type().is_symlink());
+        Ok(())
     }
 
     #[test]

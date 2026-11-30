@@ -7,8 +7,9 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
+use crate::model::types::Message;
 use crate::search::query::SearchHit;
 
 /// Sharing policy applied before raw or archived conversation data is rendered.
@@ -28,10 +29,13 @@ impl ExportPrivacy {
     }
 
     pub(crate) fn redact_messages(&mut self, messages: &mut [Value]) {
-        if self.include_secrets {
-            return;
-        }
         for message in messages {
+            self.redact_message(message);
+        }
+    }
+
+    pub(crate) fn redact_message(&mut self, message: &mut Value) {
+        if !self.include_secrets {
             let redacted = crate::indexer::redact_secrets::redact_json(message);
             self.redaction_applied |= redacted != *message;
             *message = redacted;
@@ -70,30 +74,575 @@ impl ExportPrivacy {
     }
 }
 
-/// Whole-message skill and hook injections excluded from handoffs and exports
-/// unless the caller explicitly opts in. Inspect the full message before any
-/// excerpt truncation so a retained suffix cannot hide its injection marker.
+const SKILL_DIRECTORY_MARKER: &str = "Base directory for this skill:";
+pub(crate) const SAFE_HTML_EXPORT_FILENAME: &str = "conversation-export.html";
+pub(crate) const SAFE_MARKDOWN_EXPORT_FILENAME: &str = "conversation-export.md";
+
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct ExportInjections {
+    /// Include the full content of injected skills.
+    #[arg(long)]
+    pub include_skills: bool,
+    /// Include injected system reminders and hook metadata.
+    #[arg(long)]
+    pub include_system_reminders: bool,
+}
+
+impl ExportInjections {
+    #[cfg(test)]
+    pub(crate) const INCLUDE_ALL: Self = Self {
+        include_skills: true,
+        include_system_reminders: true,
+    };
+
+    fn excludes(self, content: &str) -> bool {
+        (!self.include_skills && content.contains(SKILL_DIRECTORY_MARKER))
+            || (!self.include_system_reminders
+                && (content.contains("<system-reminder>")
+                    || content.contains(
+                        "The following skills are available for use with the Skill tool:",
+                    )
+                    || has_hook_match_metadata(content)
+                    || content.contains("<!-- skillInjection:")))
+    }
+
+    fn excludes_raw(self, message: &Value) -> bool {
+        (!self.include_skills || !self.include_system_reminders)
+            && self.excludes(&message.to_string())
+    }
+
+    fn excludes_archived(self, message: &Message) -> bool {
+        self.excludes(&message.content)
+            || (!message.extra_json.is_null() && self.excludes_raw(&message.extra_json))
+    }
+
+    fn excludes_record(self, raw: &Value, archived: Option<&Message>) -> bool {
+        self.excludes_raw(raw) || archived.is_some_and(|message| self.excludes_archived(message))
+    }
+
+    pub(crate) fn excludes_title(self, title: &str, raw: &[Value], archived: &[Message]) -> bool {
+        if self.include_skills && self.include_system_reminders {
+            return false;
+        }
+        self.excludes(title)
+            || derived_title_prefix(title).is_some_and(|prefix| {
+                archived.iter().any(|message| {
+                    message.content.trim_start().starts_with(prefix)
+                        && self.excludes_archived(message)
+                }) || raw.iter().any(|message| {
+                    crate::extract_text_content(message)
+                        .trim_start()
+                        .starts_with(prefix)
+                        && self.excludes_raw(message)
+                })
+            })
+    }
+}
+
+// Handle the textual marker, JSON object keys, and JSON archived as a string.
+fn has_hook_match_metadata(content: &str) -> bool {
+    content.contains("matchedSkills")
+        && content.split("skillInjection").skip(1).any(|tail| {
+            tail.trim_start_matches(['\\', '"'])
+                .trim_start()
+                .starts_with(':')
+        })
+}
+
+/// Whole-message skill and hook injections omitted from handoffs and previews.
 pub(crate) fn is_skill_injection(content: &str) -> bool {
-    content.contains("Base directory for this skill:")
-        || content.contains("<system-reminder>")
-        || content.contains("The following skills are available for use with the Skill tool:")
-        || (content.contains("skillInjection:") && content.contains("matchedSkills"))
-        || content.contains("<!-- skillInjection:")
+    ExportInjections::default().excludes(content)
 }
 
-/// Inspect the complete source record, including tool data and metadata.
-/// Serialization also preserves paired hook markers split across fields.
-pub(crate) fn message_is_skill_injection(message: &Value) -> bool {
-    is_skill_injection(&message.to_string())
+/// A normalized archive row can retain a marker only in its source envelope.
+pub(crate) fn archived_message_is_skill_injection(message: &Message) -> bool {
+    ExportInjections::default().excludes_archived(message)
 }
 
-/// Convert complete source messages after the caller applies export privacy.
-/// Keep tool extraction and exclusion identical for CLI and TUI exports.
+/// Generated titles can preserve the start of a skill message after its
+/// marker was truncated or was kept only in the archived envelope.
+fn derived_title_prefix(title: &str) -> Option<&str> {
+    let title = title.trim();
+    let prefix = title
+        .strip_suffix('…')
+        .or_else(|| title.strip_suffix("..."))
+        .unwrap_or(title)
+        .trim_end();
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+pub(crate) fn title_is_skill_injection(title: &str, archived: &[Message]) -> bool {
+    ExportInjections::default().excludes_title(title, &[], archived)
+}
+
+pub(crate) fn raw_title_is_skill_injection(title: &str, messages: &[Value]) -> bool {
+    ExportInjections::default().excludes_title(title, messages, &[])
+}
+
+/// Pi-family fallback titles can come from the first indexed message's
+/// searchable text, even when the corresponding tool is hidden in an export.
+pub(crate) fn archived_title_has_hidden_pi_tools(
+    title: &str,
+    view: &crate::ui::data::ConversationView,
+    projected: impl IntoIterator<Item: Borrow<Value>>,
+) -> bool {
+    if !matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp") {
+        return false;
+    }
+    for (archived, message) in view.messages.iter().zip(projected) {
+        let message = message.borrow();
+        if title_matches_hidden_pi_tools(
+            title,
+            &crate::extract_role(message),
+            &archived.content,
+            message,
+        ) {
+            return true;
+        }
+        // The modal skips empty and injected messages when deriving a title.
+        if !archived.content.trim().is_empty() && !archived_message_is_skill_injection(archived) {
+            break;
+        }
+    }
+    false
+}
+
+pub(crate) fn raw_title_has_hidden_pi_tools(title: &str, agent: &str, messages: &[Value]) -> bool {
+    if !matches!(agent, "pi_agent" | "omp") {
+        return false;
+    }
+    for message in messages {
+        if message.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(content) = message.pointer("/message/content") else {
+            continue;
+        };
+        let searchable =
+            franken_agent_detection::connectors::pi_wire::flatten_message_content(content);
+        if title_matches_hidden_pi_tools(title, &crate::extract_role(message), &searchable, message)
+        {
+            return true;
+        }
+        if !searchable.trim().is_empty() && !ExportInjections::default().excludes_raw(message) {
+            break;
+        }
+    }
+    false
+}
+
+fn title_matches_hidden_pi_tools(
+    title: &str,
+    role: &str,
+    searchable: &str,
+    rendered: &Value,
+) -> bool {
+    let Some(prefix) = derived_title_prefix(title) else {
+        return false;
+    };
+    let searchable = searchable.trim_start();
+    if role != "tool" && (role != "assistant" || !searchable.contains("[Tool:")) {
+        return false;
+    }
+
+    // TUI writers receive a title that has already passed credential redaction.
+    // Its fallback title can span lines. Preserve raw matching for CLI titles
+    // and compare the visible text using the same form as the matched source.
+    let compare_redacted = !searchable.starts_with(prefix);
+    let mut privacy = ExportPrivacy::new(false);
+    let mut source = Cow::Borrowed(searchable);
+    if compare_redacted {
+        privacy.redact_text(source.to_mut());
+    }
+    let source = source.trim_start();
+    if !source.starts_with(prefix) {
+        return false;
+    }
+    if role == "tool" {
+        return true;
+    }
+
+    // A flattened tool block can follow ordinary text. Inspect the matched
+    // source lines so a preview that cuts through the marker still overlaps it.
+    let mut line_start = 0;
+    let mut overlaps_tool_line = false;
+    for line in source.split_inclusive('\n') {
+        if line_start >= prefix.len() {
+            break;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[Tool:") && line_start + (line.len() - trimmed.len()) < prefix.len()
+        {
+            overlaps_tool_line = true;
+            break;
+        }
+        line_start += line.len();
+    }
+    if !overlaps_tool_line {
+        return false;
+    }
+
+    let mut visible = crate::extract_text_content_without_tool_blocks(rendered);
+    if compare_redacted {
+        privacy.redact_text(&mut visible);
+    }
+    !std::iter::once(0)
+        .chain(visible.match_indices('\n').map(|(index, _)| index + 1))
+        .any(|start| {
+            visible[start..]
+                .trim_start_matches(|ch: char| ch != '\n' && ch.is_whitespace())
+                .starts_with(prefix)
+        })
+}
+
+// Only use a path basename with the syntax of a skill identifier. Never copy
+// prose, the absolute path, or source record metadata into the replacement.
+fn skill_placeholder(message: &Value) -> Option<Value> {
+    if crate::extract_role(message) != "user" {
+        return None;
+    }
+    let content = crate::extract_text_content_without_tool_blocks(message);
+    let directory = content
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(SKILL_DIRECTORY_MARKER))?
+        .trim()
+        .trim_end_matches(['/', '\\']);
+    let name = directory.rsplit(['/', '\\']).next().filter(|name| {
+        name.len() <= 64
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    });
+    Some(serde_json::json!({
+        "role": "system",
+        "content": format!("[Skill loaded: {}]", name.unwrap_or("unknown")),
+    }))
+}
+
+/// Apply the policy before credential redaction can erase an injection marker.
+/// Keep source indexes for HTML rendering and indexed record lookup.
+pub(crate) fn select_export_records<'a>(
+    raw_messages: &'a mut [Value],
+    archived_messages: Option<&'a [Message]>,
+    injections: ExportInjections,
+) -> impl Iterator<Item = (usize, &'a mut Value)> {
+    raw_messages
+        .iter_mut()
+        .enumerate()
+        .filter_map(move |(index, message)| {
+            let archived = archived_messages.and_then(|archived| archived.get(index));
+            if injections.excludes_record(message, archived) {
+                let reminders = ExportInjections {
+                    include_skills: true,
+                    ..injections
+                };
+                if injections.include_skills || reminders.excludes_record(message, archived) {
+                    return None;
+                }
+                *message = skill_placeholder(message)?;
+            }
+            Some((index, message))
+        })
+}
+
+/// Project one conversation turn without retaining its source envelope.
+///
+/// This is an export-only view: callers keep the source records and canonical
+/// rows unchanged. An allowlist is essential here because removing a top-level
+/// tool field would leave arguments/results in nested metadata in JSON exports.
+/// `source_index` is the original record position, not a renumbered output row;
+/// `message_index` is the one-based canonical follow-up ordinal, present only
+/// when the archive supplied a valid zero-based message index.
+pub(crate) fn messages_only_record(
+    source_index: usize,
+    raw: &Value,
+    archived: Option<&Message>,
+) -> Option<Value> {
+    project_messages_only_record(source_index, raw, archived, false)
+}
+
+/// Project a trusted loader's flattened content when original blocks are lost.
+/// This choice belongs to the caller, never to a field in an untrusted record.
+pub(crate) fn messages_only_flattened_record(source_index: usize, raw: &Value) -> Option<Value> {
+    project_messages_only_record(source_index, raw, None, true)
+}
+
+fn project_messages_only_record(
+    source_index: usize,
+    raw: &Value,
+    archived: Option<&Message>,
+    flattened_source: bool,
+) -> Option<Value> {
+    let raw_role = crate::extract_role(raw);
+    // Selection can replace an injected skill with a system placeholder.
+    // Never reconstruct its omitted original from an archived user-role row.
+    if !matches!(raw_role.as_str(), "user" | "assistant") {
+        return None;
+    }
+    let role = archived.map_or_else(
+        || raw_role,
+        |message| crate::role_to_export_string(&message.role),
+    );
+    if !matches!(role.as_str(), "user" | "assistant") {
+        return None;
+    }
+
+    // Searchable archive text may flatten a mixed text/tool message. Recover
+    // its preserved content blocks before selecting prose, including legacy
+    // raw-line envelopes. A recognized tool-only content value is final: do
+    // not fall back to flattened text when it produces no visible message.
+    let preserved = archived
+        .and_then(|message| {
+            crate::storage::sqlite::message_extra_to_source_jsonl_line(&message.extra_json)
+        })
+        .and_then(|line| serde_json::from_str::<Value>(&line).ok());
+    let preserved_source = preserved.as_ref().filter(|event| {
+        crate::extract_role(event) == role
+            && (messages_only_nonprose_envelope(event) || messages_only_content(event).is_some())
+    });
+    let is_cline_sdk =
+        |extra: &Value| extra.pointer("/cass/cline_sdk").and_then(Value::as_bool) == Some(true);
+    if preserved_source.is_none()
+        && (preserved.as_ref().is_some_and(is_cline_sdk)
+            || archived.is_some_and(|message| is_cline_sdk(&message.extra_json)))
+    {
+        // Cline SDK's compact archive metadata loses the original block
+        // boundaries and does not distinguish prose from unmarked reasoning,
+        // file contents or mixed tool results. Even tool_call_count == 0 is
+        // insufficient evidence. Keep this unrecoverable turn in the archive
+        // but omit it from the strict view instead of presenting tool data as
+        // a prompt or reply.
+        return None;
+    }
+    let source = preserved_source.unwrap_or(raw);
+    if messages_only_nonprose_envelope(source)
+        || messages_only_nonprose_envelope(messages_only_body(source)?)
+    {
+        // Reasoning and tool-directed messages can carry ordinary text blocks.
+        // A preserved nonprose envelope is authoritative even when the archive
+        // also has flattened text; never fall back to that text.
+        return None;
+    }
+    let source_content = messages_only_content(source)?;
+    let mut content = messages_only_text(source_content);
+    let legacy_prefix = (flattened_source || (archived.is_some() && preserved_source.is_none()))
+        && source_content.is_string()
+        && {
+            let prefix = messages_only_legacy_prefix(&content);
+            let shortened = prefix.len() != content.len();
+            if shortened {
+                content = prefix.to_string();
+            }
+            // Pi's ordinary renderer may have already removed the same
+            // flattened suffix. Compare only to label the loss; never copy
+            // anything from the original canonical text back into this view.
+            shortened
+                || archived.is_some_and(|message| {
+                    let original_prefix = messages_only_legacy_prefix(&message.content);
+                    original_prefix.len() != message.content.len()
+                        && original_prefix.starts_with(&content)
+                })
+        };
+    if content.trim().is_empty() {
+        return None;
+    }
+
+    let mut projected = serde_json::json!({
+        "role": role,
+        "content": content,
+        "source_index": source_index,
+    });
+    if legacy_prefix {
+        projected["content_projection"] = Value::from("legacy-visible-prefix");
+    }
+    if let Some(message_index) = archived
+        .and_then(|message| message.idx.checked_add(1))
+        .filter(|index| *index > 0)
+    {
+        projected["message_index"] = Value::from(message_index);
+    }
+    if let Some(timestamp) = archived
+        .and_then(|message| message.created_at)
+        .or_else(|| crate::extract_message_timestamp(source))
+        .or_else(|| crate::extract_message_timestamp(raw))
+    {
+        projected["timestamp"] = Value::from(timestamp);
+    }
+    if let Some(id) = messages_only_body(source)
+        .and_then(|body| body.get("id"))
+        .or_else(|| source.get("id"))
+        .or_else(|| source.get("uuid"))
+        .filter(|id| id.is_string() || id.is_number())
+    {
+        projected["id"] = id.clone();
+    }
+    Some(projected)
+}
+
+fn messages_only_legacy_prefix(content: &str) -> &str {
+    // Some older connectors retained only flattened search text. Once a tool
+    // description/argument or reasoning segment begins, its newlines cannot
+    // be distinguished from later prose without the original content blocks.
+    // Preserve only the known prefix; never guess a boundary that could copy
+    // tool data back into the export. Structured/string source envelopes are
+    // exempt so literal discussions of these markers remain intact.
+    let prefix = crate::without_flattened_tool_suffix(content);
+    let mut offset = 0;
+    for line in prefix.split_inclusive('\n') {
+        let text = line.trim_start();
+        if text.starts_with("[Tool:")
+            || text.starts_with("[Tool Output]")
+            || text.starts_with("[Patch]")
+            || text.starts_with("[Thinking]")
+            || text.starts_with("[Reasoning]")
+        {
+            return prefix[..offset].trim_end_matches(['\r', '\n']);
+        }
+        offset += line.len();
+    }
+    prefix
+}
+
+fn messages_only_content(record: &Value) -> Option<&Value> {
+    let body = messages_only_body(record)?;
+    if messages_only_nonprose_envelope(record) || messages_only_nonprose_envelope(body) {
+        // A role-less tool envelope can sit inside a user event. Keep it as a
+        // typed, non-text block so the preserved source is recognized and its
+        // empty projection cannot fall back to flattened canonical tool text.
+        Some(body)
+    } else {
+        body.get("content")
+    }
+}
+
+fn messages_only_nonprose_envelope(body: &Value) -> bool {
+    // Some providers use ordinary message/text types for reasoning and tool
+    // dispatch, distinguished only by channel or destination metadata. Keep
+    // public commentary/final replies and ordinary conversational recipients.
+    if matches!(
+        body.get("channel").and_then(Value::as_str),
+        Some("analysis" | "reasoning" | "thinking")
+    ) || body
+        .get("recipient")
+        .and_then(Value::as_str)
+        .is_some_and(|recipient| !matches!(recipient, "all" | "user" | "assistant"))
+    {
+        return true;
+    }
+    matches!(
+        body.get("type").and_then(Value::as_str),
+        Some(
+            "tool"
+                | "tool_use"
+                | "tool_result"
+                | "tool_call"
+                | "toolCall"
+                | "toolResult"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "web_search_call"
+                | "web_search_end"
+                | "thinking"
+                | "reasoning"
+                | "patch"
+        )
+    )
+}
+
+fn messages_only_body(record: &Value) -> Option<&Value> {
+    // Follow the role extractor's envelope precedence. A second envelope must
+    // not smuggle its content into a record classified by a different role.
+    if let Some(role) = record.get("role").and_then(Value::as_str) {
+        if record.get("content").is_none() {
+            // Cursor agent transcripts put the role on the outer event but
+            // the content on a role-less message object. This is the same
+            // turn, unlike an explicitly conflicting nested envelope.
+            for key in ["message", "payload"] {
+                if let Some(body) = record.get(key)
+                    && (body.get("content").is_some() || messages_only_nonprose_envelope(body))
+                    && body
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .is_none_or(|nested| {
+                            crate::normalized_export_role(nested)
+                                == crate::normalized_export_role(role)
+                        })
+                    && (matches!(
+                        body.get("type").and_then(Value::as_str),
+                        None | Some("message" | "user" | "assistant")
+                    ) || messages_only_nonprose_envelope(body))
+                {
+                    return Some(body);
+                }
+            }
+        }
+        return Some(record);
+    }
+    for key in ["message", "payload"] {
+        if let Some(body) = record.get(key)
+            && body.get("role").is_some_and(Value::is_string)
+        {
+            return Some(body);
+        }
+    }
+    if matches!(
+        record.get("type").and_then(Value::as_str),
+        Some("user" | "assistant")
+    ) {
+        if record.get("content").is_some() {
+            return Some(record);
+        }
+        for key in ["message", "payload"] {
+            if let Some(body) = record.get(key)
+                && (body.get("content").is_some() || messages_only_nonprose_envelope(body))
+                && (matches!(
+                    body.get("type").and_then(Value::as_str),
+                    None | Some("message" | "user" | "assistant")
+                ) || messages_only_nonprose_envelope(body))
+            {
+                return Some(body);
+            }
+        }
+    }
+    None
+}
+
+fn messages_only_text(content: &Value) -> String {
+    // The ordinary no-tools renderer also retains reasoning blocks. This
+    // stricter view contains just prompts and replies, so use only text blocks
+    // and never recursively flatten tool results, thinking or attachments.
+    if let Some(blocks) = content.as_array() {
+        blocks
+            .iter()
+            .filter_map(messages_only_text_block)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        messages_only_text_block(content)
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+fn messages_only_text_block(block: &Value) -> Option<&str> {
+    if messages_only_nonprose_envelope(block) {
+        None
+    } else {
+        crate::export_text_block(block)
+    }
+}
+
+/// Convert the selected source records after the caller redacts credentials.
 pub(crate) fn html_messages_from_raw<'a>(
     raw_messages: impl IntoIterator<Item = (usize, &'a Value)>,
     include_tools: bool,
-    include_skills: bool,
-    pi_family_export: bool,
 ) -> Vec<crate::html_export::Message> {
     use crate::html_export::Message;
     use chrono::TimeZone;
@@ -103,9 +652,6 @@ pub(crate) fn html_messages_from_raw<'a>(
         .flat_map(|(i, msg)| {
             let role = crate::extract_role(msg);
             if !include_tools && role == "tool" {
-                return Vec::new();
-            }
-            if !include_skills && message_is_skill_injection(msg) {
                 return Vec::new();
             }
             let timestamp = crate::extract_message_timestamp(msg)
@@ -123,12 +669,7 @@ pub(crate) fn html_messages_from_raw<'a>(
                     crate::extract_text_content(msg)
                 }
             } else {
-                let content = crate::extract_text_content_without_tool_blocks(msg);
-                if pi_family_export && role == "assistant" {
-                    crate::strip_flattened_tool_call_lines(&content)
-                } else {
-                    content
-                }
+                crate::extract_text_content_without_tool_blocks(msg)
             };
             match role.as_str() {
                 "user" | "assistant" | "system" | "tool" | "unknown" => {}
@@ -236,12 +777,134 @@ impl Default for ExportOptions {
     }
 }
 
-/// Export search results to the specified format
+/// Prepare an independent sharing copy before formatting or truncating it.
+///
+/// Search titles and snippets can be projections of indexed content. A
+/// credential label may lie outside an excerpt, and highlighting can split
+/// the label or value. When the source needs protection, withhold those
+/// projections rather than trying to certify them independently.
+fn prepare_search_hit_for_export(hit: &SearchHit, privacy: &mut ExportPrivacy) -> SearchHit {
+    let mut prepared = hit.clone();
+    let injections = ExportInjections::default();
+
+    // Decode only Quill's source escaping, once. Strip actual highlight
+    // markers before decoding so escaped source markup stays ordinary text.
+    // Decode ampersands last to avoid recursively interpreting source entities.
+    let visible_snippet = hit
+        .snippet
+        .replace("**", "")
+        .replace("<b>", "")
+        .replace("</b>", "")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let hidden_injection = [&hit.content, &hit.title, &hit.snippet, &visible_snippet]
+        .into_iter()
+        .any(|text| injections.excludes(text));
+
+    privacy.redact_text(&mut prepared.content);
+    if hidden_injection {
+        prepared.content = "[REDACTED]".to_string();
+    }
+
+    if hidden_injection || prepared.content != hit.content {
+        prepared.title = "[REDACTED]".to_string();
+        prepared.snippet = "[REDACTED]".to_string();
+    } else {
+        privacy.redact_text(&mut prepared.title);
+        let title_redacted = prepared.title != hit.title;
+        privacy.redact_text(&mut prepared.snippet);
+
+        // Inspect both spellings: highlight removal can expose a split label,
+        // but it can also change text that the original redactor recognized.
+        let mut protected = visible_snippet.clone();
+        privacy.redact_text(&mut protected);
+        let snippet_redacted = prepared.snippet != hit.snippet || protected != visible_snippet;
+
+        // Either projection can retain the only credential label available
+        // when the full body is absent. Its sibling may contain just the
+        // opaque value, so do not try to certify that sibling independently.
+        if snippet_redacted {
+            prepared.title = "[REDACTED]".to_string();
+        }
+        if title_redacted {
+            prepared.snippet = "[REDACTED]".to_string();
+        } else if protected != visible_snippet {
+            prepared.snippet = protected;
+        }
+    }
+
+    for text in [
+        &mut prepared.source_path,
+        &mut prepared.agent,
+        &mut prepared.workspace,
+        &mut prepared.source_id,
+        &mut prepared.origin_kind,
+    ] {
+        privacy.redact_text(text);
+    }
+    privacy.redact_optional_text(&mut prepared.workspace_original);
+    privacy.redact_optional_text(&mut prepared.origin_host);
+
+    prepared
+}
+
+/// Project selected search hits for the TUI's default JSON sharing action.
+/// Preserve source identity and numeric metadata while applying the same
+/// sharing policy as the other search-result export formats.
+pub(crate) fn bulk_export_records(hits: &[SearchHit]) -> Vec<Value> {
+    let mut privacy = ExportPrivacy::new(false);
+    hits.iter()
+        .map(|hit| {
+            let hit = prepare_search_hit_for_export(hit, &mut privacy);
+            serde_json::json!({
+                "source_id": hit.source_id,
+                "origin_kind": hit.origin_kind,
+                "origin_host": hit.origin_host,
+                "source_path": hit.source_path,
+                "line_number": hit.line_number,
+                "created_at": hit.created_at,
+                "content_hash": hit.content_hash,
+                "title": hit.title,
+                "agent": hit.agent,
+                "workspace": hit.workspace,
+                "score": hit.score,
+                "snippet": hit.snippet,
+            })
+        })
+        .collect()
+}
+
+/// Export search results with sharing-safe defaults, independently of the
+/// archive's ingestion-time redaction policy.
 pub fn export_results(hits: &[SearchHit], format: ExportFormat, options: &ExportOptions) -> String {
+    let mut privacy = ExportPrivacy::new(false);
+    let prepared: Vec<_> = hits
+        .iter()
+        .map(|hit| {
+            let mut prepared_hit = prepare_search_hit_for_export(hit, &mut privacy);
+            if !options.include_content {
+                prepared_hit.content = String::new();
+            }
+            prepared_hit
+        })
+        .collect();
+    let mut options = options.clone();
+    if options
+        .query
+        .as_deref()
+        .is_some_and(|query| ExportInjections::default().excludes(query))
+    {
+        options.query = Some("[REDACTED]".to_string());
+    }
+    privacy.redact_optional_text(&mut options.query);
+
     match format {
-        ExportFormat::Markdown => export_markdown(hits, options),
-        ExportFormat::Json => export_json(hits, options),
-        ExportFormat::PlainText => export_plain_text(hits, options),
+        ExportFormat::Markdown => export_markdown(&prepared, &options),
+        ExportFormat::Json => export_json(&prepared, &options),
+        ExportFormat::PlainText => export_plain_text(&prepared, &options),
     }
 }
 
@@ -573,6 +1236,617 @@ mod tests {
     use super::*;
 
     #[test]
+    fn messages_only_projects_mixed_turns_without_raw_tool_metadata() {
+        let raw = serde_json::json!({
+            "type": "assistant",
+            "uuid": "turn-7",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Before café 界"},
+                    {"type": "tool_use", "id": "call-7", "name": "Read", "input": {"path": "PRIVATE_ARGUMENT"}},
+                    {"type": "thinking", "thinking": "PRIVATE_REASONING"},
+                    {"type": "tool_result", "content": "PRIVATE_RESULT"},
+                    {"type": "image", "source": {"data": "PRIVATE_ATTACHMENT"}},
+                    {"type": "text", "text": "After [Tool: literal prose]"}
+                ]
+            },
+            "metadata": {"tool_result": "PRIVATE_METADATA"}
+        });
+        let before = raw.clone();
+        let projected = messages_only_record(7, &raw, None).expect("ordinary assistant text");
+        assert_eq!(
+            projected,
+            serde_json::json!({
+                "role": "assistant",
+                "content": "Before café 界\nAfter [Tool: literal prose]",
+                "source_index": 7,
+                "id": "turn-7",
+                "timestamp": 1767225601000_i64
+            })
+        );
+        assert!(!projected.to_string().contains("PRIVATE_"));
+        assert_eq!(raw, before, "projection must not rewrite the source record");
+    }
+
+    #[test]
+    fn messages_only_omits_non_conversation_and_tool_only_records() {
+        for raw in [
+            serde_json::json!({"role": "system", "content": "internal instructions"}),
+            serde_json::json!({"role": "tool", "content": "a file read"}),
+            serde_json::json!({"message": {"role": "toolResult", "content": "tool output"}}),
+            serde_json::json!({"type": "session_meta", "payload": {"content": "metadata"}}),
+            serde_json::json!({"role": "unknown", "content": "unknown content"}),
+            serde_json::json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "private"}]}),
+            serde_json::json!({"role": "user", "content": {"type": "tool_result", "content": "result"}}),
+            serde_json::json!({"role": "user", "type": "tool_result", "content": "result"}),
+            serde_json::json!({"type": "user", "message": {"type": "tool_result", "content": "result"}}),
+            serde_json::json!({"role": "user", "message": {"type": "tool_result", "content": "result"}}),
+            serde_json::json!({"role": "assistant", "content": [{"type": "toolCall", "name": "Read", "arguments": {"text": "argument"}}]}),
+            serde_json::json!({"role": "user", "content": " \n\t"}),
+        ] {
+            assert!(messages_only_record(2, &raw, None).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn messages_only_omits_reasoning_and_tool_directed_text_envelopes() {
+        for body in [
+            serde_json::json!({"role": "assistant", "type": "message", "channel": "analysis",
+                "content": [{"type": "output_text", "text": "PRIVATE_REASONING"}]}),
+            serde_json::json!({"role": "assistant", "channel": "reasoning",
+                "content": "PRIVATE_REASONING", "text": "PRIVATE_UNTYPED_FALLBACK"}),
+            serde_json::json!({"role": "assistant", "channel": "thinking",
+                "content": "PRIVATE_THINKING"}),
+            serde_json::json!({"role": "assistant", "type": "message", "channel": "commentary",
+                "recipient": "functions.exec", "content": [{"type": "output_text", "text": "PRIVATE_TOOL_INPUT"}]}),
+            serde_json::json!({"role": "assistant", "recipient": "python",
+                "content": "PRIVATE_TOOL_INPUT", "text": "PRIVATE_UNTYPED_FALLBACK"}),
+            serde_json::json!({"role": "assistant", "type": "assistant", "channel": "analysis"}),
+            serde_json::json!({"role": "assistant", "type": "web_search_call",
+                "content": "PRIVATE_TOOL_QUERY"}),
+            serde_json::json!({"role": "assistant", "type": "web_search_end",
+                "content": "PRIVATE_TOOL_RESULT"}),
+        ] {
+            for raw in [
+                body.clone(),
+                serde_json::json!({"type": "response_item", "payload": body.clone()}),
+                serde_json::json!({"type": "assistant", "message": body.clone()}),
+            ] {
+                let before = raw.clone();
+                assert!(messages_only_record(5, &raw, None).is_none(), "{raw}");
+                assert!(messages_only_flattened_record(5, &raw).is_none(), "{raw}");
+
+                let flattened = serde_json::json!({
+                    "role": "assistant", "content": "PRIVATE_FLATTENED_CONTENT"
+                });
+                for extra_json in [
+                    raw.clone(),
+                    serde_json::json!({"__cass_historical_raw_json__": raw.to_string()}),
+                ] {
+                    let archived = Message {
+                        id: Some(900),
+                        idx: 5,
+                        role: crate::model::types::MessageRole::Agent,
+                        author: None,
+                        created_at: None,
+                        content: "PRIVATE_FLATTENED_CONTENT".to_string(),
+                        extra_json,
+                        snippets: Vec::new(),
+                    };
+                    assert!(messages_only_record(5, &flattened, Some(&archived)).is_none());
+                    assert_eq!(archived.content, "PRIVATE_FLATTENED_CONTENT");
+                }
+                assert_eq!(raw, before, "projection must leave the source intact");
+            }
+        }
+    }
+
+    #[test]
+    fn messages_only_preserved_reasoning_metadata_prevents_flattened_fallback() {
+        let raw =
+            serde_json::json!({"role": "assistant", "content": "PRIVATE_FLATTENED_REASONING"});
+        for extra_json in [
+            serde_json::json!({"type": "assistant", "channel": "analysis"}),
+            serde_json::json!({"type": "assistant", "recipient": "python"}),
+        ] {
+            let archived = Message {
+                id: None,
+                idx: 2,
+                role: crate::model::types::MessageRole::Agent,
+                author: None,
+                created_at: None,
+                content: "PRIVATE_FLATTENED_REASONING".to_string(),
+                extra_json,
+                snippets: Vec::new(),
+            };
+            assert!(messages_only_record(2, &raw, Some(&archived)).is_none());
+        }
+    }
+
+    #[test]
+    fn messages_only_applies_channel_policy_to_wrappers_and_text_blocks() {
+        for raw in [
+            serde_json::json!({"role": "assistant", "channel": "analysis",
+                "message": {"content": "PRIVATE_WRAPPED_REASONING"}}),
+            serde_json::json!({"type": "assistant", "recipient": "functions.exec",
+                "message": {"role": "assistant", "content": "PRIVATE_WRAPPED_TOOL_INPUT"}}),
+            serde_json::json!({"type": "response_item", "channel": "analysis",
+                "payload": {"role": "assistant", "content": "PRIVATE_WRAPPED_REASONING"}}),
+            serde_json::json!({"role": "assistant", "content": {
+                "type": "text", "channel": "thinking", "text": "PRIVATE_TYPED_REASONING"}}),
+        ] {
+            assert!(messages_only_record(4, &raw, None).is_none(), "{raw}");
+        }
+        let raw = serde_json::json!({"role": "assistant", "content": [
+            {"type": "text", "text": "Before"},
+            {"type": "output_text", "channel": "analysis", "text": "PRIVATE_REASONING"},
+            {"type": "text", "recipient": "python", "text": "PRIVATE_TOOL_INPUT"},
+            {"channel": "thinking", "text": "PRIVATE_UNTYPED_REASONING"},
+            {"type": "output_text", "channel": "final", "recipient": "all", "text": "After"}
+        ]});
+        let projected = messages_only_record(6, &raw, None).expect("public text blocks");
+        assert_eq!(projected["content"], "Before\nAfter");
+        assert!(!projected.to_string().contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn messages_only_preserves_public_channels_and_selected_envelope() {
+        for channel in [Value::Null, Value::from("commentary"), Value::from("final")] {
+            for recipient in [Value::Null, Value::from("all"), Value::from("user")] {
+                let raw = serde_json::json!({"type": "response_item", "payload": {
+                    "type": "message", "role": "assistant", "channel": channel,
+                    "recipient": recipient, "phase": "final_answer", "id": "public-reply",
+                    "content": [{"type": "output_text", "text": "Ordinary reply"}]
+                }});
+                let projected =
+                    messages_only_record(9, &raw, None).expect("public assistant reply");
+                assert_eq!(projected["content"], "Ordinary reply");
+                assert_eq!(projected["id"], "public-reply");
+                assert_eq!(projected["source_index"], 9);
+            }
+        }
+
+        // Metadata on a conflicting envelope cannot suppress the actual turn.
+        let raw = serde_json::json!({
+            "role": "user", "recipient": "assistant", "content": "Please explain the analysis channel",
+            "message": {"role": "assistant", "channel": "analysis",
+                "recipient": "python", "content": "PRIVATE_OTHER_ENVELOPE"}
+        });
+        let projected = messages_only_record(10, &raw, None).expect("ordinary user prompt");
+        assert_eq!(projected["content"], "Please explain the analysis channel");
+    }
+
+    #[test]
+    fn messages_only_preserves_text_block_shapes_and_original_positions() {
+        let records = [
+            serde_json::json!({"type": "session"}),
+            serde_json::json!({"role": "user", "content": "first prompt"}),
+            serde_json::json!({"role": "tool", "content": "omitted"}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "role": "assistant", "id": "codex-response", "content": [
+                    {"type": "output_text", "text": "first reply"},
+                    "plain array text",
+                    {"text": "untyped text"}
+                ]
+            }}),
+            serde_json::json!({"role": "user", "content": {"type": "input_text", "text": "follow-up"}}),
+        ];
+        let selected: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, raw)| messages_only_record(index, raw, None))
+            .collect();
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected[0]["source_index"], 1);
+        assert_eq!(selected[1]["source_index"], 3);
+        assert_eq!(selected[2]["source_index"], 4);
+        assert_eq!(selected[1]["id"], "codex-response");
+        assert_eq!(
+            selected[1]["content"],
+            "first reply\nplain array text\nuntyped text"
+        );
+        assert_eq!(selected[2]["content"], "follow-up");
+        assert!(
+            selected
+                .iter()
+                .all(|record| record.get("message_index").is_none())
+        );
+    }
+
+    #[test]
+    fn messages_only_archive_uses_preserved_blocks_and_canonical_identity() {
+        let source_event = serde_json::json!({
+            "type": "message", "id": "pi-reply", "timestamp": 1767225601000_i64,
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Before"},
+                {"type": "toolCall", "name": "Read", "arguments": {"path": "PRIVATE_ARGUMENT"}},
+                {"type": "thinking", "thinking": "PRIVATE_THINKING"},
+                {"type": "text", "text": "After"}
+            ]}
+        });
+        let raw = serde_json::json!({
+            "role": "assistant",
+            "content": "Before\n[Tool: Read] PRIVATE_ARGUMENT\n[Thinking] PRIVATE_THINKING\nAfter"
+        });
+        for extra_json in [
+            source_event.clone(),
+            serde_json::json!({"__cass_historical_raw_json__": source_event.to_string()}),
+        ] {
+            let archived = Message {
+                id: Some(900),
+                idx: 42,
+                role: crate::model::types::MessageRole::Agent,
+                author: None,
+                created_at: Some(1767225602000_i64),
+                content: raw["content"].as_str().unwrap().to_string(),
+                extra_json,
+                snippets: Vec::new(),
+            };
+            let projected = messages_only_record(6, &raw, Some(&archived)).expect("archive prose");
+            assert_eq!(
+                projected,
+                serde_json::json!({
+                    "role": "assistant", "content": "Before\nAfter", "source_index": 6,
+                    "message_index": 43, "id": "pi-reply", "timestamp": 1767225602000_i64
+                })
+            );
+            assert!(!projected.to_string().contains("PRIVATE_"));
+            assert!(archived.content.contains("PRIVATE_ARGUMENT"));
+        }
+    }
+
+    #[test]
+    fn messages_only_archive_cannot_restore_hidden_tools_or_host_context() {
+        let raw = serde_json::json!({"role": "user", "content": "flattened tool result"});
+        let mut archived = Message {
+            id: None,
+            idx: 8,
+            role: crate::model::types::MessageRole::User,
+            author: None,
+            created_at: None,
+            content: "flattened tool result".to_string(),
+            extra_json: serde_json::json!({
+                "type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call", "content": "flattened tool result"}
+                ]}
+            }),
+            snippets: Vec::new(),
+        };
+        assert!(messages_only_record(8, &raw, Some(&archived)).is_none());
+        for preserved in [
+            serde_json::json!({"type": "user", "message": {
+                "type": "tool_result", "content": "flattened tool result"
+            }}),
+            serde_json::json!({"role": "user", "message": {
+                "type": "tool_result", "content": "flattened tool result"
+            }}),
+            serde_json::json!({"role": "user", "type": "tool_result", "content": "flattened tool result"}),
+            serde_json::json!({"type": "user", "payload": {
+                "type": "function_call_output", "output": "flattened tool result"
+            }}),
+        ] {
+            archived.extra_json = preserved;
+            assert!(messages_only_record(8, &raw, Some(&archived)).is_none());
+        }
+        archived.role = crate::model::types::MessageRole::System;
+        archived.extra_json = serde_json::json!({"role": "user", "content": "host context"});
+        assert!(messages_only_record(8, &raw, Some(&archived)).is_none());
+
+        archived.role = crate::model::types::MessageRole::User;
+        archived.extra_json = serde_json::json!({"role": "user", "content": "PRIVATE_SKILL_BODY"});
+        let placeholder =
+            serde_json::json!({"role": "system", "content": "[Skill loaded: example]"});
+        assert!(messages_only_record(8, &placeholder, Some(&archived)).is_none());
+    }
+
+    #[test]
+    fn messages_only_content_and_identity_follow_the_role_envelope() {
+        let nested = serde_json::json!({
+            "content": "PRIVATE_OUTER_METADATA",
+            "message": {"role": "user", "id": "actual-user", "content": "ordinary prompt"},
+            "payload": {"role": "tool", "content": "PRIVATE_OTHER_ENVELOPE"}
+        });
+        let result = messages_only_record(3, &nested, None).expect("nested user message");
+        assert_eq!(result["content"], "ordinary prompt");
+        assert_eq!(result["id"], "actual-user");
+        assert!(!result.to_string().contains("PRIVATE_"));
+
+        let outer = serde_json::json!({
+            "role": "assistant", "id": "actual-assistant", "content": "ordinary reply",
+            "message": {"role": "tool", "id": "PRIVATE_TOOL_ID", "content": "PRIVATE_TOOL_RESULT"}
+        });
+        let result = messages_only_record(4, &outer, None).expect("outer assistant message");
+        assert_eq!(result["content"], "ordinary reply");
+        assert_eq!(result["id"], "actual-assistant");
+        assert!(!result.to_string().contains("PRIVATE_"));
+
+        let absent = serde_json::json!({
+            "role": "assistant", "message": {"role": "tool", "content": "PRIVATE_FALLBACK"}
+        });
+        assert!(messages_only_record(5, &absent, None).is_none());
+
+        let cursor = serde_json::json!({"role": "assistant", "message": {"content": [
+            {"type": "text", "text": "Cursor narrative"},
+            {"type": "tool_use", "name": "Read", "input": {"description": "PRIVATE_CURSOR_TOOL"}}
+        ]}});
+        let result = messages_only_record(6, &cursor, None).expect("Cursor text envelope");
+        assert_eq!(result["content"], "Cursor narrative");
+        assert!(!result.to_string().contains("PRIVATE_"));
+        let typed_tool = serde_json::json!({
+            "role": "assistant", "message": {"type": "tool_result", "content": "PRIVATE_TOOL_RESULT"}
+        });
+        assert!(messages_only_record(7, &typed_tool, None).is_none());
+    }
+
+    #[test]
+    fn messages_only_selection_and_redaction_do_not_restore_omitted_archive_data() {
+        let mut records = [
+            serde_json::json!({"role": "user", "content":
+                "Base directory for this skill: /private/example\nPRIVATE_SKILL_BODY"}),
+            serde_json::json!({"role": "assistant", "content": [
+                {"type": "text", "text": "Ordinary reply password=synthetic-projection-secret"},
+                {"type": "tool_use", "name": "Read", "input": {"path": "PRIVATE_TOOL_ARGUMENT"}}
+            ]}),
+        ];
+        let archived: Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| Message {
+                id: None,
+                idx: index as i64,
+                role: if index == 0 {
+                    crate::model::types::MessageRole::User
+                } else {
+                    crate::model::types::MessageRole::Agent
+                },
+                author: None,
+                created_at: None,
+                content: crate::extract_text_content(record),
+                extra_json: record.clone(),
+                snippets: Vec::new(),
+            })
+            .collect();
+        let archive_before = serde_json::to_value(&archived).unwrap();
+        let mut messages: Vec<_> =
+            select_export_records(&mut records, Some(&archived), ExportInjections::default())
+                .filter_map(|(index, raw)| messages_only_record(index, raw, archived.get(index)))
+                .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["source_index"], 1);
+        assert_eq!(messages[0]["message_index"], 2);
+        let mut privacy = ExportPrivacy::new(false);
+        privacy.redact_messages(&mut messages);
+        assert_eq!(messages[0]["content"], "Ordinary reply [REDACTED]");
+        assert_eq!(privacy.metadata()["redaction_applied"], true);
+        assert!(
+            !serde_json::to_string(&messages)
+                .unwrap()
+                .contains("PRIVATE_")
+        );
+        assert_eq!(serde_json::to_value(&archived).unwrap(), archive_before);
+    }
+
+    #[test]
+    fn messages_only_legacy_archive_retains_only_a_proven_text_prefix() {
+        for suffix in [
+            "[Tool: Read] PRIVATE_ARGUMENT\nPRIVATE_CONTINUATION\nlater prose cannot be distinguished",
+            "[Tool: Read - PRIVATE_ARGUMENT\nPRIVATE_CONTINUATION]\nlater prose cannot be distinguished",
+            "[Tool Output]\nPRIVATE_RESULT\nlater prose cannot be distinguished",
+            "[Patch]\nPRIVATE_PATCH\nlater prose cannot be distinguished",
+            "[Thinking] PRIVATE_REASONING\nlater prose cannot be distinguished",
+            "[Reasoning] PRIVATE_REASONING\nlater prose cannot be distinguished",
+        ] {
+            let text = format!("Ordinary prefix café 界\n{suffix}");
+            let raw = serde_json::json!({"role": "assistant", "content": text});
+            let mut archived = Message {
+                id: None,
+                idx: 12,
+                role: crate::model::types::MessageRole::Agent,
+                author: None,
+                created_at: None,
+                content: text.clone(),
+                extra_json: Value::Null,
+                snippets: Vec::new(),
+            };
+            let projected =
+                messages_only_record(12, &raw, Some(&archived)).expect("known prose prefix");
+            assert_eq!(projected["content"], "Ordinary prefix café 界");
+            assert_eq!(projected["content_projection"], "legacy-visible-prefix");
+            assert_eq!(projected["message_index"], 13);
+            assert_eq!(archived.content, text);
+
+            let already_rendered =
+                serde_json::json!({"role": "assistant", "content": "Ordinary prefix café 界"});
+            let projected = messages_only_record(12, &already_rendered, Some(&archived))
+                .expect("already rendered prefix");
+            assert_eq!(projected["content"], "Ordinary prefix café 界");
+            assert_eq!(projected["content_projection"], "legacy-visible-prefix");
+
+            let tool_only = serde_json::json!({"role": "assistant", "content": suffix});
+            archived.content = suffix.to_string();
+            assert!(messages_only_record(12, &tool_only, Some(&archived)).is_none());
+
+            // Original string envelopes have intact text boundaries, including
+            // literal examples of tool markers; they must not be truncated.
+            archived.content = text.clone();
+            archived.extra_json = raw.clone();
+            let exact =
+                messages_only_record(12, &raw, Some(&archived)).expect("preserved source string");
+            assert_eq!(exact["content"], text);
+            assert!(exact.get("content_projection").is_none());
+            let direct = messages_only_record(12, &raw, None).expect("direct source string");
+            assert_eq!(direct["content"], text);
+            assert!(direct.get("content_projection").is_none());
+
+            let flattened = messages_only_flattened_record(12, &raw)
+                .expect("explicitly flattened loader prefix");
+            assert_eq!(flattened["content"], "Ordinary prefix café 界");
+            assert_eq!(flattened["content_projection"], "legacy-visible-prefix");
+            assert_eq!(flattened["source_index"], 12);
+            assert!(flattened.get("message_index").is_none());
+            assert!(messages_only_flattened_record(12, &tool_only).is_none());
+        }
+    }
+
+    #[test]
+    fn messages_only_omits_cline_sdk_archive_rows_without_recoverable_blocks() {
+        for role in [
+            crate::model::types::MessageRole::User,
+            crate::model::types::MessageRole::Agent,
+        ] {
+            let role_name = crate::role_to_export_string(&role);
+            let raw = serde_json::json!({
+                "role": role_name, "content": "Ordinary prose\nPRIVATE_UNMARKED_CONTENT"
+            });
+            let compact = serde_json::json!({"cass": {
+                "cline_sdk": true, "role": role_name, "tool_call_count": 0
+            }});
+            let mut archived = Message {
+                id: None,
+                idx: 9,
+                role,
+                author: None,
+                created_at: None,
+                content: "Ordinary prose\nPRIVATE_UNMARKED_CONTENT".to_string(),
+                extra_json: compact.clone(),
+                snippets: Vec::new(),
+            };
+            for extra in [
+                compact.clone(),
+                serde_json::json!({"__cass_historical_raw_json__": compact.to_string()}),
+            ] {
+                archived.extra_json = extra;
+                assert!(messages_only_record(9, &raw, Some(&archived)).is_none());
+            }
+
+            // If an intact original envelope is available, it is authoritative
+            // and can recover prose on both sides of otherwise hidden data.
+            archived.extra_json = serde_json::json!({
+                "role": role_name, "cass": {"cline_sdk": true}, "content": [
+                    {"type": "text", "text": "Ordinary prose"},
+                    {"type": "tool_result", "content": "PRIVATE_UNMARKED_CONTENT"},
+                    {"type": "thinking", "thinking": "PRIVATE_REASONING"},
+                    {"type": "text", "text": "Later prose"}
+                ]
+            });
+            let recovered =
+                messages_only_record(9, &raw, Some(&archived)).expect("original source blocks");
+            assert_eq!(recovered["content"], "Ordinary prose\nLater prose");
+            assert_eq!(recovered["message_index"], 10);
+            assert!(!recovered.to_string().contains("PRIVATE_"));
+            assert_eq!(archived.content, "Ordinary prose\nPRIVATE_UNMARKED_CONTENT");
+        }
+    }
+
+    #[test]
+    fn pi_tool_title_detection_keeps_visible_literal_text() {
+        let session = serde_json::json!({"type": "session"});
+        let tool = serde_json::json!({
+            "type": "toolCall", "name": "Read", "arguments": {"path": "fixture"}
+        });
+        let title = "[Tool: Read] path=fixture";
+        let export_messages = |blocks| {
+            [
+                session.clone(),
+                serde_json::json!({"type": "message", "message": {"role": "user", "content": " "}}),
+                serde_json::json!({
+                    "type": "message",
+                    "message": {"role": "assistant", "content": blocks}
+                }),
+            ]
+        };
+        let narrative = serde_json::json!({"type": "text", "text": "Ordinary narrative"});
+        let hidden = export_messages([tool.clone(), narrative]);
+        assert!(raw_title_has_hidden_pi_tools(title, "omp", &hidden));
+        assert!(!raw_title_has_hidden_pi_tools(title, "codex", &hidden));
+        assert!(!raw_title_has_hidden_pi_tools(
+            "Custom title",
+            "omp",
+            &hidden
+        ));
+
+        let literal = serde_json::json!({"type": "text", "text": title});
+        assert!(!raw_title_has_hidden_pi_tools(
+            title,
+            "pi_agent",
+            &export_messages([literal, tool.clone()])
+        ));
+
+        let narrative = serde_json::json!({"type": "text", "text": "Ordinary narrative"});
+        let mixed = export_messages([narrative.clone(), tool.clone()]);
+        assert!(raw_title_has_hidden_pi_tools(
+            "Ordinary narrative\n[Tool: Read] path=fixture",
+            "pi_agent",
+            &mixed
+        ));
+        assert!(raw_title_has_hidden_pi_tools(
+            "Ordinary narrative\n[To...",
+            "pi_agent",
+            &mixed
+        ));
+        assert!(!raw_title_has_hidden_pi_tools(
+            "Ordinary narrative...",
+            "pi_agent",
+            &mixed
+        ));
+        let literal = serde_json::json!({
+            "type": "text", "text": "Ordinary narrative\n[Tool: a literal example]"
+        });
+        assert!(!raw_title_has_hidden_pi_tools(
+            "Ordinary narrative\n[Tool: a literal example]",
+            "pi_agent",
+            &export_messages([literal, tool])
+        ));
+
+        let raw_title = "[Tool: Read] path=fixture password=synthetic-tool-title";
+        let redacted_title = "[Tool: Read] path=fixture [REDACTED]";
+        let tool = serde_json::json!({
+            "type": "toolCall", "name": "Read",
+            "arguments": {"path": "fixture password=synthetic-tool-title\nprivate continuation"}
+        });
+        let narrative = serde_json::json!({"type": "text", "text": "Ordinary narrative"});
+        let hidden = export_messages([tool.clone(), narrative]);
+        assert!(raw_title_has_hidden_pi_tools(
+            redacted_title,
+            "omp",
+            &hidden
+        ));
+        assert!(raw_title_has_hidden_pi_tools(
+            "[Tool: Read] path=fixture [REDACTED]\nprivate cont...",
+            "omp",
+            &hidden
+        ));
+
+        let literal = serde_json::json!({
+            "type": "text",
+            "text": "[Tool: Read] path=fixture password=synthetic-visible-example"
+        });
+        let visible = export_messages([tool.clone(), literal]);
+        assert!(!raw_title_has_hidden_pi_tools(
+            redacted_title,
+            "omp",
+            &visible
+        ));
+        assert!(raw_title_has_hidden_pi_tools(raw_title, "omp", &visible));
+        assert!(raw_title_has_hidden_pi_tools(
+            "[Tool: Read] path=fixture [REDACTED]\nprivate cont...",
+            "omp",
+            &visible
+        ));
+        let literal = serde_json::json!({
+            "type": "text",
+            "text": "\n \n[Tool: Read] path=fixture password=synthetic-visible-example\nprivate continuation"
+        });
+        assert!(!raw_title_has_hidden_pi_tools(
+            "[Tool: Read] path=fixture [REDACTED]\nprivate cont...",
+            "omp",
+            &export_messages([tool, literal])
+        ));
+    }
+
+    #[test]
     fn export_privacy_redacts_nested_credentials_and_preserves_message_identity() {
         let original = serde_json::json!({
             "role": "assistant",
@@ -602,6 +1876,98 @@ mod tests {
         assert_eq!(privacy.metadata()["redaction_applied"], true);
         assert_eq!(privacy.metadata()["sensitive_output"], false);
         assert_eq!(original["tool"]["input"]["passphrase"], "short");
+    }
+
+    #[test]
+    fn export_privacy_protects_http_headers_and_honors_explicit_consent() -> Result<(), String> {
+        let original = serde_json::json!({
+            "role": "tool",
+            "message_index": 7,
+            "content": "café 界\nAuthorization: Basic dXNlcjpwYXNz\r\nX-Public: visible",
+            "headers": {
+                "Proxy-Authorization": "Digest username=\"Mufasa\", response=\"inert-response\"",
+                "Accept": "application/json"
+            }
+        });
+        let mut messages = [original.clone()];
+        let mut title = Some("HTTP_AUTHORIZATION=Basic dTo=".to_owned());
+        let mut privacy = ExportPrivacy::new(false);
+        privacy.redact_messages(&mut messages);
+        privacy.redact_optional_text(&mut title);
+        if messages[0]["content"] != "café 界\n[REDACTED]\r\nX-Public: visible"
+            || messages[0]["headers"]["Proxy-Authorization"] != "[REDACTED]"
+            || messages[0]["headers"]["Accept"] != "application/json"
+            || messages[0]["message_index"] != 7
+            || messages[0]["role"] != "tool"
+            || title.as_deref() != Some("[REDACTED]")
+            || privacy.metadata()["redaction_applied"] != true
+        {
+            return Err(
+                "default export did not protect HTTP credentials and public identity".into(),
+            );
+        }
+        let protected = messages.clone();
+        let mut repeated = ExportPrivacy::new(false);
+        repeated.redact_messages(&mut messages);
+        if messages != protected || repeated.metadata()["redaction_applied"] != false {
+            return Err("already-protected export was changed again".into());
+        }
+
+        let mut raw = [original.clone()];
+        let mut consented = ExportPrivacy::new(true);
+        consented.redact_messages(&mut raw);
+        if raw[0] != original
+            || consented.metadata()["redaction_applied"] != false
+            || consented.metadata()["sensitive_output"] != true
+        {
+            return Err("explicit include-secrets policy was not preserved".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_privacy_protects_http_cookie_headers_and_honors_consent() -> Result<(), String> {
+        let original = serde_json::json!({
+            "role": "tool",
+            "message_index": 8,
+            "content": "café 界\nCookie: session=inert-session; csrf=inert-csrf\r\nX-Public: visible",
+            "headers": {
+                "HTTP_SET_COOKIE": ["__Host-session=inert-session; Secure", "csrf=inert-csrf"],
+                "Accept": "application/json"
+            }
+        });
+        let mut messages = [original.clone()];
+        let mut title = Some("Set-Cookie: __Host-session=\"inert-session\"; HttpOnly".to_owned());
+        let mut privacy = ExportPrivacy::new(false);
+        privacy.redact_messages(&mut messages);
+        privacy.redact_optional_text(&mut title);
+        if messages[0]["content"] != "café 界\n[REDACTED]\r\nX-Public: visible"
+            || messages[0]["headers"]["HTTP_SET_COOKIE"] != "[REDACTED]"
+            || messages[0]["headers"]["Accept"] != "application/json"
+            || messages[0]["message_index"] != 8
+            || messages[0]["role"] != "tool"
+            || title.as_deref() != Some("[REDACTED]")
+            || privacy.metadata()["redaction_applied"] != true
+        {
+            return Err("default export did not protect HTTP cookies and public identity".into());
+        }
+        let protected = messages.clone();
+        let mut repeated = ExportPrivacy::new(false);
+        repeated.redact_messages(&mut messages);
+        if messages != protected || repeated.metadata()["redaction_applied"] != false {
+            return Err("already-protected cookie export was changed again".into());
+        }
+
+        let mut raw = [original.clone()];
+        let mut consented = ExportPrivacy::new(true);
+        consented.redact_messages(&mut raw);
+        if raw[0] != original
+            || consented.metadata()["redaction_applied"] != false
+            || consented.metadata()["sensitive_output"] != true
+        {
+            return Err("explicit cookie include-secrets policy was not preserved".into());
+        }
+        Ok(())
     }
 
     #[test]
@@ -697,6 +2063,8 @@ mod tests {
             "<system-reminder>",
             "The following skills are available for use with the Skill tool:",
             "skillInjection: metadata matchedSkills",
+            r#"{"skillInjection":{"matchedSkills":["review"]}}"#,
+            r#"{"source_line":"{\"skillInjection\":{\"matchedSkills\":[\"review\"]}}"}"#,
             "<!-- skillInjection:",
         ] {
             assert!(is_skill_injection(&format!(
@@ -709,6 +2077,7 @@ mod tests {
             "Implement a new skill and test it.",
             "matchedSkills is the parser field name.",
             "skillInjection: is a label without matched entries.",
+            "Discuss skillInjection and matchedSkills as separate field names.",
             "The skill tool should preserve ordinary discussion.",
         ] {
             assert!(!is_skill_injection(ordinary), "{ordinary}");
@@ -742,6 +2111,410 @@ mod tests {
             Some(&expected),
             "unexpected JSON field `{key}` in {value}"
         );
+    }
+
+    #[test]
+    fn bulk_export_records_redacts_credentials_in_every_text_surface()
+    -> Result<(), serde_json::Error> {
+        let mut hit = sample_hit();
+        hit.content = "Ordinary message with no credentials.".to_string();
+        hit.title = "Title DB_PASSWORD=fixture-title-credential".to_string();
+        hit.snippet =
+            r#"{"registration_token":"fixture-snippet-credential","status":"ok"}"#.to_string();
+        hit.source_path = "/sessions/password=fixture-path-credential".to_string();
+        hit.agent = "agent api_key=fixture-agent-credential".to_string();
+        hit.workspace = "/projects/password=fixture-workspace-credential".to_string();
+        hit.source_id = "remote_token=fixture-source-credential".to_string();
+        hit.origin_kind = "kind password=fixture-kind-credential".to_string();
+        hit.origin_host = Some("host token=fixture-host-credential".to_string());
+
+        let original = serde_json::to_value(&hit)?;
+        let rows = bulk_export_records(std::slice::from_ref(&hit));
+        let output = serde_json::to_string(&rows)?;
+        for secret in [
+            "fixture-title-credential",
+            "fixture-snippet-credential",
+            "fixture-path-credential",
+            "fixture-agent-credential",
+            "fixture-workspace-credential",
+            "fixture-source-credential",
+            "fixture-kind-credential",
+            "fixture-host-credential",
+        ] {
+            assert!(!output.contains(secret), "bulk export exposed {secret}");
+        }
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["line_number"], 42);
+        assert_eq!(rows[0]["created_at"], 1700000000000_i64);
+        assert_eq!(rows[0]["content_hash"], hit.content_hash);
+        assert_eq!(rows[0]["score"], 8.5);
+        assert!(rows[0].get("content").is_none());
+        assert_eq!(serde_json::to_value(&hit)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn search_result_exports_withhold_cropped_credential_projections()
+    -> Result<(), serde_json::Error> {
+        for (content, secret) in [
+            (
+                "DB_PASSWORD=fixture-cropped-assignment-credential",
+                "fixture-cropped-assignment-credential",
+            ),
+            (
+                r#"{"ok":true,"registration_token":"fixture-cropped-json-credential"}"#,
+                "fixture-cropped-json-credential",
+            ),
+        ] {
+            let mut hit = sample_hit();
+            hit.content = content.to_string();
+            // Neither projection contains the original credential label.
+            hit.title = secret.to_string();
+            hit.snippet = format!("... **{secret}** ...");
+            let original = serde_json::to_value(&hit)?;
+            let options = ExportOptions {
+                include_content: true,
+                query: Some("password=fixture-query-credential".to_string()),
+                max_snippet_len: 12,
+                ..Default::default()
+            };
+
+            for &format in ExportFormat::all() {
+                let output = export_results(std::slice::from_ref(&hit), format, &options);
+                assert!(!output.contains(secret), "{format:?}: {output}");
+                assert!(
+                    !output.contains("fixture-query-credential"),
+                    "{format:?}: {output}"
+                );
+                assert!(output.contains("REDACTED"), "{format:?}: {output}");
+            }
+
+            let rows = bulk_export_records(std::slice::from_ref(&hit));
+            assert_eq!(rows[0]["title"], "[REDACTED]");
+            assert_eq!(rows[0]["snippet"], "[REDACTED]");
+            assert!(!serde_json::to_string(&rows)?.contains(secret));
+            assert_eq!(rows[0]["source_id"], "local");
+            assert_eq!(rows[0]["source_path"], "/path/to/file.jsonl");
+            assert_eq!(serde_json::to_value(&hit)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_result_exports_protect_credentials_across_title_and_snippet()
+    -> Result<(), serde_json::Error> {
+        let options = ExportOptions {
+            include_content: true,
+            max_snippet_len: 0,
+            query: Some("ordinary query".to_string()),
+            ..Default::default()
+        };
+        for content in ["", "Ordinary searchable content."] {
+            for (title, snippet, secret, title_has_label) in [
+                (
+                    "DB_PASSWORD=projectionsecret123",
+                    "... **projectionsecret123** ...",
+                    "projectionsecret123",
+                    true,
+                ),
+                (
+                    r#"{"registration_token":"projectionsecret123","status":"ok"}"#,
+                    "... projectionsecret123 ...",
+                    "projectionsecret123",
+                    true,
+                ),
+                (
+                    "projectionsecret123",
+                    "DB_PASSWORD=projectionsecret123",
+                    "projectionsecret123",
+                    false,
+                ),
+                (
+                    "projectionsecret123",
+                    "DB_PASS**WORD**=projectionsecret123",
+                    "projectionsecret123",
+                    false,
+                ),
+                (
+                    "projectionsecret123",
+                    "<b>DB_PASSWORD</b>=projectionsecret123",
+                    "projectionsecret123",
+                    false,
+                ),
+                (
+                    "projectionsecret123",
+                    "{&quot;registration_token&quot;:&quot;projectionsecret123&quot;}",
+                    "projectionsecret123",
+                    false,
+                ),
+                // Only the original spelling meets the plain-text policy's
+                // value length; decoding must not discard that evidence.
+                ("abc**def", "DB_PASSWORD=abc**def", "abc**def", false),
+            ] {
+                let mut hit = sample_hit();
+                hit.content = content.to_string();
+                hit.title = title.to_string();
+                hit.snippet = snippet.to_string();
+                let original = serde_json::to_value(&hit)?;
+
+                for &format in ExportFormat::all() {
+                    let output = export_results(std::slice::from_ref(&hit), format, &options);
+                    assert!(!output.contains(secret), "{format:?}: {output}");
+                    assert!(output.contains("ordinary query"), "{format:?}: {output}");
+                    if !content.is_empty() {
+                        assert!(output.contains(content), "{format:?}: {output}");
+                    }
+                }
+
+                let rows = bulk_export_records(std::slice::from_ref(&hit));
+                assert!(!serde_json::to_string(&rows)?.contains(secret), "{rows:?}");
+                if title_has_label {
+                    assert_eq!(rows[0]["snippet"], "[REDACTED]");
+                } else {
+                    assert_eq!(rows[0]["title"], "[REDACTED]");
+                }
+                assert_eq!(rows[0]["source_id"], "local");
+                assert_eq!(rows[0]["source_path"], "/path/to/file.jsonl");
+                assert_eq!(serde_json::to_value(&hit)?, original);
+            }
+        }
+
+        // A clean content-free hit still preserves its display bytes in every
+        // sharing format, including non-ASCII text and one-layer entities.
+        let mut clean = sample_hit();
+        clean.content.clear();
+        clean.title = "Public title café 界".to_string();
+        clean.snippet = "Ordinary **highlighted** café &amp; 界 text".to_string();
+        let original = serde_json::to_value(&clean)?;
+        for &format in ExportFormat::all() {
+            let output = export_results(std::slice::from_ref(&clean), format, &options);
+            assert!(output.contains(&clean.title), "{format:?}: {output}");
+            assert!(output.contains(&clean.snippet), "{format:?}: {output}");
+        }
+        let rows = bulk_export_records(std::slice::from_ref(&clean));
+        assert_eq!(rows[0]["title"], clean.title);
+        assert_eq!(rows[0]["snippet"], clean.snippet);
+        assert_eq!(serde_json::to_value(&clean)?, original);
+        assert_eq!(options.query.as_deref(), Some("ordinary query"));
+        Ok(())
+    }
+
+    #[test]
+    fn search_result_exports_redact_metadata_before_truncation() {
+        let mut hit = sample_hit();
+        hit.content = "Ordinary searchable content.".to_string();
+        hit.title = "Title password=fixture-title-credential".to_string();
+        hit.snippet = "password=fixture-snippet-credential".to_string();
+        hit.agent = "agent token=fixture-agent-credential".to_string();
+        hit.workspace = "/project/password=fixture-workspace-credential".to_string();
+        // The Markdown path renderer otherwise keeps only the final 57
+        // characters, which can remove the credential-bearing prefix.
+        hit.source_path = format!(
+            "/sessions/password={}fixture-path-credential",
+            "x".repeat(80)
+        );
+        let options = ExportOptions {
+            include_content: true,
+            query: Some(
+                r#"{"registration_token":"fixture-query-credential","task":"search"}"#.to_string(),
+            ),
+            max_snippet_len: 12,
+            ..Default::default()
+        };
+
+        for &format in ExportFormat::all() {
+            let output = export_results(std::slice::from_ref(&hit), format, &options);
+            for secret in [
+                "fixture-title-credential",
+                "fixture-snippet-credential",
+                "fixture-agent-credential",
+                "fixture-workspace-credential",
+                "fixture-path-credential",
+                "fixture-query-credential",
+            ] {
+                assert!(!output.contains(secret), "{format:?} exposed {secret}");
+            }
+            assert!(
+                output.contains("Ordinary searchable content."),
+                "{format:?}: {output}"
+            );
+        }
+
+        // The original options remain reusable; exporting is not a mutation.
+        assert!(
+            options
+                .query
+                .as_deref()
+                .is_some_and(|query| query.contains("fixture-query-credential"))
+        );
+    }
+
+    #[test]
+    fn search_result_exports_hide_skill_and_reminder_bodies() -> Result<(), serde_json::Error> {
+        for content in [
+            "Base directory for this skill: /private/skills/example\nPROPRIETARY_EXPORT_BODY",
+            "<system-reminder>PROPRIETARY_EXPORT_BODY</system-reminder>",
+            r#"{"skillInjection":{"matchedSkills":["example"],"body":"PROPRIETARY_EXPORT_BODY"}}"#,
+        ] {
+            let mut hit = sample_hit();
+            hit.content = content.to_string();
+            hit.title = "PROPRIETARY_EXPORT_BODY".to_string();
+            hit.snippet = "PROPRIETARY_EXPORT_BODY".to_string();
+            let options = ExportOptions {
+                include_content: true,
+                query: Some("ordinary query".to_string()),
+                ..Default::default()
+            };
+
+            for &format in ExportFormat::all() {
+                let output = export_results(std::slice::from_ref(&hit), format, &options);
+                assert!(
+                    !output.contains("PROPRIETARY_EXPORT_BODY"),
+                    "{format:?}: {output}"
+                );
+                assert!(!output.contains("/private/skills/"), "{format:?}: {output}");
+                assert!(output.contains("ordinary query"), "{format:?}: {output}");
+            }
+
+            let rows = bulk_export_records(std::slice::from_ref(&hit));
+            assert_eq!(rows[0]["title"], "[REDACTED]");
+            assert_eq!(rows[0]["snippet"], "[REDACTED]");
+            assert_eq!(rows[0]["source_path"], "/path/to/file.jsonl");
+            assert!(!serde_json::to_string(&rows)?.contains("PROPRIETARY_EXPORT_BODY"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_export_records_checks_highlighting_without_rewriting_clean_results()
+    -> Result<(), serde_json::Error> {
+        for snippet in [
+            "**DB_PASSWORD**=fixture-highlighted-credential",
+            "DB_PASS**WORD**=fixture-highlighted-credential",
+            "<b>DB_PASSWORD</b>=fixture-highlighted-credential",
+        ] {
+            let mut hit = sample_hit();
+            hit.content.clear();
+            hit.snippet = snippet.to_string();
+            let rows = bulk_export_records(std::slice::from_ref(&hit));
+            assert!(
+                !serde_json::to_string(&rows)?.contains("fixture-highlighted-credential"),
+                "{rows:?}"
+            );
+            assert_eq!(rows[0]["title"], "[REDACTED]");
+        }
+
+        let mut hit = sample_hit();
+        hit.snippet = "Ordinary **highlighted** café 界 text".to_string();
+        hit.source_id = "work-laptop".to_string();
+        hit.origin_kind = "ssh".to_string();
+        hit.origin_host = Some("work-laptop".to_string());
+        let rows = bulk_export_records(std::slice::from_ref(&hit));
+        assert_eq!(
+            rows,
+            vec![serde_json::json!({
+                "source_id": "work-laptop",
+                "origin_kind": "ssh",
+                "origin_host": "work-laptop",
+                "source_path": "/path/to/file.jsonl",
+                "line_number": 42,
+                "created_at": 1700000000000_i64,
+                "content_hash": hit.content_hash,
+                "title": "Test Result",
+                "agent": "claude_code",
+                "workspace": "/projects/test",
+                "score": 8.5,
+                "snippet": "Ordinary **highlighted** café 界 text",
+            })]
+        );
+        assert!(bulk_export_records(&[]).is_empty());
+
+        let options = ExportOptions {
+            include_content: true,
+            query: Some("ordinary **query** café 界".to_string()),
+            ..Default::default()
+        };
+        let json: Value = serde_json::from_str(&export_results(
+            std::slice::from_ref(&hit),
+            ExportFormat::Json,
+            &options,
+        ))?;
+        assert_eq!(json["query"], "ordinary **query** café 界");
+        assert_eq!(json["hits"][0]["snippet"], hit.snippet);
+        assert_eq!(json["hits"][0]["content"], "Full content here");
+        assert_eq!(json["count"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_export_records_hides_highlighted_and_escaped_injections()
+    -> Result<(), serde_json::Error> {
+        for snippet in [
+            "Base **directory for this skill:** /private/skills/example\nPROPRIETARY_HIGHLIGHTED_BODY",
+            "Base <b>directory for this skill:</b> /private/skills/example\nPROPRIETARY_HIGHLIGHTED_BODY",
+            "&lt;system-reminder&gt;PROPRIETARY_HIGHLIGHTED_BODY&lt;/system-reminder&gt;",
+        ] {
+            let mut hit = sample_hit();
+            hit.content.clear();
+            hit.title = "PROPRIETARY_HIGHLIGHTED_BODY".to_string();
+            hit.snippet = snippet.to_string();
+
+            let rows = bulk_export_records(std::slice::from_ref(&hit));
+            assert_eq!(rows[0]["title"], "[REDACTED]");
+            assert_eq!(rows[0]["snippet"], "[REDACTED]");
+            assert!(!serde_json::to_string(&rows)?.contains("PROPRIETARY_HIGHLIGHTED_BODY"));
+
+            for &format in ExportFormat::all() {
+                let output = export_results(
+                    std::slice::from_ref(&hit),
+                    format,
+                    &ExportOptions::default(),
+                );
+                assert!(
+                    !output.contains("PROPRIETARY_HIGHLIGHTED_BODY"),
+                    "{format:?}: {output}"
+                );
+                assert!(!output.contains("/private/skills/"), "{format:?}: {output}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_export_records_inspects_escaped_json_without_double_decoding_clean_text()
+    -> Result<(), serde_json::Error> {
+        for snippet in [
+            "{&quot;registration_token&quot;:&quot;fixture-escaped-credential&quot;}",
+            "{&quot;registration_token&quot;:&quot;fixture-escaped-**credential**&quot;}",
+        ] {
+            let mut hit = sample_hit();
+            hit.content.clear();
+            hit.snippet = snippet.to_string();
+
+            let rows = bulk_export_records(std::slice::from_ref(&hit));
+            let protected_text: String = serde_json::from_value(rows[0]["snippet"].clone())?;
+            let protected: Value = serde_json::from_str(&protected_text)?;
+            assert_eq!(protected["registration_token"], "[REDACTED]");
+
+            for &format in ExportFormat::all() {
+                let output = export_results(
+                    std::slice::from_ref(&hit),
+                    format,
+                    &ExportOptions::default(),
+                );
+                assert!(!output.contains("fixture-escaped-"), "{format:?}: {output}");
+            }
+        }
+
+        let mut hit = sample_hit();
+        hit.content.clear();
+        hit.snippet =
+            "Keep &amp;quot;literal&amp;quot; &amp;lt;system-reminder&amp;gt; labels".to_string();
+        let rows = bulk_export_records(std::slice::from_ref(&hit));
+        assert_eq!(rows[0]["snippet"], hit.snippet);
+        assert_eq!(rows[0]["title"], "Test Result");
+        Ok(())
     }
 
     #[test]

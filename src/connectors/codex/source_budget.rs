@@ -15,7 +15,9 @@ mod empty_source;
 mod recovery;
 mod snapshot;
 
-pub(crate) use recovery::{SourceFailureReason, for_each_source_failure};
+pub(crate) use recovery::{SourceAdmissionFailures, SourceFailureReason, for_each_source_failure};
+pub(super) use snapshot::open_regular_source;
+pub(crate) use snapshot::{can_attempt_active_jsonl_source, guarded_active_jsonl_source};
 
 use std::cell::RefCell;
 use std::fmt;
@@ -297,9 +299,10 @@ fn observed_over_limit_with_limit(source: &DiscoveredSourceFile, limit: u64) -> 
         return None;
     }
     let observed = if compressed {
-        std::fs::File::open(&source.source_path).map_or(metadata.len(), |file| {
-            text_len(&source.source_path, &file, metadata.len())
-        })
+        snapshot::open_regular_source(&source.source_path)
+            .map_or(metadata.len(), |(file, opened)| {
+                text_len(&source.source_path, &file, opened.len())
+            })
     } else {
         metadata.len()
     };
@@ -482,6 +485,12 @@ fn scan_with_admission(
         // Deliberately outside the enrichment error match: sink/storage errors
         // must abort even when a caller returns the same concrete error type.
         let source_path = conversation.source_path.clone();
+        let _complete_source_delivery = state
+            .borrow()
+            .snapshot
+            .as_ref()
+            .context("Codex delivery has no admitted source snapshot")?
+            .guard_complete_delivery(&source_path)?;
         on_conversation(conversation)?;
         let mut state = state.borrow_mut();
         state.delivered_conversation = true;

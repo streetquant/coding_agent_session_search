@@ -33,6 +33,606 @@ fn legacy_row(source: &DiscoveredSourceFile) -> String {
     )
 }
 
+#[cfg(unix)]
+fn codex_prefix_fixture(temp: &TempDir) -> Result<(PathBuf, ScanContext, StreamingProducerConfig)> {
+    let path = temp.path().join("rollout-ledger-prefix.jsonl");
+    fs::write(&path, b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"first\"}}\n")?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(path.clone())], None);
+    Ok((path, ctx, diagnostic_ledger_config(data_dir)))
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn claude_prefix_startup_retains_partial_identity_and_replays_only_proven_history() -> Result<()> {
+    let temp = TempDir::new()?;
+    let path = temp.path().join("claude-ledger-prefix.jsonl");
+    let first = b"{\"type\":\"user\",\"uuid\":\"first\",\"message\":{\"role\":\"user\",\"content\":\"first stable turn\"}}\n";
+    fs::write(&path, first)?;
+    let mut writer = OpenOptions::new().append(true).open(&path)?;
+    let data = temp.path().join("data");
+    fs::create_dir(&data)?;
+    let ctx = ScanContext::with_roots(data.clone(), vec![ScanRoot::local(path.clone())], None);
+    let mut config = diagnostic_ledger_config(data);
+    let connector = crate::connectors::claude_code::ClaudeCodeConnector::new();
+    let (initial, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "claude")?;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].messages.len(), 1);
+    let entry = entries.pop().context("Claude startup receipt missing")?;
+    let saved: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    assert!(saved.get("codex_prefix").is_none());
+    assert_eq!(saved["claude_prefix"]["provider"], "claude_code");
+    assert_eq!(saved["claude_prefix"]["partial"], true);
+    assert!(!source_ledger_matches(
+        &entry.observation,
+        &discovered(&path, "claude_code")
+    ));
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .contains(&path)
+    );
+    config.source_ledger = Arc::new(HashMap::from([(entry.key, entry.observation)]));
+    writer.write_all(b"{\"type\":\"assistant\",\"uuid\":\"second\",\"message\":{\"role\":\"assistant\",\"content\":\"second stable turn\"}}\n")?;
+    let (next, entries) = collect_ledger_scan(&connector, &ctx, &config, "claude")?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].messages.len(), 2);
+    assert_eq!(next[0].external_id, initial[0].external_id);
+    assert_eq!(next[0].source_path, path);
+    assert_eq!(next[0].messages[0].content, initial[0].messages[0].content);
+    assert_eq!(entries.len(), 1);
+    let (replayed, _) = collect_ledger_scan(&connector, &ctx, &config, "claude")?;
+    assert_eq!(replayed[0].external_id, next[0].external_id);
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace("first stable", "other stable"),
+    )?;
+    assert!(collect_ledger_scan(&connector, &ctx, &config, "claude").is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn claude_prefix_startup_discards_source_changed_in_delivery_callback() -> Result<()> {
+    let temp = TempDir::new()?;
+    let path = temp.path().join("claude-queued-prefix.jsonl");
+    fs::write(
+        &path,
+        b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first turn\"}}\n",
+    )?;
+    let data = temp.path().join("data");
+    fs::create_dir(&data)?;
+    let ctx = ScanContext::with_roots(data.clone(), vec![ScanRoot::local(path.clone())], None);
+    let config = diagnostic_ledger_config(data);
+    let (tx, rx) = bounded(8);
+    let mut sender =
+        StreamingBatchSender::new(&tx, Arc::clone(&config.flow_limiter), "claude", true);
+    let result = scan_with_durable_source_boundaries(
+        &crate::connectors::claude_code::ClaudeCodeConnector::new(),
+        &ctx,
+        &config,
+        &mut sender,
+        |conversation| {
+            fs::write(&path, fs::read_to_string(&path)?.replace("first", "other"))?;
+            Ok(Some(conversation))
+        },
+    );
+    assert!(result.is_err());
+    sender.flush()?;
+    assert!(rx.try_iter().next().is_none());
+    assert!(sender.partial_sources_observed);
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .contains(&path)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_startup_keeps_partial_receipts_and_rediscovers_appends() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, mut config) = codex_prefix_fixture(&temp)?;
+    let mut writer = OpenOptions::new().append(true).open(&path)?;
+    let connector = crate::connectors::codex::CodexConnector::new();
+    let (first, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "codex")?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].messages.len(), 1);
+    let entry = entries.pop().context("first prefix receipt")?;
+    let value: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    assert_eq!(value["codex_prefix"]["partial"], true);
+    assert!(!source_ledger_matches(
+        &entry.observation,
+        &discovered(&path, "codex")
+    ));
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .contains(&path)
+    );
+    config.source_ledger = Arc::new(HashMap::from([(entry.key, entry.observation)]));
+    writer.write_all(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"second\"}}\n")?;
+    let (next, entries) = collect_ledger_scan(&connector, &ctx, &config, "codex")?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].messages.len(), 2);
+    assert_eq!(next[0].messages[0].content, "first");
+    assert_eq!(next[0].messages[1].content, "second");
+    assert_eq!(next[0].external_id, first[0].external_id);
+    assert_eq!(entries.len(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_startup_discards_delivery_rejected_by_final_validation() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, config) = codex_prefix_fixture(&temp)?;
+    let connector = crate::connectors::codex::CodexConnector::new();
+    let (tx, rx) = bounded(8);
+    let mut sender =
+        StreamingBatchSender::new(&tx, Arc::clone(&config.flow_limiter), "codex", true);
+    let result = scan_with_durable_source_boundaries(
+        &connector,
+        &ctx,
+        &config,
+        &mut sender,
+        |conversation| {
+            let bytes = fs::read_to_string(&path)?.replace("first", "other");
+            fs::write(&path, bytes)?;
+            Ok(Some(conversation))
+        },
+    );
+    assert!(
+        result.is_err(),
+        "the real adapter must reject the post-delivery mutation"
+    );
+    sender.flush()?;
+    assert!(
+        rx.try_iter().next().is_none(),
+        "no Batch fallback may publish the rejected view"
+    );
+    assert!(sender.partial_sources_observed);
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .contains(&path)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_startup_refused_proof_does_not_starve_later_siblings() -> Result<()> {
+    use crate::connector_ingest_diagnostics::IngestFailureKind;
+    for refusal in ["mutation", "truncation", "replacement", "malformed"] {
+        for remote in [false, true] {
+            let temp = TempDir::new()?;
+            let (refused, _, mut config) = codex_prefix_fixture(&temp)?;
+            let root = if remote {
+                ScanRoot::remote(temp.path().to_path_buf(), Origin::remote("proof-test"), None)
+            } else {
+                ScanRoot::local(temp.path().to_path_buf())
+            };
+            let ctx = ScanContext::with_roots(config.data_dir.clone(), vec![root], None);
+            let connector = crate::connectors::codex::CodexConnector::new();
+            let (_, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "codex")?;
+            let mut entry = entries.pop().context("initial prior proof")?;
+            let original = fs::read_to_string(&refused)?;
+            match refusal {
+                "mutation" => fs::write(&refused, original.replace("first", "other"))?,
+                "truncation" => fs::write(&refused, b"{")?,
+                "replacement" => {
+                    fs::rename(&refused, refused.with_extension("retained"))?;
+                    fs::write(&refused, &original)?;
+                }
+                "malformed" => entry.observation = serde_json::json!({
+                    "codex_prefix": {"schema_version": 0},
+                }).to_string(),
+                _ => unreachable!(),
+            }
+            let healthy = temp.path().join("rollout-z-healthy.jsonl");
+            fs::write(&healthy, &original)?;
+            File::open(&healthy)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+            let inventory = connector.discover_source_files(&ctx)?;
+            assert_eq!(inventory[0].source_path, refused, "bad source must precede its sibling");
+            let saved = HashMap::from([(entry.key.clone(), entry.observation.clone())]);
+            config.source_ledger = Arc::new(saved.clone());
+            config.incomplete_remote_sources.store(false, Ordering::Relaxed);
+            config.active_source_filter.take_deferred_sources();
+            let scan = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
+            let error = scan.scan_error.as_ref().context("refused proof certified a complete scan")?;
+            assert_eq!(scan.conversations.len(), 1, "{refusal}, remote={remote}");
+            assert_eq!(scan.conversations[0].source_path, healthy);
+            assert_eq!(scan.entries.len(), 1);
+            assert_ne!(scan.entries[0].key, entry.key);
+            let mut failed_paths = Vec::new();
+            assert!(crate::connectors::codex::for_each_source_failure(error, |path, _| {
+                failed_paths.push(path.to_path_buf());
+            }));
+            assert_eq!(failed_paths, vec![refused.clone()]);
+            let expected = if refusal == "malformed" {
+                IngestFailureKind::UnparseableSource
+            } else {
+                IngestFailureKind::SourceChanged
+            };
+            assert!(scan.report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.source_path == refused.display().to_string()
+                    && diagnostic.failure_kind == expected
+            }));
+            assert_eq!(scan.report.summary.total(), 2);
+            assert_eq!(scan.report.summary.with_content(), 1);
+            assert!(config.active_source_filter.take_deferred_sources().contains(&refused));
+            assert_eq!(config.incomplete_remote_sources.load(Ordering::Relaxed), remote);
+            assert_eq!(*config.source_ledger, saved, "refusal must preserve prior evidence");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_startup_reports_admission_and_parser_failures_at_their_sources() -> Result<()> {
+    use crate::connectors::codex::SourceFailureReason;
+    let temp = TempDir::new()?;
+    let (refused, _, mut config) = codex_prefix_fixture(&temp)?;
+    let parser_failed = temp.path().join("rollout-m-parser-failure.jsonl");
+    let healthy = temp.path().join("rollout-z-healthy.jsonl");
+    fs::write(&parser_failed, b"\xff\n")?;
+    fs::write(&healthy, fs::read(&refused)?)?;
+    let ctx = ScanContext::with_roots(config.data_dir.clone(),
+        vec![ScanRoot::local(temp.path().to_path_buf())], None);
+    let connector = crate::connectors::codex::CodexConnector::new();
+    let source = connector.discover_source_files(&ctx)?.into_iter()
+        .find(|source| source.source_path == refused).context("refused source")?;
+    config.source_ledger = Arc::new(HashMap::from([(
+        source_ledger_key(&source, &ctx).context("source key")?,
+        serde_json::json!({"codex_prefix": "malformed"}).to_string(),
+    )]));
+    let scan = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
+    assert_eq!(scan.conversations.len(), 1);
+    assert_eq!(scan.conversations[0].source_path, healthy);
+    let error = scan.scan_error.as_ref().context("mixed failures were lost")?;
+    let mut failures = Vec::new();
+    assert!(crate::connectors::codex::for_each_source_failure(error, |path, reason| {
+        failures.push((path.to_path_buf(), reason));
+    }));
+    assert_eq!(failures.len(), 2);
+    for path in [refused, parser_failed] {
+        assert!(failures.contains(&(path.clone(), SourceFailureReason::InvalidSourceData)));
+        assert!(scan.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.source_path == path.display().to_string()
+                && diagnostic.failure_kind == crate::connector_ingest_diagnostics::IngestFailureKind::UnparseableSource
+        }));
+    }
+    assert_eq!(scan.report.summary.total(), 3);
+    assert_eq!(scan.report.summary.with_content(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_startup_consumer_failure_remains_terminal_after_source_refusal() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (refused, _, mut config) = codex_prefix_fixture(&temp)?;
+    let first = temp.path().join("rollout-y-delivery-failure.jsonl");
+    let later = temp.path().join("rollout-z-must-not-deliver.jsonl");
+    for path in [&first, &later] {
+        fs::write(path, fs::read(&refused)?)?;
+    }
+    let ctx = ScanContext::with_roots(config.data_dir.clone(),
+        vec![ScanRoot::local(temp.path().to_path_buf())], None);
+    let connector = crate::connectors::codex::CodexConnector::new();
+    let source = connector.discover_source_files(&ctx)?.into_iter()
+        .find(|source| source.source_path == refused).context("refused source")?;
+    config.source_ledger = Arc::new(HashMap::from([(
+        source_ledger_key(&source, &ctx).context("source key")?,
+        serde_json::json!({"codex_prefix": "malformed"}).to_string(),
+    )]));
+    let (tx, rx) = bounded(8);
+    drop(rx);
+    let mut sender = StreamingBatchSender::new(&tx, Arc::clone(&config.flow_limiter), "codex", true);
+    let mut prepared = Vec::new();
+    let error = scan_with_durable_source_boundaries(&connector, &ctx, &config, &mut sender, |conversation| {
+        prepared.push(conversation.source_path.clone());
+        Ok(Some(conversation))
+    }).err().context("disconnected consumer was hidden")?;
+    assert!(is_streaming_consumer_disconnected(&error));
+    assert_eq!(prepared, vec![first]);
+    assert!(config.active_source_filter.take_deferred_sources().contains(&refused));
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_full_rebuild_preserves_overlap_but_disables_reuse() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, config) = codex_prefix_fixture(&temp)?;
+    let (_, mut entries) = collect_ledger_scan(
+        &crate::connectors::codex::CodexConnector::new(),
+        &ctx,
+        &config,
+        "codex",
+    )?;
+    let entry = entries.pop().context("prefix receipt")?;
+    let original: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    let preserved = prefix_integrity_observations(HashMap::from([
+        (entry.key.clone(), entry.observation),
+        (
+            "ordinary".to_string(),
+            saved_row(&discovered(&path, "codex"), Vec::new()),
+        ),
+    ]));
+    assert_eq!(preserved.len(), 1);
+    let marker = &preserved[&entry.key];
+    let value: serde_json::Value = serde_json::from_str(marker)?;
+    assert_eq!(value["codex_prefix"], original["codex_prefix"]);
+    assert_eq!(value["publication_invalidated"], true);
+    assert_eq!(value["watch_published"], false);
+    assert!(!source_ledger_matches(marker, &discovered(&path, "codex")));
+    fs::write(&path, fs::read_to_string(&path)?.replace("first", "other"))?;
+    assert!(crate::connectors::codex::set_previous_prefix_receipt(&path, Some(marker)).is_err());
+    Ok(())
+}
+
+#[test]
+fn codex_prefix_invalidation_bounds_input_before_json_parsing() {
+    // This is invalid JSON as well as oversized. The byte budget must reject
+    // it before serde attempts to parse or allocate a second representation.
+    let oversized = "{".repeat(256 * 1024 + 1);
+    let error = bounded_rebuild_prefix_observation(&oversized).unwrap_err();
+    assert!(error.to_string().contains("invalidation budget"));
+    let ordinary = serde_json::json!({"dependencies": "x".repeat(256 * 1024)}).to_string();
+    assert!(invalidated_prefix_observation(&ordinary).unwrap().is_none());
+    assert!(bounded_rebuild_prefix_observation(&ordinary).is_err());
+}
+
+#[test]
+fn codex_prefix_rebuild_keeps_unusable_integrity_keys_fail_closed() -> Result<()> {
+    let mut boundary = serde_json::json!({"codex_prefix": {}, "padding": ""});
+    let empty_len = boundary.to_string().len();
+    boundary["padding"] = serde_json::json!("x".repeat(256 * 1024 - empty_len));
+    let boundary = boundary.to_string();
+    assert_eq!(boundary.len(), 256 * 1024);
+    assert!(invalidated_prefix_observation(&boundary).is_err());
+
+    let valid = serde_json::json!({"codex_prefix": {"retained_proof": true}});
+    let rebuilt = prefix_integrity_observations(HashMap::from([
+        ("valid".to_owned(), valid.to_string()),
+        ("ordinary".to_owned(), "{\"primary\":{}}".to_owned()),
+        ("malformed".to_owned(), "{\"codex_prefix\":".to_owned()),
+        ("oversized".to_owned(), "{".repeat(256 * 1024 + 1)),
+        ("grows_past_bound".to_owned(), boundary),
+        ("null".to_owned(), "null".to_owned()),
+        ("boolean".to_owned(), "false".to_owned()),
+        ("string".to_owned(), "\"broken\"".to_owned()),
+        ("array".to_owned(), "[]".to_owned()),
+    ]));
+    assert_eq!(rebuilt.len(), 8);
+    assert!(!rebuilt.contains_key("ordinary"));
+    let preserved: serde_json::Value = serde_json::from_str(&rebuilt["valid"])?;
+    assert_eq!(preserved["codex_prefix"], valid["codex_prefix"]);
+    assert_eq!(preserved["publication_invalidated"], true);
+    assert_eq!(preserved["watch_published"], false);
+    for key in ["malformed", "oversized", "grows_past_bound", "null", "boolean", "string", "array"] {
+        let marker = &rebuilt[key];
+        assert!(marker.len() < 128, "unusable evidence must remain bounded");
+        assert!(
+            crate::connectors::codex::set_previous_prefix_receipt(
+                Path::new("rollout-refused-rebuild.jsonl"),
+                Some(marker),
+            )
+            .is_err(),
+            "the actual admission parser must reject {key} instead of forgetting its proof"
+        );
+        let value: serde_json::Value = serde_json::from_str(marker)?;
+        assert_eq!(value["publication_invalidated"], true);
+        assert_eq!(value["watch_published"], false);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_full_rebuild_unusable_receipt_does_not_starve_siblings() -> Result<()> {
+    for malformed in [false, true] {
+        for remote in [false, true] {
+            let temp = TempDir::new()?;
+            let (refused, _, mut config) = codex_prefix_fixture(&temp)?;
+            let healthy = temp.path().join("rollout-z-rebuild-healthy.jsonl");
+            fs::write(&healthy, fs::read(&refused)?)?;
+            File::open(&healthy)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+            let root = if remote {
+                ScanRoot::remote(temp.path().to_path_buf(), Origin::remote("rebuild-proof"), None)
+            } else {
+                ScanRoot::local(temp.path().to_path_buf())
+            };
+            let ctx = ScanContext::with_roots(config.data_dir.clone(), vec![root], None);
+            let connector = crate::connectors::codex::CodexConnector::new();
+            let sources = connector.discover_source_files(&ctx)?;
+            assert_eq!(sources[0].source_path, refused);
+            let refused_key = source_ledger_key(&sources[0], &ctx).context("refused key")?;
+            let healthy_source = sources.iter().find(|source| source.source_path == healthy)
+                .context("healthy source")?;
+            let healthy_key = source_ledger_key(healthy_source, &ctx).context("healthy key")?;
+            let invalid = if malformed {
+                "{\"codex_prefix\":".to_owned()
+            } else {
+                serde_json::json!({"codex_prefix": {}, "padding": "x".repeat(256 * 1024)}).to_string()
+            };
+            config.source_ledger = Arc::new(prefix_integrity_observations(HashMap::from([
+                (refused_key.clone(), invalid),
+                (healthy_key.clone(), saved_row(healthy_source, Vec::new())),
+            ])));
+            let scan = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
+            let error = scan.scan_error.as_ref().context("unusable proof was forgotten")?;
+            assert_eq!(scan.conversations.len(), 1, "malformed={malformed}, remote={remote}");
+            assert_eq!(scan.conversations[0].source_path, healthy);
+            assert_eq!(scan.entries.len(), 1);
+            assert_eq!(scan.entries[0].key, healthy_key);
+            let mut failed_paths = Vec::new();
+            assert!(crate::connectors::codex::for_each_source_failure(error, |path, _| {
+                failed_paths.push(path.to_path_buf());
+            }));
+            assert_eq!(failed_paths, vec![refused.clone()]);
+            assert!(config.active_source_filter.take_deferred_sources().contains(&refused));
+            assert_eq!(config.incomplete_remote_sources.load(Ordering::Relaxed), remote);
+            assert!(config.source_ledger.contains_key(&refused_key));
+            assert!(!config.source_ledger.contains_key(&healthy_key), "rebuild must disable reuse");
+            assert!(scan.entries.iter().all(|entry| entry.key != refused_key));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_full_receipt_checks_content_even_when_metadata_claim_matches() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, config) = codex_prefix_fixture(&temp)?;
+    File::open(&path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+    let (_, mut entries) = collect_ledger_scan(
+        &crate::connectors::codex::CodexConnector::new(),
+        &ctx,
+        &config,
+        "codex",
+    )?;
+    let entry = entries.pop().context("settled prefix receipt")?;
+    let mut saved: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    assert_eq!(saved["codex_prefix"]["partial"], false);
+    assert!(source_ledger_matches(
+        &entry.observation,
+        &discovered(&path, "codex")
+    ));
+    fs::write(&path, fs::read_to_string(&path)?.replace("first", "other"))?;
+    // Supply current metadata deliberately: content verification must be an
+    // independent gate, rather than another spelling of the stat comparator.
+    saved["primary"] = source_file_observation(&path).unwrap();
+    assert!(!source_ledger_matches(
+        &saved.to_string(),
+        &discovered(&path, "codex")
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn consume_codex_prefix_for_test(
+    storage: &FrankenStorage,
+    config: &StreamingProducerConfig,
+    conversations: Vec<NormalizedConversation>,
+    completion: crate::storage::sqlite::SourceIngestLedgerEntry,
+) -> Result<NonWatchIngestOutcome> {
+    let (tx, rx) = bounded(8);
+    tx.send(IndexMessage::SourceComplete {
+        connector_name: "codex",
+        conversations,
+        completion,
+        byte_reservation: 0,
+    })?;
+    tx.send(IndexMessage::Done {
+        connector_name: "codex",
+        scan_ms: 1,
+        is_discovered: true,
+        scan_succeeded: true,
+        active_source_skipped: false,
+    })?;
+    drop(tx);
+    run_streaming_consumer(
+        rx,
+        1,
+        storage,
+        &config.data_dir,
+        None,
+        Arc::clone(&config.flow_limiter),
+        &None,
+        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+        Some(123_456),
+        None,
+    )
+    .map(|(_, outcome)| outcome)
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_consumer_replay_appends_without_duplicate_canonical_messages() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, mut config) = codex_prefix_fixture(&temp)?;
+    let mut writer = OpenOptions::new().append(true).open(&path)?;
+    let storage = FrankenStorage::open(&config.data_dir.join("archive.db"))?;
+    let connector = crate::connectors::codex::CodexConnector::new();
+    for (pass, expected_inserted) in [(0, 1), (1, 1), (2, 0)] {
+        if pass == 1 {
+            writer.write_all(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"second\"}}\n")?;
+        }
+        config.source_ledger = Arc::new(storage.source_ingest_ledger_entries()?);
+        let (conversations, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "codex")?;
+        let outcome = consume_codex_prefix_for_test(
+            &storage,
+            &config,
+            conversations,
+            entries.pop().context("prefix completion")?,
+        )?;
+        assert_eq!(outcome.inserted_messages, expected_inserted);
+        assert!(outcome.deferred_sources.contains(&path));
+        assert!(outcome.scanned_connectors.is_empty());
+        assert_eq!(storage.get_connector_last_scan_ts("codex")?, None);
+    }
+    let rows: i64 = storage
+        .raw()
+        .query_row_map("SELECT COUNT(*) FROM messages", &[], |row| row.get_typed(0))?;
+    assert_eq!(rows, 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_prefix_consumer_rejects_queued_mutation_without_erasing_prior_evidence() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, config) = codex_prefix_fixture(&temp)?;
+    let (conversations, mut entries) = collect_ledger_scan(
+        &crate::connectors::codex::CodexConnector::new(),
+        &ctx,
+        &config,
+        "codex",
+    )?;
+    let entry = entries.pop().context("prefix completion")?;
+    let storage = FrankenStorage::open(&config.data_dir.join("archive.db"))?;
+    let prior = invalidated_prefix_observation(&entry.observation)?.unwrap();
+    storage.raw().execute_compat(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)",
+        &[
+            ParamValue::from(entry.key.as_str()),
+            ParamValue::from(prior.as_str()),
+        ],
+    )?;
+    let saved = storage.source_ingest_ledger_entries()?;
+    fs::write(&path, fs::read_to_string(&path)?.replace("first", "other"))?;
+    let outcome = consume_codex_prefix_for_test(&storage, &config, conversations, entry)?;
+    assert_eq!(outcome.inserted_messages, 0);
+    assert!(outcome.scan_had_errors);
+    assert!(outcome.deferred_sources.contains(&path));
+    assert!(outcome.incomplete_remote_sources);
+    assert_eq!(storage.get_connector_last_scan_ts("codex")?, None);
+    assert_eq!(storage.source_ingest_ledger_entries()?, saved);
+    Ok(())
+}
+
 #[test]
 fn gh538_source_ledger_identity_preserves_existing_unicode_keys() {
     let temp = TempDir::new().unwrap();
@@ -47,10 +647,19 @@ fn gh538_source_ledger_identity_preserves_existing_unicode_keys() {
     let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
     // Persisted source keys came from json! Values. Direct serialization of
     // structs can change object field order; keep the existing key contract.
+    // 424822c00 (gh574) bound each root's platform and mirrored source path
+    // into the identity, invalidating older keys once on purpose.
     let mappings: Vec<_> = ctx
         .scan_roots
         .iter()
-        .map(|root| serde_json::json!([root.path, root.workspace_rewrites]))
+        .map(|root| {
+            serde_json::json!([
+                root.path,
+                root.platform,
+                root.mirrored_source_path,
+                root.workspace_rewrites
+            ])
+        })
         .collect();
     let identity = serde_json::json!([
         source.provider_slug,
@@ -136,6 +745,7 @@ fn gh538_unencodable_ledger_identity_keeps_real_source_parsing_without_ack() -> 
     let mut ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(path)], None);
     let mut config = StreamingProducerConfig {
         source_ledger: Arc::new(HashMap::new()),
+        incomplete_remote_sources: Arc::new(AtomicBool::new(false)),
         raw_source_exclusions: Arc::new(RawSourceExclusions::default()),
         flow_limiter: Arc::new(StreamingByteLimiter::new(STREAMING_MAX_BYTES_IN_FLIGHT)),
         data_dir,
@@ -616,6 +1226,7 @@ fn gh512_real_connectors_complete_during_growth_without_redundant_discovery() ->
         let limiter = Arc::new(StreamingByteLimiter::new(STREAMING_MAX_BYTES_IN_FLIGHT));
         let mut config = StreamingProducerConfig {
             source_ledger: Arc::new(HashMap::new()),
+            incomplete_remote_sources: Arc::new(AtomicBool::new(false)),
             raw_source_exclusions: Arc::new(RawSourceExclusions::default()),
             flow_limiter: Arc::clone(&limiter),
             data_dir,
@@ -921,6 +1532,230 @@ fn collect_ledger_scan(
 }
 
 #[test]
+#[serial_test::serial]
+fn gh574_failed_local_scan_preserves_completed_ssh_source_reuse() -> Result<()> {
+    let factories: Vec<_> = crate::connectors::get_connector_factories()
+        .into_iter()
+        .filter(|(name, _)| matches!(*name, "pi_agent" | "omp"))
+        .collect();
+    assert_eq!(factories.len(), 2);
+    for (name, factory) in factories {
+        for streaming in [false, true] {
+            let temp = TempDir::new()?;
+            let provider_dir = if name == "pi_agent" { ".pi" } else { ".omp" };
+            let local_root = temp
+                .path()
+                .join("local")
+                .join(provider_dir)
+                .join("agent/sessions");
+            let remote_root = temp
+                .path()
+                .join("remote")
+                .join(provider_dir)
+                .join("agent/sessions");
+            let data_dir = temp.path().join("data");
+            fs::create_dir_all(&data_dir)?;
+            for (root, id) in [(&local_root, "local"), (&remote_root, "remote")] {
+                fs::create_dir_all(root)?;
+                let path = root.join("session.jsonl");
+                let transcript = [
+                    serde_json::json!({"type": "session", "version": 3, "id": id,
+                        "timestamp": "2023-11-14T22:13:20Z", "cwd": "/work/gh574"}),
+                    serde_json::json!({"type": "message", "timestamp": "2023-11-14T22:13:21Z",
+                        "message": {"role": "user", "content": format!("{id} retained transcript")}}),
+                ]
+                .into_iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>();
+                fs::write(&path, transcript)?;
+                File::open(&path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+            }
+            let remote = ScanRoot::remote(
+                remote_root.clone(),
+                Origin {
+                    source_id: "gh574-mirror".to_owned(),
+                    kind: SourceKind::Ssh,
+                    host: Some("gh574-host".to_owned()),
+                },
+                None,
+            );
+            let local_ctx = ScanContext::with_roots(
+                data_dir.clone(),
+                vec![ScanRoot::local(local_root.clone())],
+                None,
+            );
+            let remote_ctx = ScanContext::with_roots(remote_root, vec![remote.clone()], None);
+            let connector = factory();
+            let local_sources = connector.discover_source_files(&local_ctx)?;
+            let remote_sources = connector.discover_source_files(&remote_ctx)?;
+            assert_eq!(local_sources.len(), 1, "{name}: local fixture discovery");
+            assert_eq!(remote_sources.len(), 1, "{name}: SSH fixture discovery");
+            let local_key =
+                source_ledger_key(&local_sources[0], &local_ctx).context("local source key")?;
+            let remote_key =
+                source_ledger_key(&remote_sources[0], &remote_ctx).context("SSH source key")?;
+            let db_path = data_dir.join("archive.db");
+            let storage = FrankenStorage::open(&db_path)?;
+            // Refuse admission through the real prior-prefix validation path.
+            // The producer reports this local ScanError before its SSH scan.
+            storage.raw().execute_compat(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2)",
+                &[ParamValue::from(local_key.as_str()), ParamValue::from("{")],
+            )?;
+            storage.set_connector_last_scan_ts(name, 123_456)?;
+            let run = if streaming {
+                run_streaming_index_with_connector_factories::<ConnectorFactory>
+            } else {
+                run_batch_index_with_connector_factories::<ConnectorFactory>
+            };
+            let mut identity = None;
+            for pass in 0..2 {
+                let progress = Arc::new(IndexingProgress::default());
+                let opts = IndexOptions {
+                    full: false,
+                    force_rebuild: false,
+                    watch: false,
+                    watch_once_paths: None,
+                    db_path: db_path.clone(),
+                    data_dir: data_dir.clone(),
+                    semantic: false,
+                    build_hnsw: false,
+                    embedder: "fastembed".to_owned(),
+                    progress: Some(Arc::clone(&progress)),
+                    watch_interval_secs: 30,
+                };
+                let outcome = run(
+                    &storage,
+                    None,
+                    &opts,
+                    None,
+                    LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                    vec![remote.clone()],
+                    Some(Arc::new(HashMap::from([(
+                        name.to_owned(),
+                        vec![local_root.clone()],
+                    )]))),
+                    vec![(name, factory)],
+                    Some(456_789),
+                    None,
+                    SourceReuse::Allowed,
+                )?;
+                assert!(
+                    outcome.scan_had_errors,
+                    "{name}, streaming={streaming}, pass={pass}"
+                );
+                assert!(outcome.scanned_connectors.is_empty());
+                assert_eq!(storage.get_connector_last_scan_ts(name)?, Some(123_456));
+                let saved = storage.source_ingest_ledger_entries()?;
+                assert_eq!(saved.get(&local_key).map(String::as_str), Some("{"));
+                assert!(
+                    saved.contains_key(&remote_key),
+                    "the earlier local error must not poison a healthy SSH completion"
+                );
+                let expected_parsed =
+                    usize::from(pass == 0 || env!("CASS_SOURCE_INGEST_REUSE") != "true");
+                let stats = progress.stats.lock().unwrap();
+                assert_eq!(
+                    (stats.total_conversations, stats.total_messages),
+                    (expected_parsed, expected_parsed)
+                );
+                assert!(
+                    stats
+                        .connectors
+                        .iter()
+                        .any(|connector| connector.error.is_some())
+                );
+                drop(stats);
+                let observed = storage.raw().query_row_map(
+                    "SELECT c.id, a.slug, c.source_id, c.origin_host FROM conversations c \
+                     JOIN agents a ON a.id = c.agent_id",
+                    &[],
+                    |row| {
+                        Ok((
+                            row.get_typed::<i64>(0)?,
+                            row.get_typed::<String>(1)?,
+                            row.get_typed::<String>(2)?,
+                            row.get_typed::<String>(3)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(observed.1, name);
+                assert_eq!(observed.2, "gh574-mirror");
+                assert_eq!(observed.3, "gh574-host");
+                if let Some(expected) = &identity {
+                    assert_eq!(&observed, expected);
+                } else {
+                    identity = Some(observed);
+                }
+                assert_eq!(count_total_messages_exact(&storage)?, 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn gh574_failed_publication_still_withholds_later_source_completion() -> Result<()> {
+    let temp = TempDir::new()?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let config = diagnostic_ledger_config(data_dir.clone());
+    let storage = FrankenStorage::open(&data_dir.join("archive.db"))?;
+    storage.set_connector_last_scan_ts("codex", 123_456)?;
+    let (failed, failed_receipt) =
+        canonical_refusal_packet(temp.path(), &config, "publication-failed", 1, true)?;
+    let (healthy, healthy_receipt) =
+        canonical_refusal_packet(temp.path(), &config, "publication-later", 1, true)?;
+    let failed_path = failed.source_path.clone();
+    let failed_key = failed_receipt.key.clone();
+    let healthy_key = healthy_receipt.key.clone();
+    let invalidated = invalidated_prefix_observation(&healthy_receipt.observation)?
+        .context("healthy fixture prefix proof")?;
+    // Change a parsed source before its queued packet can publish. This is an
+    // ingestion failure, so a later completion must retain the conservative
+    // latch: an earlier deferred Batch could belong to that later source.
+    fs::write(
+        &failed_path,
+        fs::read_to_string(&failed_path)?.replace("message 0", "changed 0"),
+    )?;
+    let (tx, rx) = bounded(8);
+    send_canonical_refusal_packet(&tx, &config.flow_limiter, failed, failed_receipt)?;
+    send_canonical_refusal_packet(&tx, &config.flow_limiter, healthy, healthy_receipt)?;
+    send_canonical_refusal_done(&tx)?;
+    drop(tx);
+    let (_, outcome) = run_streaming_consumer(
+        rx,
+        1,
+        &storage,
+        &data_dir,
+        None,
+        Arc::clone(&config.flow_limiter),
+        &None,
+        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+        Some(456_789),
+        None,
+    )?;
+    assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
+    assert!(outcome.scan_had_errors);
+    assert!(outcome.incomplete_remote_sources);
+    assert_eq!(outcome.deferred_sources, BTreeSet::from([failed_path]));
+    assert!(outcome.scanned_connectors.is_empty());
+    assert_eq!(storage.get_connector_last_scan_ts("codex")?, Some(123_456));
+    assert_eq!(outcome.inserted_messages, 1);
+    assert_eq!(count_total_messages_exact(&storage)?, 1);
+    let saved = storage.source_ingest_ledger_entries()?;
+    assert!(!saved.contains_key(&failed_key));
+    assert_eq!(
+        saved.get(&healthy_key),
+        Some(&invalidated),
+        "failed publication must not certify a later completion"
+    );
+    Ok(())
+}
+
+#[test]
 fn gh512_real_sidecar_appearance_before_admission_cannot_certify_an_untracked_file() -> Result<()> {
     let temp = TempDir::new()?;
     let directory = temp.path().join("grok/sessions/%2Fwork%2Fledger/session");
@@ -949,6 +1784,7 @@ fn gh512_real_sidecar_appearance_before_admission_cannot_certify_an_untracked_fi
     );
     let mut config = StreamingProducerConfig {
         source_ledger: Arc::new(HashMap::new()),
+        incomplete_remote_sources: Arc::new(AtomicBool::new(false)),
         raw_source_exclusions: Arc::new(RawSourceExclusions::default()),
         flow_limiter: Arc::new(StreamingByteLimiter::new(STREAMING_MAX_BYTES_IN_FLIGHT)),
         data_dir,
@@ -1038,6 +1874,7 @@ struct DiagnosticLedgerScan {
 fn diagnostic_ledger_config(data_dir: PathBuf) -> StreamingProducerConfig {
     StreamingProducerConfig {
         source_ledger: Arc::new(HashMap::new()),
+        incomplete_remote_sources: Arc::new(AtomicBool::new(false)),
         raw_source_exclusions: Arc::new(RawSourceExclusions::default()),
         flow_limiter: Arc::new(StreamingByteLimiter::new(STREAMING_MAX_BYTES_IN_FLIGHT)),
         data_dir,
@@ -1144,11 +1981,7 @@ fn gh555_real_source_reuse_skips_repeated_jsonl_diagnostics() -> Result<()> {
     fs::write(&path, transcript)?;
     let data_dir = temp.path().join("data");
     fs::create_dir(&data_dir)?;
-    let ctx = ScanContext::with_roots(
-        data_dir.clone(),
-        vec![ScanRoot::local(path.clone())],
-        None,
-    );
+    let ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(path.clone())], None);
     let mut config = diagnostic_ledger_config(data_dir);
     let connector = crate::connectors::claude_code::ClaudeCodeConnector::new();
     let first = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "claude", || Ok(()))?;
@@ -1229,11 +2062,7 @@ fn gh555_primary_changed_after_capture_still_receives_diagnostics() -> Result<()
     fs::write(&path, transcript)?;
     let data_dir = temp.path().join("data");
     fs::create_dir(&data_dir)?;
-    let ctx = ScanContext::with_roots(
-        data_dir.clone(),
-        vec![ScanRoot::local(path.clone())],
-        None,
-    );
+    let ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(path.clone())], None);
     let mut config = diagnostic_ledger_config(data_dir);
     let connector = crate::connectors::claude_code::ClaudeCodeConnector::new();
     let first = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "claude", || Ok(()))?;
@@ -1294,6 +2123,11 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
     fs::write(&paths[0], format!("not-json\n{}", message("retained")))?;
     fs::write(&paths[1], message("before failure"))?;
     fs::write(&paths[2], message("before change"))?;
+    // Reuse requires settled EOF. A live prefix deliberately never grants
+    // whole-source reuse, even when its current bytes have not changed.
+    for path in &paths {
+        File::open(path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+    }
     let data_dir = temp.path().join("data");
     fs::create_dir(&data_dir)?;
     let ctx = ScanContext::with_roots(
@@ -1316,10 +2150,12 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
             .collect(),
     );
 
-    // The real Codex adapter reports invalid UTF-8 as a typed source failure,
-    // continues to the following rollout, and withholds the failed receipt.
+    // Truncating a receipt-protected source now fails its prior byte proof
+    // before parsing. The next source retains its indexed prefix and appends
+    // a new contribution; only the rejected sibling withholds its receipt.
     fs::write(&paths[1], b"\xff\n")?;
-    fs::write(&paths[2], message("new contribution"))?;
+    OpenOptions::new().append(true).open(&paths[2])?
+        .write_all(message("new contribution").as_bytes())?;
     let next = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
     assert!(next.scan_error.is_some());
     let reuse_enabled = env!("CASS_SOURCE_INGEST_REUSE") == "true";
@@ -1328,7 +2164,7 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
     assert!(
         next.conversations.iter().any(|conversation| {
             conversation.source_path == paths[2]
-                && conversation.messages[0].content == "new contribution"
+                && conversation.messages.iter().any(|message| message.content == "new contribution")
         }),
         "a failed source must not starve the later admitted rollout"
     );
@@ -1338,7 +2174,7 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
     let failed_path = paths[1].display().to_string();
     assert!(next.report.diagnostics.iter().any(|diagnostic| {
         diagnostic.source_path == failed_path
-            && diagnostic.failure_kind == IngestFailureKind::UnparseableSource
+            && diagnostic.failure_kind == IngestFailureKind::SourceChanged
     }));
     if reuse_enabled {
         assert_eq!(next.reused_sources, vec![paths[0].clone()]);
@@ -1353,5 +2189,526 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
         assert!(next.reused_sources.is_empty());
     }
     assert_eq!(fs::read(&paths[1])?, b"\xff\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+struct CanonicalRefusalTestEnv {
+    limit: Option<std::ffi::OsString>,
+    cadence: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl CanonicalRefusalTestEnv {
+    fn new(stop_after_first_success: bool) -> Self {
+        let guard = Self {
+            limit: std::env::var_os("CASS_INDEX_MAX_SOURCE_COMMITS"),
+            cadence: std::env::var_os("CASS_STREAMING_CONSUMER_COMMIT_SECS"),
+        };
+        // SAFETY: every caller is a serial test, and Drop restores both keys.
+        unsafe {
+            if stop_after_first_success {
+                std::env::set_var("CASS_INDEX_MAX_SOURCE_COMMITS", "1");
+            } else {
+                std::env::remove_var("CASS_INDEX_MAX_SOURCE_COMMITS");
+            }
+            std::env::set_var("CASS_STREAMING_CONSUMER_COMMIT_SECS", "3600");
+        }
+        guard
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CanonicalRefusalTestEnv {
+    fn drop(&mut self) {
+        // SAFETY: this serial test guard restores only its own two changes.
+        unsafe {
+            for (key, previous) in [
+                ("CASS_INDEX_MAX_SOURCE_COMMITS", &self.limit),
+                ("CASS_STREAMING_CONSUMER_COMMIT_SECS", &self.cadence),
+            ] {
+                if let Some(value) = previous {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn canonical_refusal_packet(
+    root: &Path,
+    config: &StreamingProducerConfig,
+    name: &str,
+    messages: usize,
+    remote: bool,
+) -> Result<(
+    NormalizedConversation,
+    crate::storage::sqlite::SourceIngestLedgerEntry,
+)> {
+    canonical_refusal_packet_for_provider(
+        root,
+        config,
+        name,
+        messages,
+        remote,
+        crate::connectors::codex::StablePrefixProvider::Codex,
+    )
+}
+
+#[cfg(unix)]
+fn canonical_refusal_packet_for_provider(
+    root: &Path,
+    config: &StreamingProducerConfig,
+    name: &str,
+    messages: usize,
+    remote: bool,
+    provider: crate::connectors::codex::StablePrefixProvider,
+) -> Result<(
+    NormalizedConversation,
+    crate::storage::sqlite::SourceIngestLedgerEntry,
+)> {
+    use crate::connectors::codex::StablePrefixProvider;
+
+    let source = root.join(format!("rollout-{name}.jsonl"));
+    let mut bytes = String::new();
+    for idx in 0..messages {
+        let timestamp = format!("2026-11-23T12:00:{idx:02}Z");
+        let content = format!("canonical isolation fixture {name} message {idx}");
+        let record = match provider {
+            StablePrefixProvider::Codex => serde_json::json!({
+                "type": "response_item",
+                "timestamp": timestamp,
+                "payload": {"type": "message", "role": "user", "content": content}
+            }),
+            StablePrefixProvider::ClaudeCode => serde_json::json!({
+                "type": "user",
+                "timestamp": timestamp,
+                "sessionId": name,
+                "uuid": format!("{name}-{idx}"),
+                "message": {"role": "user", "content": content}
+            }),
+            StablePrefixProvider::PiAgent | StablePrefixProvider::Omp => {
+                unreachable!("this fixture exercises Codex and Claude canonical preflight")
+            }
+        };
+        bytes.push_str(&record.to_string());
+        bytes.push('\n');
+    }
+    fs::write(&source, bytes)?;
+    File::open(&source)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+    let scan_root = if remote {
+        ScanRoot::remote(source, Origin::remote("canonical-refusal-fixture"), None)
+    } else {
+        ScanRoot::local(source)
+    };
+    let ctx = ScanContext::with_roots(config.data_dir.clone(), vec![scan_root], None);
+    let (connector, connector_name): (Box<dyn Connector>, &'static str) = match provider {
+        StablePrefixProvider::Codex => (
+            Box::new(crate::connectors::codex::CodexConnector::new()),
+            "codex",
+        ),
+        StablePrefixProvider::ClaudeCode => (
+            Box::new(crate::connectors::claude_code::ClaudeCodeConnector::new()),
+            "claude",
+        ),
+        StablePrefixProvider::PiAgent | StablePrefixProvider::Omp => {
+            unreachable!("this fixture exercises Codex and Claude canonical preflight")
+        }
+    };
+    let (mut packets, mut entries) =
+        collect_ledger_scan(connector.as_ref(), &ctx, config, connector_name)?;
+    assert_eq!(packets.len(), 1);
+    assert_eq!(entries.len(), 1);
+    let packet = packets.remove(0);
+    let entry = entries.remove(0);
+    let observation: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    assert_eq!(packet.agent_slug, provider.slug());
+    assert_eq!(observation[provider.observation_key()]["partial"], false);
+    Ok((packet, entry))
+}
+
+#[cfg(unix)]
+fn send_canonical_refusal_packet(
+    tx: &Sender<IndexMessage>,
+    limiter: &StreamingByteLimiter,
+    packet: NormalizedConversation,
+    completion: crate::storage::sqlite::SourceIngestLedgerEntry,
+) -> Result<()> {
+    let connector_name = match packet.agent_slug.as_str() {
+        "codex" => "codex",
+        "claude_code" => "claude",
+        _ => anyhow::bail!("canonical refusal fixture has an unsupported parser"),
+    };
+    let byte_reservation = limiter.acquire(1024)?;
+    tx.send(IndexMessage::SourceComplete {
+        connector_name,
+        conversations: vec![packet],
+        completion,
+        byte_reservation,
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn send_canonical_refusal_done(tx: &Sender<IndexMessage>) -> Result<()> {
+    tx.send(IndexMessage::Done {
+        connector_name: "codex",
+        scan_ms: 1,
+        is_discovered: true,
+        scan_succeeded: true,
+        active_source_skipped: false,
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_canonical_refusal_repair_pending(data_dir: &Path) -> Result<()> {
+    let state = load_lexical_rebuild_state(&index_dir(data_dir)?)?
+        .context("canonical refusal lost its durable lexical repair debt")?;
+    assert!(state.is_incomplete());
+    assert_eq!(
+        state.effective_execution_mode(),
+        LexicalRebuildExecutionMode::CanonicalMetadataRepair
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_canonical_refusal_startup_preserves_healthy_sibling_receipts() -> Result<()> {
+    canonical_refusal_startup_preserves_healthy_sibling_receipts(
+        crate::connectors::codex::StablePrefixProvider::Codex,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn claude_canonical_refusal_startup_preserves_healthy_sibling_receipts() -> Result<()> {
+    canonical_refusal_startup_preserves_healthy_sibling_receipts(
+        crate::connectors::codex::StablePrefixProvider::ClaudeCode,
+    )
+}
+
+#[cfg(unix)]
+fn canonical_refusal_startup_preserves_healthy_sibling_receipts(
+    provider: crate::connectors::codex::StablePrefixProvider,
+) -> Result<()> {
+    let connector_name = match provider {
+        crate::connectors::codex::StablePrefixProvider::Codex => "codex",
+        crate::connectors::codex::StablePrefixProvider::ClaudeCode => "claude",
+        crate::connectors::codex::StablePrefixProvider::PiAgent
+        | crate::connectors::codex::StablePrefixProvider::Omp => {
+            unreachable!("this fixture exercises Codex and Claude canonical preflight")
+        }
+    };
+    let _env = CanonicalRefusalTestEnv::new(false);
+    for remote in [false, true] {
+        for refused_first in [false, true] {
+            let temp = TempDir::new()?;
+            let data_dir = temp.path().join("data");
+            fs::create_dir(&data_dir)?;
+            let config = diagnostic_ledger_config(data_dir.clone());
+            let db_path = data_dir.join("archive.db");
+            let storage = FrankenStorage::open(&db_path)?;
+            let mut index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
+            let before = canonical_refusal_packet_for_provider(
+                temp.path(),
+                &config,
+                "a-healthy",
+                1,
+                remote,
+                provider,
+            )?;
+            let refused = canonical_refusal_packet_for_provider(
+                temp.path(),
+                &config,
+                "b-refused",
+                1,
+                remote,
+                provider,
+            )?;
+            let after = canonical_refusal_packet_for_provider(
+                temp.path(),
+                &config,
+                "c-healthy",
+                1,
+                remote,
+                provider,
+            )?;
+            let mut legacy = refused.0.clone();
+            legacy.metadata["cass"]
+                .as_object_mut()
+                .unwrap()
+                .remove(provider.metadata_key());
+            legacy.messages[0].content = "retained divergent canonical history".to_owned();
+            persist::persist_conversation(&storage, &mut index, &legacy)?;
+            index.commit()?;
+            assert_eq!(index.doc_count()?, 1);
+            let refused_proof = invalidated_prefix_observation(&refused.1.observation)?.unwrap();
+            let refused_path = refused.0.source_path.clone();
+            let refused_key = refused.1.key.clone();
+            let healthy_receipts = [
+                (before.1.key.clone(), before.1.observation.clone()),
+                (after.1.key.clone(), after.1.observation.clone()),
+            ];
+            let (tx, rx) = bounded(8);
+            let packets = if refused_first {
+                vec![refused, before, after]
+            } else {
+                vec![before, refused, after]
+            };
+            for (packet, receipt) in packets {
+                send_canonical_refusal_packet(&tx, &config.flow_limiter, packet, receipt)?;
+            }
+            tx.send(IndexMessage::Done {
+                connector_name,
+                scan_ms: 1,
+                is_discovered: true,
+                scan_succeeded: true,
+                active_source_skipped: false,
+            })?;
+            drop(tx);
+            let progress = Arc::new(IndexingProgress::default());
+            let (_, outcome) = run_streaming_consumer(
+                rx,
+                1,
+                &storage,
+                &data_dir,
+                Some(&mut index),
+                Arc::clone(&config.flow_limiter),
+                &Some(Arc::clone(&progress)),
+                LexicalPopulationStrategy::IncrementalInline,
+                Some(123_456),
+                None,
+            )?;
+            assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
+            assert_eq!(outcome.inserted_conversations, 2);
+            assert_eq!(outcome.inserted_messages, 2);
+            assert!(outcome.lexical_update_deferred);
+            assert!(outcome.scan_had_errors);
+            assert!(outcome.incomplete_remote_sources);
+            assert_eq!(outcome.deferred_sources, BTreeSet::from([refused_path]));
+            assert!(outcome.scanned_connectors.is_empty());
+            assert_eq!(storage.get_connector_last_scan_ts(connector_name)?, None);
+            let saved = storage.source_ingest_ledger_entries()?;
+            assert_eq!(saved.get(&refused_key), Some(&refused_proof));
+            for (key, observation) in healthy_receipts {
+                assert_eq!(saved.get(&key), Some(&observation));
+            }
+            let stats = progress.stats.lock().unwrap();
+            assert_eq!(
+                stats.deferred_active_sources, 0,
+                "canonical refusal is not an active writer"
+            );
+            assert!(stats.connectors.iter().any(|connector| {
+                connector
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("canonical source deferred"))
+            }));
+            drop(stats);
+            assert_canonical_refusal_repair_pending(&data_dir)?;
+            assert_eq!(
+                index.doc_count()?,
+                1,
+                "no abandoned staged documents may publish"
+            );
+
+            // Mirror run_index's existing finalization boundary: drop the owner,
+            // then rebuild from actual canonical rows rather than lost counts.
+            drop(index);
+            rebuild_tantivy_from_db_deferred_startup(&db_path, &data_dir, 3, None)?;
+            let index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
+            assert_eq!(index.doc_count()?, 3);
+            assert_eq!(count_total_messages_exact(&storage)?, 3);
+            assert_eq!(storage.source_ingest_ledger_entries()?, saved);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_canonical_refusal_stop_counts_only_the_later_successful_source() -> Result<()> {
+    let _env = CanonicalRefusalTestEnv::new(true);
+    let temp = TempDir::new()?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let config = diagnostic_ledger_config(data_dir.clone());
+    let storage = FrankenStorage::open(&data_dir.join("archive.db"))?;
+    let mut index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
+    let (refused, receipt) =
+        canonical_refusal_packet(temp.path(), &config, "refused-stop", 1, false)?;
+    let (healthy, healthy_receipt) =
+        canonical_refusal_packet(temp.path(), &config, "healthy-stop", 1, false)?;
+    let mut legacy = refused.clone();
+    legacy.metadata["cass"].as_object_mut().unwrap().remove("codex_stable_prefix");
+    legacy.messages[0].content = "retained legacy variant before interruption".to_owned();
+    persist::persist_conversation(&storage, &mut index, &legacy)?;
+    index.commit()?;
+    let invalidated = invalidated_prefix_observation(&receipt.observation)?.unwrap();
+    let refused_key = receipt.key.clone();
+    let healthy_key = healthy_receipt.key.clone();
+    let healthy_observation = healthy_receipt.observation.clone();
+    let (tx, rx) = bounded(8);
+    send_canonical_refusal_packet(&tx, &config.flow_limiter, refused, receipt)?;
+    send_canonical_refusal_packet(&tx, &config.flow_limiter, healthy, healthy_receipt)?;
+    send_canonical_refusal_done(&tx)?;
+    drop(tx);
+    let progress = Arc::new(IndexingProgress::default());
+    let error = run_streaming_consumer(
+        rx, 1, &storage, &data_dir, Some(&mut index),
+        Arc::clone(&config.flow_limiter), &Some(progress),
+        LexicalPopulationStrategy::IncrementalInline, Some(123_456), None,
+    ).err().context("source-commit stop did not interrupt")?;
+    assert!(error.downcast_ref::<IndexInterrupted>().is_some());
+    assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
+    let saved = storage.source_ingest_ledger_entries()?;
+    assert_eq!(saved.get(&refused_key), Some(&invalidated));
+    assert_eq!(saved.get(&healthy_key), Some(&healthy_observation),
+        "the refused attempt must not consume the one-successful-source limit");
+    assert_canonical_refusal_repair_pending(&data_dir)?;
+    assert_eq!(index.doc_count()?, 1, "interruption must not commit the detached writer");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt() -> Result<()> {
+    let temp = TempDir::new()?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let config = diagnostic_ledger_config(data_dir.clone());
+    let db_path = data_dir.join("archive.db");
+    let storage = FrankenStorage::open(&db_path)?;
+    let mut index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
+    let (packet, receipt) = canonical_refusal_packet(temp.path(), &config, "late-slice", 4, false)?;
+    let mut legacy = packet.clone();
+    legacy.metadata["cass"].as_object_mut().unwrap().remove("codex_stable_prefix");
+    legacy.messages = vec![legacy.messages[0].clone(), legacy.messages[3].clone()];
+    legacy.messages[1].content = "canonical conflict in a later slice".to_owned();
+    persist::persist_conversation(&storage, &mut index, &legacy)?;
+    index.commit()?;
+    let invalidated = invalidated_prefix_observation(&receipt.observation)?.unwrap();
+    storage.raw().execute_compat(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)",
+        &[ParamValue::from(receipt.key.as_str()), ParamValue::from(invalidated.as_str())],
+    )?;
+    let error = persist::persist_conversations_batched_sliced(
+        &storage, Some(&mut index), std::slice::from_ref(&packet),
+        LexicalPopulationStrategy::IncrementalInline, true, false, Some(&data_dir),
+        persist::PersistHeartbeat::NONE, Some(&receipt),
+        persist::PersistSliceLimits { messages: 2, content_bytes: usize::MAX },
+    ).err().context("late divergent slice was accepted")?;
+    let refusal = source_exclusive_codex_canonical_refusal(&error, "codex", std::slice::from_ref(&packet))
+        .context("late conflict lost its typed source identity")?;
+    assert_eq!(count_total_messages_exact(&storage)?, 3,
+        "the first slice committed idx 1; the failing second transaction rolled back idx 2");
+    let outcome = defer_startup_codex_canonical_refusal(&storage, &data_dir, refusal)?;
+    assert!(outcome.lexical_update_deferred);
+    assert!(outcome.scan_had_errors);
+    assert_eq!(outcome.deferred_sources, BTreeSet::from([packet.source_path]));
+    assert_eq!(storage.source_ingest_ledger_entries()?.get(&receipt.key), Some(&invalidated));
+    assert_canonical_refusal_repair_pending(&data_dir)?;
+    drop(index);
+    rebuild_tantivy_from_db_deferred_startup(&db_path, &data_dir, 1, None)?;
+    let index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
+    assert_eq!(index.doc_count()?, 3, "authoritative repair retains the actual earlier commit");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_canonical_refusal_marker_io_failure_stays_terminal_and_releases_bytes() -> Result<()> {
+    let temp = TempDir::new()?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let config = diagnostic_ledger_config(data_dir.clone());
+    let storage = FrankenStorage::open(&data_dir.join("archive.db"))?;
+    let (packet, receipt) = canonical_refusal_packet(temp.path(), &config, "marker-io", 1, false)?;
+    let mut legacy = persist::map_to_internal(&packet);
+    legacy.metadata_json["cass"].as_object_mut().unwrap().remove("codex_stable_prefix");
+    legacy.messages[0].content = "retained canonical marker failure variant".to_owned();
+    let agent = storage.ensure_agent(&crate::model::types::Agent {
+        id: None, slug: "codex".to_owned(), name: "Codex".to_owned(),
+        version: None, kind: crate::model::types::AgentKind::Cli,
+    })?;
+    storage.insert_conversation_tree_with_analytics(agent, None, &legacy, false)?;
+    // A directory at the file destination makes the atomic checkpoint rename
+    // fail without relying on permission behavior under privileged test users.
+    fs::create_dir_all(lexical_rebuild_state_path(&index_dir(&data_dir)?))?;
+    let (tx, rx) = bounded(8);
+    send_canonical_refusal_packet(&tx, &config.flow_limiter, packet, receipt)?;
+    send_canonical_refusal_done(&tx)?;
+    drop(tx);
+    let error = run_streaming_consumer(
+        rx, 1, &storage, &data_dir, None, Arc::clone(&config.flow_limiter), &None,
+        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild, Some(123_456), None,
+    ).err().context("checkpoint I/O failure was swallowed")?;
+    assert!(error.downcast_ref::<crate::storage::sqlite::CodexCanonicalRefusal>().is_none());
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
+    assert_eq!(storage.get_connector_last_scan_ts("codex")?, None);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn codex_canonical_refusal_classification_is_typed_and_source_exclusive() -> Result<()> {
+    use crate::storage::sqlite::{CodexCanonicalRefusal, CodexCanonicalRefusalReason};
+    let temp = TempDir::new()?;
+    let (_, ctx, config) = codex_prefix_fixture(&temp)?;
+    let (packets, _) = collect_ledger_scan(
+        &crate::connectors::codex::CodexConnector::new(), &ctx, &config, "codex",
+    )?;
+    let packet = &packets[0];
+    let refusal = || anyhow::Error::new(CodexCanonicalRefusal {
+        provider: crate::connectors::codex::StablePrefixProvider::Codex,
+        source_path: packet.source_path.clone(),
+        external_id: packet.external_id.clone(),
+        conversation_id: 42,
+        reason: CodexCanonicalRefusalReason::ProjectionMismatch(0),
+    }).context("canonical transaction");
+    let error = refusal();
+    assert!(source_exclusive_codex_canonical_refusal(&error, "codex", &packets).is_some());
+    assert!(source_exclusive_codex_canonical_refusal(&error, "claude_code", &packets).is_none());
+    assert!(source_exclusive_codex_canonical_refusal(&error, "codex", &[]).is_none());
+    assert!(source_exclusive_codex_canonical_refusal(
+        &error, "codex", &[packet.clone(), packet.clone()],
+    ).is_none());
+    for field in ["path", "external_id", "provider"] {
+        let mut changed = packet.clone();
+        match field {
+            "path" => changed.source_path = temp.path().join("different.jsonl"),
+            "external_id" => changed.external_id = Some("different-source".to_owned()),
+            "provider" => changed.agent_slug = "claude_code".to_owned(),
+            _ => unreachable!(),
+        }
+        assert!(source_exclusive_codex_canonical_refusal(&error, "codex", &[changed]).is_none());
+    }
+    let invalid_data = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData, error.to_string(),
+    ));
+    assert!(source_exclusive_codex_canonical_refusal(&invalid_data, "codex", &packets).is_none());
+    let database_error = anyhow::Error::new(crate::franken_sync::FrankenError::Busy);
+    assert!(source_exclusive_codex_canonical_refusal(&database_error, "codex", &packets).is_none());
+    let close_error = persist::error_after_writer_close_failure(
+        refusal(), anyhow::Error::new(crate::franken_sync::FrankenError::Busy),
+    );
+    assert!(close_error.downcast_ref::<CodexCanonicalRefusal>().is_none());
+    assert!(close_error.downcast_ref::<crate::franken_sync::FrankenError>().is_some());
+    let historical_error = persist::error_after_writer_close_failure(
+        anyhow::anyhow!("ordinary write failure"), anyhow::anyhow!("ordinary close failure"),
+    );
+    assert_eq!(historical_error.to_string(), "ordinary write failure");
     Ok(())
 }

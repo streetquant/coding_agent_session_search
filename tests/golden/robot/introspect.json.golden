@@ -2651,8 +2651,31 @@
     },
     {
       "name": "sessions",
-      "description": "List recent sessions, with optional workspace/current-session filtering",
+      "description": "List recent sessions or resolve exact session IDs and harness URIs",
       "arguments": [
+        {
+          "name": "id",
+          "description": "Resolve an external session ID or URI (repeatable; matches metadata, not message text)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "agent",
+          "description": "Filter to this agent/provider (repeatable)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "source",
+          "description": "Exact source_id from search output (e.g. 'local', 'work-laptop')",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
         {
           "name": "workspace",
           "description": "Filter to sessions for this workspace/project directory",
@@ -2702,7 +2725,7 @@
         },
         {
           "name": "limit",
-          "description": "Maximum sessions to return (defaults: 10, or 1 with --current)",
+          "description": "Maximum sessions to return (defaults: all ID matches, otherwise 10, or 1 with --current)",
           "arg_type": "option",
           "value_type": "integer",
           "required": false
@@ -2943,8 +2966,28 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "include-skills",
-          "description": "Include skill content in export (default: stripped for privacy)",
+          "description": "Include the full content of injected skills",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-system-reminders",
+          "description": "Include injected system reminders and hook metadata",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -3030,6 +3073,16 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "show-timestamps",
           "description": "Show message timestamps; `--show-timestamps=false` hides them (default: true)",
           "arg_type": "option",
@@ -3053,7 +3106,17 @@
         },
         {
           "name": "include-skills",
-          "description": "Include skill content in export (default: stripped for privacy). Skills injected by Claude Code/Codex contain proprietary SKILL.md content that should not appear in shared/published exports",
+          "description": "Include the full content of injected skills",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-system-reminders",
+          "description": "Include injected system reminders and hook metadata",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -30853,6 +30916,26 @@
                     "null"
                   ]
                 },
+                "lexical_replay_roots": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "connector": {
+                        "type": "string"
+                      },
+                      "source_id": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "full_index_clears": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                },
                 "watch_active": {
                   "type": "boolean"
                 },
@@ -32533,7 +32616,7 @@
                 "string",
                 "null"
               ],
-              "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason; pack_enrichment_unavailable means pack itself selects evidence lexically). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
+              "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
             },
             "semantic_joined": {
               "type": "boolean"
@@ -33100,6 +33183,10 @@
                 "candidate_window_limited"
               ],
               "additionalProperties": false
+            },
+            "title_search": {
+              "type": "object",
+              "additionalProperties": true
             },
             "semantic_fallback_reason": {
               "type": [
@@ -34044,6 +34131,26 @@
                         "boolean",
                         "null"
                       ]
+                    },
+                    "lexical_replay_roots": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "connector": {
+                            "type": "string"
+                          },
+                          "source_id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "full_index_clears": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
                     },
                     "watch_active": {
                       "type": "boolean"
@@ -35100,6 +35207,9 @@
           "items": {
             "type": "object",
             "properties": {
+              "conversation_id": {
+                "type": "integer"
+              },
               "path": {
                 "type": "string"
               },
@@ -35111,6 +35221,40 @@
               },
               "agent": {
                 "type": "string"
+              },
+              "external_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id_matches": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "requested": {
+                      "type": "string"
+                    },
+                    "normalized": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "exact_external_id",
+                        "external_id_suffix",
+                        "source_path_component",
+                        "source_file_stem"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "requested",
+                    "normalized",
+                    "kind"
+                  ]
+                }
               },
               "title": {
                 "type": [
@@ -35133,6 +35277,18 @@
                   "null"
                 ]
               },
+              "started_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ended_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "size_bytes": {
                 "type": [
                   "integer",
@@ -35147,9 +35303,13 @@
               }
             },
             "required": [
+              "conversation_id",
               "path",
               "agent",
+              "external_id",
               "source_id",
+              "started_at",
+              "ended_at",
               "message_count",
               "human_turns"
             ]
@@ -35520,6 +35680,26 @@
                 "boolean",
                 "null"
               ]
+            },
+            "lexical_replay_roots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "connector": {
+                    "type": "string"
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "full_index_clears": {
+                    "type": "boolean"
+                  }
+                }
+              }
             },
             "watch_active": {
               "type": "boolean"
@@ -38026,6 +38206,26 @@
                 "boolean",
                 "null"
               ]
+            },
+            "lexical_replay_roots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "connector": {
+                    "type": "string"
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "full_index_clears": {
+                    "type": "boolean"
+                  }
+                }
+              }
             },
             "watch_active": {
               "type": "boolean"
@@ -40539,6 +40739,26 @@
                     "boolean",
                     "null"
                   ]
+                },
+                "lexical_replay_roots": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "connector": {
+                        "type": "string"
+                      },
+                      "source_id": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "full_index_clears": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
                 },
                 "watch_active": {
                   "type": "boolean"

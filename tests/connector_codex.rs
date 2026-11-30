@@ -10,6 +10,198 @@ fn codex_real_fixture_home() -> PathBuf {
 }
 
 #[test]
+fn codex_indexes_native_web_actions_and_pairs_completion_by_call_id() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("rollout-web-search.jsonl");
+    let body = r#"{"type":"session_meta","payload":{"id":"native-web","cwd":"/synthetic/work"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Find the API guide"}}
+{"type":"event_msg","payload":{"type":"web_search_end","call_id":"ws_one","query":"API guide","results":[{"content":"OPAQUE_FIXTURE_RESULT"}]}}
+{"type":"response_item","payload":{"type":"web_search_call","id":"ws_one","action":{"type":"search","query":"API guide","queries":["API guide","café API reference"]},"encrypted_content":"OPAQUE_FIXTURE_CIPHER"}}
+{"type":"response_item","payload":{"type":"web_search_call","id":"ws_two","action":{"type":"search","query":"API guide"}}}
+{"type":"event_msg","payload":{"type":"web_search_end","call_id":"ws_open","action":{"type":"open_page","url":"https://example.org/docs"}}}
+{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"find_in_page","url":"https://example.org/docs","pattern":"request timeout","internal":"OPAQUE_FIXTURE_ACTION"}}}
+{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"find_in_page","url":"https://example.org/docs","pattern":"request timeout"}}}
+{"type":"response_item","payload":{"type":"web_search_call","id":"ws_find","action":{"type":"find_in_page","url":"https://example.org/docs","pattern":"request timeout"}}}
+{"type":"response_item","payload":{"type":"web_search_call","id":"ws_pending","status":"in_progress"}}
+{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"future","opaque":"OPAQUE_FIXTURE_ACTION"}}}
+"#;
+    fs::write(&path, body).unwrap();
+    let ctx = ScanContext::with_roots(
+        root.path().to_path_buf(),
+        vec![ScanRoot::local(path.clone())],
+        None,
+    );
+    let conversations = CodexConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    let messages = &conversations[0].messages;
+    let calls: Vec<_> = messages
+        .iter()
+        .filter(|message| {
+            message
+                .invocations
+                .iter()
+                .any(|call| call.name == "web_search")
+        })
+        .collect();
+    assert_eq!(calls.len(), 6);
+    let find = |id| {
+        calls
+            .iter()
+            .copied()
+            .find(|message| message.invocations[0].call_id.as_deref() == Some(id))
+            .expect("native call ID")
+    };
+    assert!(find("ws_one").content.contains("café API reference"));
+    assert!(find("ws_two").content.contains("API guide"));
+    assert!(find("ws_open").content.contains("https://example.org/docs"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|message| message.content.contains("request timeout"))
+            .count(),
+        3,
+        "both ID-less occurrences and the separate native call survive"
+    );
+    assert!(
+        !serde_json::to_string(messages)
+            .unwrap()
+            .contains("OPAQUE_FIXTURE")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), body);
+}
+
+#[test]
+fn codex_tool_output_rows_survive_the_real_large_session_compaction_threshold() {
+    use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
+    use std::io::Write;
+
+    const COMPACT_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("rollout-compacted-outputs.jsonl");
+    let output = " \tunchanged café 🦀\r\n ";
+    let long_output = format!("  {}\n", "🦀".repeat(128 * 1024 + 1));
+    let repeated = serde_json::json!({
+        "type": "response_item", "timestamp": "2026-06-28T10:00:02Z",
+        "payload": {"type": "function_call_output", "call_id": "first", "output": output}
+    });
+    let records = [
+        serde_json::json!({"type":"session_meta","timestamp":"2026-06-28T10:00:00Z","payload":{"id":"compacted-outputs","cwd":"/synthetic/compacted-outputs"}}),
+        serde_json::json!({"type":"response_item","timestamp":"2026-06-28T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"retain every tool result"}]}}),
+        repeated.clone(),
+        repeated,
+        serde_json::json!({"type":"response_item","timestamp":"2026-06-28T10:00:02Z","payload":{"type":"function_call_output","call_id":"distinct","output":output}}),
+        serde_json::json!({"type":"response_item","timestamp":"2026-06-28T10:00:03Z","payload":{"type":"function_call_output","call_id":"long","output":long_output}}),
+        serde_json::json!({"type":"event_msg","timestamp":"2026-06-28T10:00:04Z","payload":{"type":"tool_result","call_id":"event-first","output":output}}),
+        serde_json::json!({"type":"event_msg","timestamp":"2026-06-28T10:00:04Z","payload":{"type":"tool_result","call_id":"event-second","output":output}}),
+    ];
+    let body = records
+        .iter()
+        .map(|raw| format!("{raw}\n"))
+        .collect::<String>();
+    fs::write(&path, &body).unwrap();
+    let context = ScanContext::with_roots(
+        root.path().to_path_buf(),
+        vec![ScanRoot::local(path.clone())],
+        None,
+    );
+    let connector = CodexConnector::new();
+    let small = connector.scan(&context).unwrap();
+    assert_eq!(small.len(), 1);
+    let messages = &small[0].messages;
+    assert_eq!(messages.len(), 7);
+    assert_eq!(messages[0].content, "retain every tool result");
+    for message in &messages[1..4] {
+        assert_eq!(message.content, output);
+    }
+    assert_eq!(messages[4].content, long_output);
+    for message in &messages[1..5] {
+        assert_eq!(
+            message
+                .extra
+                .pointer("/payload/type")
+                .and_then(Value::as_str),
+            Some("function_call_output")
+        );
+    }
+    for (index, call_id) in [(5, "event-first"), (6, "event-second")] {
+        assert_eq!(
+            messages[index].content,
+            format!("[Tool output: {call_id}]\n{}", output.trim())
+        );
+    }
+
+    // Cross the upstream threshold without one giant JSON value or changing
+    // any message. Unknown records are ignored by both parser passes.
+    let small_len = fs::metadata(&path).unwrap().len();
+    assert!(small_len < COMPACT_THRESHOLD_BYTES);
+    let padding = format!(
+        "{{\"type\":\"fixture_padding\",\"padding\":\"{}\"}}\n",
+        "x".repeat(64 * 1024)
+    );
+    let padding_count = (COMPACT_THRESHOLD_BYTES - small_len).div_ceil(padding.len() as u64);
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for _ in 0..padding_count {
+        writer.write_all(padding.as_bytes()).unwrap();
+    }
+    drop(writer);
+    let before = fs::metadata(&path).unwrap();
+    assert!(before.len() >= COMPACT_THRESHOLD_BYTES);
+    let mut large = Vec::new();
+    let mut completions = 0;
+    {
+        let mut complete = |completion: &SourceCompletion| {
+            assert_eq!(completion.source.source_path, path);
+            completions += 1;
+            Ok(())
+        };
+        let mut hooks = SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut complete),
+        };
+        connector
+            .scan_with_source_boundaries(&context, &mut hooks, &mut |conversation| {
+                large.push(conversation);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(large.len(), 1);
+    assert_eq!(completions, 1);
+    assert_eq!(large[0].source_path, path);
+    assert_eq!(large[0].messages.len(), 7);
+    for message in &large[0].messages[1..5] {
+        assert_eq!(
+            message.extra,
+            serde_json::json!({}),
+            "exercise real primary-parser compaction, not a simulated extra"
+        );
+    }
+    for message in &large[0].messages[5..] {
+        assert_eq!(
+            message
+                .extra
+                .pointer("/payload/type")
+                .and_then(Value::as_str),
+            Some("tool_result")
+        );
+    }
+    let without_extra = |mut messages: Value| {
+        for message in messages.as_array_mut().unwrap() {
+            message.as_object_mut().unwrap().remove("extra");
+        }
+        messages
+    };
+    assert_eq!(
+        without_extra(serde_json::to_value(&large[0].messages).unwrap()),
+        without_extra(serde_json::to_value(&small[0].messages).unwrap()),
+        "compaction must preserve exact text, occurrence count, and message identity"
+    );
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+}
+
+#[test]
 fn gh560_inactive_cut_tail_keeps_complete_turns_and_can_later_finish() {
     use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
     use std::io::Write;
@@ -130,6 +322,165 @@ fn gh553_codex_recovers_a_complete_turn_after_a_torn_prefix() {
         "bravo recovered codex"
     );
     assert_eq!(conversations[0].messages[0].role, "user");
+    assert_eq!(fs::read_to_string(path).unwrap(), body);
+}
+
+#[test]
+fn gh553_codex_enrichment_recovers_modern_records_after_a_torn_prefix() {
+    use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
+
+    let patch =
+        "*** Begin Patch\n*** Add File: recovered-caf\u{e9}.rs\n+fn recovered() {}\n*** End Patch";
+    let records = [
+        serde_json::json!({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":"gh553-enrichment","cwd":"/synthetic/gh553"}}),
+        serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"alpha retained user"}]}}),
+        serde_json::json!({"type":"event_msg","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"agent_message","message":"charlie recovered assistant"}}),
+        serde_json::json!({"type":"event_msg","timestamp":"2026-01-01T00:00:03Z","payload":{"type":"tool_result","call_id":"call-1","output":"delta recovered tool result"}}),
+        serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:04Z","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"patch-1","input":patch}}),
+    ];
+
+    // In a settled rollout each suffix object is complete even when its damaged
+    // physical line has no final newline. Active prefixes separately require
+    // LF (codex_stable_prefix.rs). The primary parser retains the custom call;
+    // enrichment must add its input and the two event-only messages once.
+    for ending in ["\n", "\r\n", ""] {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("rollout-gh553-enrichment.jsonl");
+        let body = format!(
+            "{}\n{}\n{{\"payload\":\"torn{}{}{}{ending}",
+            records[0], records[1], records[2], records[3], records[4]
+        );
+        fs::write(&path, &body).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        let context = ScanContext::with_roots(
+            root.path().to_path_buf(),
+            vec![ScanRoot::local(path.clone())],
+            None,
+        );
+        let connector = CodexConnector::new();
+        for route in 0..3 {
+            let mut conversations = Vec::new();
+            let mut completions = 0;
+            match route {
+                0 => conversations = connector.scan(&context).unwrap(),
+                1 => connector
+                    .scan_with_callback(&context, &mut |conversation| {
+                        conversations.push(conversation);
+                        Ok(())
+                    })
+                    .unwrap(),
+                _ => {
+                    let mut complete = |completion: &SourceCompletion| {
+                        assert_eq!(completion.source.source_path, path);
+                        completions += 1;
+                        Ok(())
+                    };
+                    let mut hooks = SourceScanHooks {
+                        should_scan_source: None,
+                        on_source_complete: Some(&mut complete),
+                    };
+                    connector
+                        .scan_with_source_boundaries(&context, &mut hooks, &mut |conversation| {
+                            conversations.push(conversation);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+            assert_eq!(conversations.len(), 1, "ending {ending:?}, route {route}");
+            let conversation = &conversations[0];
+            assert_eq!(conversation.source_path, path);
+            let messages = &conversation.messages;
+            assert_eq!(messages.len(), 4, "ending {ending:?}, route {route}");
+            assert_eq!(messages[0].content, "alpha retained user");
+            assert_eq!(messages[0].role, "user");
+            assert_eq!(messages[1].content, "charlie recovered assistant");
+            assert_eq!(messages[1].role, "assistant");
+            assert_eq!(
+                messages[2].content,
+                "[Tool output: call-1]\ndelta recovered tool result"
+            );
+            assert_eq!(messages[2].role, "tool");
+            assert_eq!(messages[3].content, format!("[Tool: apply_patch]\n{patch}"));
+            assert_eq!(messages[3].role, "assistant");
+            assert_eq!(messages[3].invocations.len(), 1);
+            let invocation = &messages[3].invocations[0];
+            assert_eq!(invocation.name, "apply_patch");
+            assert_eq!(invocation.call_id.as_deref(), Some("patch-1"));
+            assert_eq!(
+                invocation.arguments.as_ref(),
+                Some(&Value::String(patch.to_string()))
+            );
+            for (index, message) in messages.iter().enumerate() {
+                assert_eq!(message.idx, index as i64);
+            }
+            if route == 2 {
+                assert_eq!(completions, 1);
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), body);
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn gh553_codex_enrichment_rejects_nested_or_incomplete_suffix_records() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("rollout-gh553-rejected.jsonl");
+    let user = serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"retained user"}]}});
+    let assistant = serde_json::json!({"type":"event_msg","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"agent_message","message":"retained intact assistant"}});
+    let phantom = serde_json::json!({"type":"event_msg","timestamp":"2026-01-01T00:00:03Z","payload":{"type":"agent_message","message":"phantom assistant"}}).to_string();
+    let rejected = [
+        format!("{{\"nested\":{phantom}"),
+        format!("[{phantom}"),
+        format!("torn{phantom} trailing garbage"),
+        format!("torn{phantom}{{\"unknown\":true}}"),
+        format!("torn{}", &phantom[..phantom.len() / 2]),
+    ];
+    let body = format!("{user}\n{}\n{assistant}\n", rejected.join("\n"));
+    fs::write(&path, &body).unwrap();
+    let context = ScanContext::with_roots(
+        root.path().to_path_buf(),
+        vec![ScanRoot::local(path.clone())],
+        None,
+    );
+    let conversations = CodexConnector::new().scan(&context).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].messages.len(), 2);
+    assert_eq!(conversations[0].messages[0].content, "retained user");
+    assert_eq!(
+        conversations[0].messages[1].content,
+        "retained intact assistant"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), body);
+}
+
+#[test]
+fn gh553_codex_enrichment_keeps_whitespace_in_the_recovery_budget() {
+    use franken_agent_detection::connectors::jsonl::MAX_JSONL_RECOVERY_LINE_BYTES;
+
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("rollout-gh553-over-budget.jsonl");
+    let phantom = serde_json::json!({"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"agent_message","message":"over-budget phantom"}});
+    let user = serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"retained user"}]}});
+    let body = format!(
+        "\u{feff}{}torn{phantom}\n{user}\n",
+        " ".repeat(MAX_JSONL_RECOVERY_LINE_BYTES)
+    );
+    fs::write(&path, &body).unwrap();
+    let context = ScanContext::with_roots(
+        root.path().to_path_buf(),
+        vec![ScanRoot::local(path.clone())],
+        None,
+    );
+    let conversations = CodexConnector::new().scan(&context).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].messages.len(), 1);
+    assert_eq!(conversations[0].messages[0].content, "retained user");
     assert_eq!(fs::read_to_string(path).unwrap(), body);
 }
 

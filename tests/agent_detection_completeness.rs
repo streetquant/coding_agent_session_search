@@ -7,7 +7,7 @@
 //! 2. Connector detection round-trip works correctly
 //! 3. Probe script generation uses FAD paths dynamically
 //! 4. Agent counts are consistent across all APIs
-//! 5. Detection-only connectors (continue, windsurf) are properly handled
+//! 5. Detection-only connectors (windsurf) are properly handled
 
 use coding_agent_search::indexer::get_connector_factories;
 use std::collections::HashSet;
@@ -142,6 +142,7 @@ fn connector_factories_all_instantiate_and_detect() {
         "factory",
         "omp",
         "openclaw",
+        "continue",
         "copilot",
         "grok",
         "muse",
@@ -163,7 +164,7 @@ fn feature_gated_connectors_available() {
     let slugs = factory_fad_slugs();
     for gated in [
         "chatgpt", "cursor", "opencode", "crush", "goose", "hermes", "devin", "shelley",
-        "grok_bot", "codebuff",
+        "grok_bot", "codebuff", "zcode",
     ] {
         assert!(
             slugs.contains(gated),
@@ -237,11 +238,12 @@ fn probe_paths_cover_all_factory_connectors() {
 fn probe_paths_are_tilde_relative() {
     let paths = franken_agent_detection::default_probe_paths_tilde();
     for (slug, paths) in &paths {
-        if matches!(*slug, "shelley" | "pi_durable") {
+        if matches!(*slug, "shelley" | "pi_durable" | "zcode") {
             // A live SQLite database and WAL cannot yet be copied as a
             // consistent remote bundle (GH #415; Pi durable stores, FAD #28).
-            // Local detection remains available, but advertising remote paths
-            // would be unsafe.
+            // ZCode also co-locates credentials and runtime prompt snapshots
+            // with transcripts (GH #573). Local detection remains available,
+            // but advertising these containers as remote paths is unsafe.
             assert!(
                 paths.is_empty(),
                 "{slug} remote probes must remain disabled"
@@ -1044,6 +1046,106 @@ mod devin_ingestion {
             assert!(!message.content.contains("excluded"));
         }
         assert_eq!(fs::read(&db).expect("source after scan"), before);
+    }
+
+    #[cfg(windows)]
+    fn windows_cass(home: &Path, data: &Path) -> assert_cmd::Command {
+        let mut command = cass_command(home, data);
+        command
+            .env_remove("CASS_DEVIN_DATA_ROOT")
+            .env("APPDATA", home.join("AppData").join("Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData").join("Local"));
+        let mut command = assert_cmd::Command::from_std(command);
+        command.timeout(Duration::from_secs(120));
+        command
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gh580_devin_windows_roaming_default_indexes_without_an_override() {
+        let home = tempfile::tempdir().expect("isolated Windows Devin profile");
+        let database = home
+            .path()
+            .join("AppData")
+            .join("Roaming")
+            .join("devin")
+            .join("cli")
+            .join("sessions.db");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        seed_store(&database);
+        // A leftover Unix-style store must not shadow or duplicate the native
+        // Windows store. The source path distinguishes the otherwise equal rows.
+        let legacy = home.path().join(".local/share/devin/cli/sessions.db");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        seed_store(&legacy);
+        let before = source_bundle_bytes(&database);
+        let data = home.path().join("cass-data");
+
+        for first in [true, false] {
+            let mut index = windows_cass(home.path(), &data);
+            index.args(["index", "--json"]);
+            if first {
+                index.arg("--full");
+            }
+            index.assert().success();
+            let output = windows_cass(home.path(), &data)
+                .args([
+                    "search",
+                    "devinneedle",
+                    "--agent",
+                    "devin",
+                    "--mode",
+                    "lexical",
+                    "--limit",
+                    "20",
+                    "--robot",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let result: Value = serde_json::from_slice(&output).unwrap();
+            let hits = result["hits"].as_array().unwrap();
+            assert_eq!(
+                hits.len(),
+                4,
+                "repeat indexing must preserve unique messages"
+            );
+            for hit in hits {
+                assert_eq!(hit["source_path"], database.join("kept").to_str().unwrap());
+            }
+        }
+        assert_eq!(source_bundle_bytes(&database), before);
+
+        let override_data = home.path().join("override-data");
+        windows_cass(home.path(), &override_data)
+            .env("CASS_DEVIN_DATA_ROOT", &legacy)
+            .args(["index", "--full", "--json"])
+            .assert()
+            .success();
+        let output = windows_cass(home.path(), &override_data)
+            .env("CASS_DEVIN_DATA_ROOT", &legacy)
+            .args([
+                "search",
+                "devinneedle",
+                "--agent",
+                "devin",
+                "--mode",
+                "lexical",
+                "--robot",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let result: Value = serde_json::from_slice(&output).unwrap();
+        let hits = result["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 4);
+        for hit in hits {
+            assert_eq!(hit["source_path"], legacy.join("kept").to_str().unwrap());
+        }
     }
 
     #[test]

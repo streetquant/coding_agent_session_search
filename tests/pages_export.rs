@@ -704,6 +704,104 @@ mod tests {
     }
 
     #[test]
+    fn binary_archive_metadata_supersedes_legacy_shadows_in_pages() -> Result<()> {
+        let temp = TempDir::new()?;
+        let source = temp.path().join("source.db");
+        let output = temp.path().join("export.db");
+        setup_source_db(&source)?;
+        let conn = open_franken_db(&source)?;
+        conn.execute_batch(
+            r#"
+            ALTER TABLE conversations ADD COLUMN metadata_bin BLOB;
+            ALTER TABLE messages ADD COLUMN extra_json TEXT;
+            ALTER TABLE messages ADD COLUMN extra_bin BLOB;
+            UPDATE conversations SET metadata_json = '{"old":"stale-conversation"}' WHERE id = 1;
+            UPDATE conversations SET metadata_bin = X'', metadata_json = '{"legacy":true}' WHERE id = 2;
+            UPDATE messages SET extra_json = '{"model":"stale-model","attachments":["stale-ref"]}';
+            "#,
+        )?;
+        let metadata = serde_json::json!({"current": "alice@example.com"});
+        let extra = serde_json::json!({"model": "current-model", "attachments": ["current-ref"]});
+        conn.execute_compat(
+            "UPDATE conversations SET metadata_bin = ?1 WHERE id = 1",
+            fparams![rmp_serde::to_vec_named(&metadata)?],
+        )?;
+        conn.execute_compat(
+            "UPDATE messages SET extra_bin = ?1 WHERE id = 1",
+            fparams![rmp_serde::to_vec_named(&extra)?],
+        )?;
+        conn.close()?;
+
+        let filter = ExportFilter {
+            agents: None,
+            workspaces: None,
+            since: None,
+            until: None,
+            path_mode: PathMode::Full,
+        };
+        let engine =
+            ExportEngine::new(&source, &output, filter).with_share_profile(ShareProfile::Team);
+        engine.execute(|_, _| {}, None)?;
+        let exported = open_franken_db(&output)?;
+        let current: serde_json::Value = serde_json::from_str(&query_string(
+            &exported,
+            "SELECT metadata_json FROM conversations WHERE id = 1",
+        )?)?;
+        assert_eq!(current, serde_json::json!({"current": "[EMAIL_REDACTED]"}));
+        assert_eq!(
+            query_string(
+                &exported,
+                "SELECT metadata_json FROM conversations WHERE id = 2"
+            )?,
+            r#"{"legacy":true}"#,
+        );
+        assert_eq!(
+            query_string(&exported, "SELECT model FROM messages WHERE id = 1")?,
+            "current-model",
+        );
+        assert_eq!(
+            query_string(
+                &exported,
+                "SELECT attachment_refs FROM messages WHERE id = 1"
+            )?,
+            r#"["current-ref"]"#,
+        );
+        assert_eq!(
+            query_string(&exported, "SELECT model FROM messages WHERE id = 2")?,
+            "stale-model", // This row has only the legacy representation.
+        );
+        exported.close()?;
+
+        // Neither a malformed conversation blob nor a message blob with
+        // trailing data may publish the legacy shadow over a valid export.
+        let before = std::fs::read(&output)?;
+        for (sql, column) in [
+            (
+                "UPDATE conversations SET metadata_bin = X'c1' WHERE id = 1",
+                "conversations.metadata_bin",
+            ),
+            (
+                "UPDATE messages SET extra_bin = X'c0c0' WHERE id = 1",
+                "messages.extra_bin",
+            ),
+        ] {
+            let conn = open_franken_db(&source)?;
+            conn.execute_compat(
+                "UPDATE conversations SET metadata_bin = ?1 WHERE id = 1",
+                fparams![rmp_serde::to_vec_named(&metadata)?],
+            )?;
+            conn.execute(sql)?;
+            conn.close()?;
+            let error = engine
+                .execute(|_, _| {}, None)
+                .expect_err("damaged source must refuse export");
+            assert!(format!("{error:#}").contains(column), "{error:#}");
+            assert_eq!(std::fs::read(&output)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_export_filter_workspace() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let source_path = temp_dir.path().join("source.db");
@@ -824,6 +922,117 @@ mod tests {
         // Should be full path unchanged
         assert_eq!(path, "/home/user/proj1/.claude/1.json");
 
+        Ok(())
+    }
+
+    #[test]
+    fn paged_export_preserves_tied_message_order_snippets_and_review_totals() -> Result<()> {
+        use coding_agent_search::pages::summary::ExclusionSet;
+        use std::cell::RefCell;
+
+        let temp = TempDir::new()?;
+        let source = temp.path().join("source.db");
+        let output = temp.path().join("export.db");
+        setup_source_db(&source)?;
+        let conn = open_franken_db(&source)?;
+        for n in 0..70_i64 {
+            conn.execute_compat(
+                "INSERT INTO conversations (id, agent_id, title, source_path)
+                 VALUES (?1, 1, ?2, 'session.jsonl')",
+                fparams![100 + n, if n % 2 == 0 { "omit me" } else { "keep me" }],
+            )?;
+            conn.execute_compat(
+                "INSERT INTO messages (id, conversation_id, idx, role, content)
+                 VALUES (?1, 1, ?2, 'tool', ?3)",
+                fparams![200 + n * 3, if n < 48 { -1_i64 } else { 7 }, format!("row-{n}")],
+            )?;
+            conn.execute_compat(
+                "INSERT INTO snippets (id, message_id, snippet_text) VALUES (?1, 1, ?2)",
+                fparams![400 + n * 5, format!("snippet-{n}")],
+            )?;
+        }
+        conn.close()?;
+
+        let mut exclusions = ExclusionSet::new();
+        exclusions.add_pattern("^omit me$")?;
+        let filter = ExportFilter {
+            agents: Some(vec!["claude".to_string()]),
+            workspaces: None,
+            since: None,
+            until: None,
+            path_mode: PathMode::Full,
+        };
+        let progress = RefCell::new(Vec::new());
+        let stats = ExportEngine::new(&source, &output, filter)
+            .with_exclusions(exclusions)
+            .execute(|done, total| progress.borrow_mut().push((done, total)), None)?;
+        assert_eq!(stats.conversations_processed, 36);
+        assert_eq!(stats.messages_processed, 72);
+        assert_eq!(
+            progress.into_inner(),
+            (1..=36).map(|n| (n, 36)).collect::<Vec<_>>()
+        );
+
+        let exported = open_franken_db(&output)?;
+        let ids = exported.query_map_collect(
+            "SELECT id FROM messages WHERE conversation_id = 1 ORDER BY idx, id",
+            &[],
+            |row| row.get_typed::<i64>(0),
+        )?;
+        let expected: Vec<_> = (0..48)
+            .map(|n| 200 + 3 * n)
+            .chain([1, 2])
+            .chain((48..70).map(|n| 200 + 3 * n))
+            .collect();
+        assert_eq!(ids, expected);
+        let snippet_texts = exported.query_map_collect(
+            "SELECT snippet_text FROM snippets WHERE message_id = 1 ORDER BY id",
+            &[],
+            |row| row.get_typed::<String>(0),
+        )?;
+        assert_eq!(snippet_texts.len(), 71);
+        assert_eq!(
+            snippet_texts[1..],
+            (0..70).map(|n| format!("snippet-{n}")).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_export_after_the_last_progress_update_preserves_the_old_bundle() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = TempDir::new()?;
+        let source = temp.path().join("source.db");
+        let output = temp.path().join("export.db");
+        setup_source_db(&source)?;
+        let filter = ExportFilter {
+            agents: None,
+            workspaces: None,
+            since: None,
+            until: None,
+            path_mode: PathMode::Full,
+        };
+        let engine = ExportEngine::new(&source, &output, filter);
+        engine.execute(|_, _| {}, None)?;
+        let before = std::fs::read(&output)?;
+        let running = Arc::new(AtomicBool::new(true));
+        let error = engine
+            .execute(
+                |done, total| {
+                    if done == total {
+                        running.store(false, Ordering::Relaxed);
+                    }
+                },
+                Some(Arc::clone(&running)),
+            )
+            .expect_err("cancelled export must not be published");
+        assert!(
+            format!("{error:#}").contains("Export cancelled"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&output)?, before);
         Ok(())
     }
 
@@ -1033,6 +1242,88 @@ mod tests {
         Ok(haystack)
     }
 
+    #[test]
+    fn pages_share_omits_injected_records() -> Result<()> {
+        let temp = TempDir::new()?;
+        let source = temp.path().join("source.db");
+        setup_share_profile_source(&source, "/synthetic-home")?;
+        let conn = open_franken_db(&source)?;
+        conn.execute_batch(
+            r#"
+            ALTER TABLE messages ADD COLUMN extra_json TEXT;
+            ALTER TABLE messages ADD COLUMN extra_bin BLOB;
+            ALTER TABLE messages ADD COLUMN attachment_refs TEXT;
+            UPDATE conversations SET title = 'CONFIDENTIAL generated title', metadata_json = '{"summary":"CONFIDENTIAL summary"}';
+            UPDATE messages SET content = 'CONFIDENTIAL instructions', attachment_refs = '["CONFIDENTIAL attachment"]';
+            UPDATE snippets SET snippet_text = 'CONFIDENTIAL fragment';
+            INSERT INTO messages (id, conversation_id, idx, role, content) VALUES
+                (2, 1, 1, 'user', 'Base directory for this skill: /skills/private'),
+                (3, 1, 2, 'user', 'Keep this conversation about skills.'),
+                (4, 1, 3, 'tool', 'CONFIDENTIAL legacy tool');
+            UPDATE messages SET extra_json = '{"hook":"<system-reminder>"}' WHERE id = 4;
+            UPDATE messages SET attachment_refs = '{"skillInjection\n: matchedSkills":"hook","details":"CONFIDENTIAL metadata"}' WHERE id = 3;
+            "#,
+        )?;
+        conn.execute_compat(
+            "UPDATE messages SET extra_bin = ?1 WHERE id = 1",
+            fparams![rmp_serde::to_vec_named(&serde_json::json!({
+                "skillInjection": {"matchedSkills": ["private"]}
+            }))?],
+        )?;
+        conn.close()?;
+
+        for profile in [
+            ShareProfile::Public,
+            ShareProfile::Team,
+            ShareProfile::Personal,
+        ] {
+            let site = plaintext_site(&source, temp.path(), profile)?;
+            let payload = site.join("payload/data.db");
+            let conn = open_franken_db(&payload)?;
+            let shared = profile != ShareProfile::Personal;
+            let expected = if shared { 1 } else { 4 };
+            assert_eq!(
+                query_i64(&conn, "SELECT message_count FROM conversations")?,
+                expected
+            );
+            for table in ["messages", "messages_fts", "messages_code_fts"] {
+                assert_eq!(
+                    query_i64(&conn, &format!("SELECT COUNT(*) FROM {table}"))?,
+                    expected
+                );
+            }
+            assert_eq!(
+                query_i64(&conn, "SELECT idx FROM messages WHERE id = 3")?,
+                2
+            );
+            let text = exported_text(&conn)?;
+            assert!(text.contains("Keep this conversation about skills."));
+            assert_eq!(text.contains("CONFIDENTIAL"), !shared, "{profile}");
+            conn.close()?;
+            if shared {
+                // Check unused SQLite space as well as visible rows and indexes.
+                let bytes = std::fs::read(&payload)?;
+                let needle = b"CONFIDENTIAL";
+                assert!(!bytes.windows(needle.len()).any(|window| window == needle));
+                assert!(verify_bundle(&site, false)?.checks.share_profile.passed);
+                tamper(
+                    &site,
+                    "INSERT INTO messages_code_fts (content) VALUES ('<system-reminder>private</system-reminder>')",
+                )?;
+                tamper(
+                    &site,
+                    r#"UPDATE messages SET attachment_refs = '{"skillInjection\n: matchedSkills":"hook","sibling":"hidden"}'"#,
+                )?;
+                let checked = verify_bundle(&site, false)?;
+                assert!(!checked.checks.share_profile.passed);
+                for surface in ["messages_code_fts.content", "messages.attachment_refs"] {
+                    assert_eq!(checked.share_profile.residual.get(surface), Some(&1));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 2l1b0.60: each share profile removes exactly its preset's values from
     /// every exported surface, and export_meta records the profile with
     /// per-kind counts but no raw value. Negative control: before profiles
@@ -1124,6 +1415,99 @@ mod tests {
             )?)?;
             assert!(metadata["cwd"].is_string(), "{label}: {metadata}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn profile_covers_json_keys_and_provider_labels_and_detects_tampering() -> Result<()> {
+        let temp = TempDir::new()?;
+        let source = temp.path().join("source.db");
+        setup_share_profile_source(&source, "/synthetic-home")?;
+        let conn = open_franken_db(&source)?;
+        conn.execute_batch(
+            r#"
+            ALTER TABLE messages ADD COLUMN attachment_refs TEXT;
+            UPDATE conversations SET metadata_json =
+                '{"nested":[{"first@example.com":"first","second@example.com":"second","[EMAIL_REDACTED]":"original"}]}';
+            UPDATE agents SET slug = 'agent@example.com';
+            UPDATE messages SET role = 'role@example.com', model = 'model@example.com',
+                attachment_refs = '{"owner@example.com":"blob-ref"}';
+            UPDATE snippets SET language = 'lang@example.com';
+            "#,
+        )?;
+        conn.close()?;
+
+        let site = plaintext_site(&source, temp.path(), ShareProfile::Public)?;
+        let payload = site.join("payload/data.db");
+        let exported = open_franken_db(&payload)?;
+        let text = exported_text(&exported)?;
+        assert!(!text.contains("@example.com"));
+        let metadata: serde_json::Value = serde_json::from_str(&query_string(
+            &exported,
+            "SELECT metadata_json FROM conversations",
+        )?)?;
+        let object = metadata["nested"][0]
+            .as_object()
+            .ok_or_else(|| anyhow!("missing nested metadata object"))?;
+        assert_eq!(object.len(), 3);
+        assert_eq!(object["[EMAIL_REDACTED]"], "original");
+        assert!(object.values().any(|value| value == "first"));
+        assert!(object.values().any(|value| value == "second"));
+        exported.close()?;
+        assert!(verify_bundle(&site, false)?.checks.share_profile.passed);
+
+        tamper(&site, "UPDATE conversations SET agent = 'agent@example.com'")?;
+        tamper(
+            &site,
+            r#"UPDATE conversations SET metadata_json = '{"nested":{"first\u0040example.com":true}}'"#,
+        )?;
+        tamper(
+            &site,
+            r#"UPDATE messages SET model = 'model@example.com', role = 'role@example.com',
+               attachment_refs = '{"ref":"hidden@example.com","ref":"innocent"}'"#,
+        )?;
+        tamper(&site, "UPDATE snippets SET language = 'lang@example.com'")?;
+        let checked = verify_bundle(&site, false)?;
+        assert!(!checked.checks.share_profile.passed);
+        let labels: Vec<_> = checked
+            .share_profile
+            .residual
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "conversations.agent",
+                "conversations.metadata_json",
+                "messages.attachment_refs",
+                "messages.model",
+                "messages.role",
+                "snippets.language",
+            ]
+        );
+
+        // A duplicate in the source must refuse publication, including when
+        // only the earlier occurrence would have been redacted.
+        let before = std::fs::read(&payload)?;
+        let source_conn = open_franken_db(&source)?;
+        source_conn.execute(
+            r#"UPDATE conversations SET metadata_json = '{"k":"hidden@example.com","k":"public"}'"#,
+        )?;
+        source_conn.close()?;
+        let filter = ExportFilter {
+            agents: None,
+            workspaces: None,
+            since: None,
+            until: None,
+            path_mode: PathMode::Full,
+        };
+        let error = ExportEngine::new(&source, &payload, filter)
+            .with_share_profile(ShareProfile::Public)
+            .execute(|_, _| {}, None)
+            .expect_err("ambiguous metadata cannot be approved for sharing");
+        assert!(format!("{error:#}").contains("duplicate keys"), "{error:#}");
+        assert_eq!(std::fs::read(&payload)?, before);
         Ok(())
     }
 

@@ -88,8 +88,13 @@ pub(crate) fn is_sensitive_json_field(key: &str) -> bool {
             | "credential"
             | "credentials"
             | "authorization"
+            | "proxyauthorization"
+            | "httpauthorization"
+            | "httpproxyauthorization"
             | "cookie"
             | "setcookie"
+            | "httpcookie"
+            | "httpsetcookie"
             | "privatekey"
             | "privatekeypem"
             | "secretkeybase"
@@ -136,9 +141,19 @@ struct SecretPattern {
 // Unicode ones, so the ASCII form matches wherever the Unicode form did (plus a
 // token directly touching a non-ASCII letter): redaction can only get stricter.
 pub(crate) const AWS_ACCESS_KEY_PATTERN: &str = r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)";
-pub(crate) const AWS_SECRET_KEY_PATTERN: &str =
-    r#"(?i)aws(.{0,20})?(secret|access)?[_-]?key\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}['"]?"#;
-pub(crate) const AWS_SESSION_TOKEN_PATTERN: &str = r#"(?i)(?-u:\b)aws[_-]?(?:session|security)[_-]?token\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){8,}"|'(?:\\.|[^'\\\r\n]){8,}'|[^\s,;}\]]{8,})"#;
+// Quoted assignments can contain LF/CRLF and escaped newlines or quotes.
+// A truncated quoted value is sensitive through EOF, including a final escape.
+// Keep the established minimum lengths and unquoted alternatives.
+pub(crate) const AWS_SECRET_KEY_PATTERN: &str = concat!(
+    r"(?i)aws(.{0,20})?(secret|access)?[_-]?key\s*[:=]\s*",
+    r#"(?:"(?:\\(?s:.)|[^"\\]){40,}(?:"|(?:\\)?\z)|"#,
+    r#"'(?:\\(?s:.)|[^'\\]){40,}(?:'|(?:\\)?\z)|[A-Za-z0-9/+=]{40}['"]?)"#,
+);
+pub(crate) const AWS_SESSION_TOKEN_PATTERN: &str = concat!(
+    r"(?i)(?-u:\b)aws[_-]?(?:session|security)[_-]?token\s*[:=]\s*",
+    r#"(?:"(?:\\(?s:.)|[^"\\]){8,}(?:"|(?:\\)?\z)|"#,
+    r#"'(?:\\(?s:.)|[^'\\]){8,}(?:'|(?:\\)?\z)|[^\s,;}\]]{8,})"#,
+);
 pub(crate) const GITHUB_TOKEN_PATTERN: &str =
     r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)";
 pub(crate) const OPENAI_API_KEY_PATTERN: &str =
@@ -146,6 +161,32 @@ pub(crate) const OPENAI_API_KEY_PATTERN: &str =
 pub(crate) const ANTHROPIC_API_KEY_PATTERN: &str =
     r"(?-u:\b)sk-ant-(?:api[0-9]{2}-)?[A-Za-z0-9_-]{19,}[A-Za-z0-9_](?-u:\b)";
 pub(crate) const BEARER_TOKEN_PATTERN: &str = r"(?i)(?-u:\b)Bearer[ \t]+[A-Za-z0-9._~+/=-]{8,}";
+// Authentication schemes carry credentials after a separating space, which
+// the generic assignment pattern cannot cover. Token68 schemes have a narrow
+// payload; parameter schemes occupy the complete logical header value. Only
+// HTTP folded continuations cross a newline, never the next unindented header.
+// An already-redacted payload is not admitted as a credential.
+pub(crate) const HTTP_AUTHORIZATION_PATTERN: &str = concat!(
+    r"(?i)(?-u:\b)(?:http[_-])?(?:proxy[_-])?authorization[ \t]*[:=]",
+    r"(?:[ \t]|\r?\n[ \t]+)*",
+    r"(?:",
+    r"(?:basic|negotiate|ntlm|token)(?:[ \t]|\r?\n[ \t]+)+[A-Za-z0-9._~+/-]+=*|",
+    r"bearer[ \t]*\r?\n[ \t]+[A-Za-z0-9._~+/-]+=*|",
+    r"(?:digest|aws|aws4-hmac-sha256|oauth)(?:[ \t]|\r?\n[ \t]+)+",
+    r"[A-Za-z][^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*",
+    r")",
+);
+// Cookie headers can carry opaque session credentials with no token prefix.
+// Require an actual cookie-name assignment after the explicit header/CGI key,
+// rather than matching cookie prose. Quoted CGI values retain the existing
+// multiline/truncated-secret policy; unquoted values stop at the next header.
+pub(crate) const HTTP_COOKIE_PATTERN: &str = concat!(
+    r"(?i)(?-u:\b)(?:http[_-])?(?:set[_-])?cookie[ \t]*[:=]",
+    r"(?:[ \t]|\r?\n[ \t]+)*",
+    r#"(?:"[ \t]*[!#$%&'*+.^_\x60|~0-9A-Za-z-]+[ \t]*=(?:\\(?s:.)|[^"\\])*(?:"|(?:\\)?\z)|"#,
+    r#"'[ \t]*[!#$%&'*+.^_\x60|~0-9A-Za-z-]+[ \t]*=(?:\\(?s:.)|[^'\\])*(?:'|(?:\\)?\z)|"#,
+    r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+[ \t]*=[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*)",
+);
 pub(crate) const JWT_PATTERN: &str =
     r"(?-u:\b)eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+(?-u:\b)";
 pub(crate) const PRIVATE_KEY_BLOCK_PATTERN: &str = concat!(
@@ -161,7 +202,23 @@ pub(crate) const PRIVATE_KEY_BLOCK_PATTERN: &str = concat!(
 );
 pub(crate) const DATABASE_URL_PATTERN: &str =
     r#"(?i)(?-u:\b)(postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^\s'"]{8,}"#;
-pub(crate) const GENERIC_SECRET_ASSIGNMENT_PATTERN: &str = r#"(?i)(?-u:\b)(?:[A-Za-z0-9]*[_-])*(?:api[ _-]?(?:key|secret|token)|auth[ _-]?token|access[ _-]?(?:token|key)|secret[ _-]?key|session[ _-]?token|password|passwd|passphrase|token|secret|authorization)\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){4,}"|'(?:\\.|[^'\\\r\n]){4,}'|[^\s,;}\]]{8,})"#;
+// Credentials also appear in HTTP remotes, proxies and custom connection URLs.
+// Match through the last @ in the authority, including token-only userinfo,
+// while retaining the host/path for useful diagnostics. A slash, query,
+// fragment, double quote or line break cannot carry a match into unrelated text.
+// Single quotes are valid userinfo characters; double quotes and backticks
+// delimit surrounding log/markup content. No credential-length guess is needed.
+pub(crate) const URL_USERINFO_PATTERN: &str =
+    r#"(?i)(?-u:\b)[a-z][a-z0-9+.-]*://[^\s/?#<>"\x60\\]+@"#;
+// Credential labels also use camelCase/PascalCase in YAML, TOML and shell
+// output. Admit the complete identifier before its sensitive suffix, just as
+// structured JSON does. The assignment delimiter must follow that suffix, so
+// token_count, passwordLength and accessKeyCount remain ordinary fields.
+pub(crate) const GENERIC_SECRET_ASSIGNMENT_PATTERN: &str = concat!(
+    r"(?i)(?-u:\b)[A-Za-z0-9_-]*(?:api[ _-]?(?:key|secret|token)|auth[ _-]?token|access[ _-]?(?:token|key)|secret[ _-]?key|session[ _-]?token|password|passwd|passphrase|token|secret|authorization)\s*[:=]\s*",
+    r#"(?:"(?:\\(?s:.)|[^"\\]){4,}(?:"|(?:\\)?\z)|"#,
+    r#"'(?:\\(?s:.)|[^'\\]){4,}(?:'|(?:\\)?\z)|[^\s,;}\]]{8,})"#,
+);
 pub(crate) const SLACK_TOKEN_PATTERN: &str = r"(?-u:\b)xox[bpsaor]-[A-Za-z0-9\-]{10,}";
 pub(crate) const STRIPE_KEY_PATTERN: &str = r"(?-u:\b)[spr]k_live_[A-Za-z0-9]{20,}";
 
@@ -204,6 +261,14 @@ static SECRET_PATTERNS: Lazy<Vec<SecretPattern>> = Lazy::new(|| {
             pattern: BEARER_TOKEN_PATTERN,
             regex: Regex::new(BEARER_TOKEN_PATTERN).expect("bearer token regex"),
         },
+        SecretPattern {
+            pattern: HTTP_AUTHORIZATION_PATTERN,
+            regex: Regex::new(HTTP_AUTHORIZATION_PATTERN).expect("HTTP authorization regex"),
+        },
+        SecretPattern {
+            pattern: HTTP_COOKIE_PATTERN,
+            regex: Regex::new(HTTP_COOKIE_PATTERN).expect("HTTP cookie regex"),
+        },
         // JWT tokens (eyJ...)
         SecretPattern {
             pattern: JWT_PATTERN,
@@ -220,6 +285,12 @@ static SECRET_PATTERNS: Lazy<Vec<SecretPattern>> = Lazy::new(|| {
         SecretPattern {
             pattern: DATABASE_URL_PATTERN,
             regex: Regex::new(DATABASE_URL_PATTERN).expect("db url regex"),
+        },
+        // Credential-bearing authorities, including protocols outside the
+        // database URL allowlist and opaque tokens used as the username.
+        SecretPattern {
+            pattern: URL_USERINFO_PATTERN,
+            regex: Regex::new(URL_USERINFO_PATTERN).expect("URL userinfo regex"),
         },
         // Generic key/token/secret/password assignments
         SecretPattern {
@@ -257,23 +328,81 @@ pub fn redact_text(input: &str) -> Cow<'_, str> {
     apply_replacements(input, &matches)
 }
 
-/// Ordered per-pattern replacement passes for an input whose RegexSet
-/// prefilter already reported candidate matches. Shared by the plain
-/// [`redact_text`] path and the memoizing miss path so the candidate
-/// scan runs exactly once per input. Replacement order (ascending
-/// pattern index, sequential `replace_all`) is part of the frozen
-/// behavior contract — see `redact_text_reference` in the tests.
+/// Redact the union of canonical credentials and caller-supplied original
+/// matches. Replacements are fixed markers selected from each complete span.
+pub(crate) fn redact_text_with_additional_patterns<'a, 'r>(
+    input: &'a str,
+    additional_patterns: impl IntoIterator<Item = &'r Regex>,
+    mut replacement: impl FnMut(&str) -> &'static str,
+) -> Cow<'a, str> {
+    let mut streams: Vec<std::iter::Peekable<regex::Matches<'r, 'a>>> = additional_patterns
+        .into_iter()
+        .map(|pattern| pattern.find_iter(input).peekable())
+        .collect();
+    let matches = SECRET_REGEX_SET.matches(input);
+    streams.extend(
+        matches
+            .iter()
+            .map(|idx| SECRET_PATTERNS[idx].regex.find_iter(input).peekable()),
+    );
+    apply_match_streams(input, streams, &mut replacement)
+}
+
 fn apply_replacements<'a>(input: &'a str, matches: &regex::SetMatches) -> Cow<'a, str> {
-    let mut output = Cow::Borrowed(input);
-    for idx in matches.iter() {
-        let replaced = SECRET_PATTERNS[idx]
-            .regex
-            .replace_all(output.as_ref(), REDACTED);
-        if let Cow::Owned(redacted) = replaced {
-            output = Cow::Owned(redacted);
+    let streams = matches
+        .iter()
+        .map(|idx| SECRET_PATTERNS[idx].regex.find_iter(input).peekable())
+        .collect();
+    apply_match_streams(input, streams, &mut |_| REDACTED)
+}
+
+/// Replace strictly overlapping original matches with one marker. Keep only
+/// one pending match per canonical or additional pattern, regardless of input
+/// size; adjacent independent matches retain separate markers.
+fn apply_match_streams<'a, 'r>(
+    input: &'a str,
+    mut streams: Vec<std::iter::Peekable<regex::Matches<'r, 'a>>>,
+    replacement: &mut impl FnMut(&str) -> &'static str,
+) -> Cow<'a, str> {
+    if streams.iter_mut().all(|stream| stream.peek().is_none()) {
+        return Cow::Borrowed(input);
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut copied_until = 0;
+    let mut pending: Option<std::ops::Range<usize>> = None;
+
+    loop {
+        let next = streams
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, stream)| {
+                stream.peek().map(|found| (idx, found.start(), found.end()))
+            })
+            .min_by_key(|&(_, start, end)| (start, end));
+        let Some((idx, start, end)) = next else {
+            break;
+        };
+        let _ = streams[idx].next();
+        if let Some(range) = pending.as_mut()
+            && start < range.end
+        {
+            range.end = range.end.max(end);
+            continue;
+        }
+        if let Some(range) = pending.replace(start..end) {
+            output.push_str(&input[copied_until..range.start]);
+            output.push_str(replacement(&input[range.start..range.end]));
+            copied_until = range.end;
         }
     }
-    output
+
+    let Some(range) = pending else {
+        return Cow::Borrowed(input);
+    };
+    output.push_str(&input[copied_until..range.start]);
+    output.push_str(replacement(&input[range.start..range.end]));
+    output.push_str(&input[range.end..]);
+    Cow::Owned(output)
 }
 
 /// Insert a redacted JSON object entry without discarding an earlier value
@@ -401,44 +530,190 @@ impl<'de> serde::de::Visitor<'de> for EmbeddedJsonKeyCheck {
     }
 }
 
+/// A Value map loses earlier members with identical decoded keys.
+pub(crate) fn json_has_duplicate_keys(text: &str) -> serde_json::Result<bool> {
+    serde_json::from_str::<EmbeddedJsonKeyCheck>(text).map(|check| check.0)
+}
+
+/// Observations from the same bounded JSON walk used by credential redaction.
+/// `layer` identifies decoded string nesting, so a scanner can reconcile a
+/// token seen in an outer representation with the same decoded occurrence.
+#[derive(Clone, Copy)]
+pub(crate) struct JsonSourceSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub(crate) enum JsonPrivacyEvent<'a> {
+    DecodedText {
+        text: &'a str,
+        layer: usize,
+        source_span: Option<JsonSourceSpan>,
+    },
+    SensitiveField {
+        value: &'a serde_json::Value,
+        layer: usize,
+        source_span: Option<JsonSourceSpan>,
+    },
+    SensitiveFieldEnd,
+    Ambiguous,
+}
+
+fn ignore_json_privacy_event(_: JsonPrivacyEvent<'_>) {}
+
+/// Inspect transcript JSON without inferring findings from rewritten output.
+/// Field, duplicate-key, malformed-fragment and encoded-depth decisions come
+/// from the production redactor; callers retain their own reporting policy.
+pub(crate) fn inspect_json_content(input: &str, observe: &mut impl FnMut(JsonPrivacyEvent<'_>)) {
+    let _ = redact_json_string(input, &mut str::to_owned, observe, 0, true);
+}
+
 /// Redact secrets from a JSON value, recursively walking strings.
 ///
 /// - String values are redacted without changing their JSON type.
 /// - Objects/arrays and quoted JSON strings encoded as strings use the same
 ///   field policy. Unchanged valid strings retain their exact bytes.
-///   Truncated containers, duplicate keys, container parser refusals, and JSON
-///   payloads beyond eight encoded layers are replaced in full. Malformed
-///   quoted prose retains the plain-text policy.
+///   JSON objects, arrays and encoded strings inside prose or code fences
+///   receive the same policy. Truncated containers, duplicate keys, parser
+///   refusals and payloads beyond eight encoded layers are hidden. Ordinary
+///   malformed quoted prose and bracketed log labels retain their bytes.
+/// - The original whole-text policy runs before structural interpretation.
+///   If its changes cannot be reconciled exactly with structured redaction,
+///   the containing text is hidden in full rather than risking a secret tail.
 /// - Values under credential-bearing object keys are replaced in full.
 /// - Arrays and objects are walked recursively.
 /// - Numbers, booleans, and null are left untouched.
 pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
-    redact_json_with(value, &mut |input| redact_text(input).into_owned(), 0)
+    redact_json_with_text_redactor(value, &mut |input| redact_text(input).into_owned())
+}
+
+/// Redact transcript text with the same credential-field and encoded-JSON
+/// policy as metadata, without wrapping the input in a temporary JSON value.
+pub(crate) fn redact_content(input: &str) -> String {
+    redact_content_with_text_redactor(input, &mut |text| redact_text(text).into_owned())
+}
+
+/// Apply a caller's plain-text policy while retaining the shared structured
+/// credential policy and encoded-depth limit.
+pub(crate) fn redact_content_with_text_redactor(
+    input: &str,
+    redact_plain_text: &mut impl FnMut(&str) -> String,
+) -> String {
+    redact_json_string(
+        input,
+        redact_plain_text,
+        &mut ignore_json_privacy_event,
+        0,
+        false,
+    )
+}
+
+/// Inspect original JSON keys and encoded values before applying a text policy.
+/// Rewriting first can hide a credential-bearing key or invalidate quote escapes.
+/// Keep all callers on the same field, duplicate-key, and encoded-depth rules.
+pub(crate) fn redact_json_with_text_redactor(
+    value: &serde_json::Value,
+    redact_plain_text: &mut impl FnMut(&str) -> String,
+) -> serde_json::Value {
+    redact_json_with(
+        value,
+        redact_plain_text,
+        &mut ignore_json_privacy_event,
+        0,
+        None,
+        false,
+    )
 }
 
 fn redact_json_with(
     value: &serde_json::Value,
     redact_plain_text: &mut impl FnMut(&str) -> String,
+    observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
+    source_span: Option<JsonSourceSpan>,
+    inspect_sensitive_values: bool,
 ) -> serde_json::Value {
     match value {
-        serde_json::Value::String(input) => serde_json::Value::String(redact_json_string(
-            input,
-            redact_plain_text,
-            embedded_layers,
-        )),
+        serde_json::Value::String(input) => {
+            observe(JsonPrivacyEvent::DecodedText {
+                text: input,
+                layer: embedded_layers,
+                source_span,
+            });
+            serde_json::Value::String(redact_json_string(
+                input,
+                redact_plain_text,
+                observe,
+                embedded_layers,
+                inspect_sensitive_values,
+            ))
+        }
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|value| redact_json_with(value, redact_plain_text, embedded_layers))
+                .map(|value| {
+                    redact_json_with(
+                        value,
+                        redact_plain_text,
+                        observe,
+                        embedded_layers,
+                        source_span,
+                        inspect_sensitive_values,
+                    )
+                })
                 .collect(),
         ),
         serde_json::Value::Object(obj) => {
             let mut new_obj = serde_json::Map::with_capacity(obj.len());
             let mut next_suffixes = HashMap::new();
             for (key, value) in obj {
+                observe(JsonPrivacyEvent::DecodedText {
+                    text: key,
+                    layer: embedded_layers,
+                    source_span,
+                });
                 let redacted_key = redact_plain_text(key);
+                if is_sensitive_json_field(key) && !value.is_null() {
+                    observe(JsonPrivacyEvent::SensitiveField {
+                        value,
+                        layer: embedded_layers,
+                        source_span,
+                    });
+                    if inspect_sensitive_values {
+                        // Redaction can replace the whole value immediately.
+                        // Inspection must still find decoded denylist matches
+                        // and credential-bearing keys inside it. A string's
+                        // initial text event has already been represented by
+                        // SensitiveField; inspect only its embedded layers.
+                        if let serde_json::Value::String(text) = value {
+                            let _ = redact_json_string(
+                                text,
+                                redact_plain_text,
+                                observe,
+                                embedded_layers,
+                                true,
+                            );
+                        } else {
+                            let _ = redact_json_with(
+                                value,
+                                redact_plain_text,
+                                observe,
+                                embedded_layers,
+                                source_span,
+                                true,
+                            );
+                        }
+                    }
+                    observe(JsonPrivacyEvent::SensitiveFieldEnd);
+                }
                 let redacted_value = redact_sensitive_json_value(key, value, || {
-                    redact_json_with(value, redact_plain_text, embedded_layers)
+                    redact_json_with(
+                        value,
+                        redact_plain_text,
+                        observe,
+                        embedded_layers,
+                        source_span,
+                        inspect_sensitive_values,
+                    )
                 });
                 insert_redacted_json_entry(
                     &mut new_obj,
@@ -456,67 +731,336 @@ fn redact_json_with(
 fn redact_json_string(
     input: &str,
     redact_plain_text: &mut impl FnMut(&str) -> String,
+    observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
+    inspect_sensitive_values: bool,
 ) -> String {
-    let trimmed = input.trim();
-    // Truncated tool output can retain credentials before its missing suffix.
-    // Let the parser below establish completeness and reject it safely.
-    let quoted_string = trimmed.starts_with('"');
-    let has_json_prefix = trimmed.starts_with('{') || trimmed.starts_with('[') || quoted_string;
-    if !has_json_prefix {
-        return redact_plain_text(input);
+    // Capture the original whole-string obligation before decoding or
+    // replacing a fragment can hide a credential prefix or custom policy.
+    // This is also the only callback on the ordinary no-JSON fast path.
+    let original_plain = redact_plain_text(input);
+    if !input.contains(['{', '[', '"']) {
+        return original_plain;
     }
 
-    // Inspect only the first token, peeling leading arrays in linear time.
-    // An object still needs a quoted first key (or to be empty), so ordinary
-    // code such as [{ id: 1 }] keeps the existing text rules.
-    let mut prefix = trimmed;
-    while let Some(rest) = prefix.strip_prefix('[') {
-        prefix = rest.trim_start();
-    }
-    let plausible_first_token = if quoted_string {
-        true
-    } else if let Some(rest) = prefix.strip_prefix('{') {
-        matches!(
-            rest.trim_start().as_bytes().first().copied(),
-            Some(b'"' | b'}')
+    let trimmed = input.trim();
+    let structured = if matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"'))
+        && let Ok(keys) = serde_json::from_str::<EmbeddedJsonKeyCheck>(trimmed)
+    {
+        redact_complete_json(
+            input,
+            redact_plain_text,
+            observe,
+            embedded_layers,
+            keys,
+            JsonSourceSpan {
+                start: 0,
+                end: input.len(),
+            },
+            inspect_sensitive_values,
         )
     } else {
-        matches!(
-            prefix.as_bytes().first().copied(),
-            Some(b'"' | b']' | b'-' | b'0'..=b'9')
-        ) || prefix.starts_with("true")
-            || prefix.starts_with("false")
-            || prefix.starts_with("null")
+        redact_mixed_json_fragments(
+            input,
+            redact_plain_text,
+            observe,
+            embedded_layers,
+            inspect_sensitive_values,
+        )
     };
-    if !plausible_first_token {
-        return redact_plain_text(input);
+    if original_plain == input {
+        return structured;
     }
+    if structured == input {
+        return original_plain;
+    }
+    let combined = redact_plain_text(&structured);
+    if combined == original_plain {
+        return combined;
+    }
+    // The two policies changed different representations. Without original
+    // span proof, hide the containing text instead of retaining an uncertain
+    // suffix. This also protects custom policies across JSON/prose boundaries.
+    observe(JsonPrivacyEvent::Ambiguous);
+    REDACTED.to_owned()
+}
 
-    // serde_json classifies depth and number/Unicode representation failures
-    // as syntax errors too. An advertised container that fails inspection must
-    // be hidden rather than expose unexamined credential fields.
-    let Ok(keys) = serde_json::from_str::<EmbeddedJsonKeyCheck>(trimmed) else {
-        // Ordinary quoted prose need not be a complete JSON string literal.
-        // Keep its existing text policy; a valid literal is decoded below and
-        // any structured payload inside it still receives strict inspection.
-        if quoted_string {
-            return redact_plain_text(input);
-        }
-        return REDACTED.to_owned();
-    };
+fn redact_complete_json(
+    input: &str,
+    redact_plain_text: &mut impl FnMut(&str) -> String,
+    observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
+    embedded_layers: usize,
+    keys: EmbeddedJsonKeyCheck,
+    source_span: JsonSourceSpan,
+    inspect_sensitive_values: bool,
+) -> String {
     if keys.0 || embedded_layers >= MAX_EMBEDDED_JSON_LAYERS {
+        observe(JsonPrivacyEvent::Ambiguous);
         return REDACTED.to_owned();
     }
-    let Ok(embedded) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    let Ok(embedded) = serde_json::from_str::<serde_json::Value>(input.trim()) else {
+        observe(JsonPrivacyEvent::Ambiguous);
         return REDACTED.to_owned();
     };
-    let redacted = redact_json_with(&embedded, redact_plain_text, embedded_layers + 1);
+    let redacted = redact_json_with(
+        &embedded,
+        redact_plain_text,
+        observe,
+        embedded_layers + 1,
+        Some(source_span),
+        inspect_sensitive_values,
+    );
     if redacted != embedded {
         return redacted.to_string();
     }
     // Do not reformat clean tool output or falsely report that it changed.
     input.to_owned()
+}
+
+/// Admit JSON-looking containers without treating log labels or source-code
+/// braces as JSON. On refusal the returned cursor skips all inspected leading
+/// arrays and whitespace, so a long run of '[' cannot cause quadratic retries.
+fn json_fragment_prefix(input: &str, start: usize, escaped_keys: bool) -> (bool, usize) {
+    let bytes = input.as_bytes();
+    let mut cursor = start;
+    if bytes[cursor] == b'"' {
+        return (true, cursor + 1);
+    }
+    while bytes.get(cursor) == Some(&b'[') {
+        cursor += 1;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+    }
+    if bytes.get(cursor) == Some(&b'{') {
+        cursor += 1;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if escaped_keys {
+            while bytes.get(cursor) == Some(&b'\\') {
+                cursor += 1;
+            }
+        }
+        return (
+            matches!(bytes.get(cursor), Some(b'"' | b'}')),
+            cursor.max(start + 1),
+        );
+    }
+    if escaped_keys {
+        while bytes.get(cursor) == Some(&b'\\') {
+            cursor += 1;
+        }
+    }
+    (
+        matches!(bytes.get(cursor), Some(b'"' | b']' | b'-' | b'0'..=b'9'))
+            || input[cursor..].starts_with("true")
+            || input[cursor..].starts_with("false")
+            || input[cursor..].starts_with("null"),
+        cursor.max(start + 1),
+    )
+}
+
+/// Look inside a quoted span for an actual container prefix. Ordinary source
+/// braces such as "{value}" are not enough; encoded keys need an escaped quote.
+/// The prefix helper advances past every inspected array/whitespace run.
+fn quoted_container_start(
+    input: &str,
+    mut cursor: usize,
+    end: usize,
+    escaped_keys: bool,
+) -> Option<usize> {
+    while cursor < end {
+        let offset = input[cursor..end].find(['{', '['])?;
+        let start = cursor + offset;
+        let (admitted, resume) = json_fragment_prefix(input, start, escaped_keys);
+        if admitted {
+            return Some(start);
+        }
+        cursor = resume;
+    }
+    None
+}
+
+/// Find a candidate span with bounded retained state. A mismatched closer or
+/// excessive nesting makes the remainder ambiguous and belongs to this unsafe
+/// candidate; stopping at that closer could expose later credential fields.
+/// Quotes and escapes shield delimiters. serde still checks the full grammar.
+fn json_fragment_end(input: &str, start: usize) -> (usize, bool) {
+    let bytes = input.as_bytes();
+    let opening = bytes[start];
+    let quoted = opening == b'"';
+    let mut closers = [0_u8; 128];
+    closers[0] = if opening == b'{' { b'}' } else { b']' };
+    let mut depth = 1_usize;
+    let mut in_string = quoted;
+    let mut escaped = false;
+    for (offset, &byte) in bytes[start + 1..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                if quoted {
+                    return (start + offset + 2, true);
+                }
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if matches!(byte, b'{' | b'[') {
+            if depth == closers.len() {
+                return (input.len(), false);
+            }
+            closers[depth] = if byte == b'{' { b'}' } else { b']' };
+            depth += 1;
+        } else if matches!(byte, b'}' | b']') {
+            if byte != closers[depth - 1] {
+                return (input.len(), false);
+            }
+            depth -= 1;
+            if depth == 0 {
+                return (start + offset + 2, true);
+            }
+        }
+    }
+    (input.len(), false)
+}
+
+/// Inspect candidates with a forward-only cursor. An unchanged quote may
+/// also open the next literal (a Rust raw string around encoded JSON), so its
+/// closing quote is reconsidered once. Escaped quotes are never retry points;
+/// each intervening byte range is scanned a bounded number of times. No span
+/// list grows with input size. Decoding retains serde's nesting limit and the
+/// same eight-layer encoded-string limit as whole JSON.
+fn redact_mixed_json_fragments(
+    input: &str,
+    redact_plain_text: &mut impl FnMut(&str) -> String,
+    observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
+    embedded_layers: usize,
+    inspect_sensitive_values: bool,
+) -> String {
+    let mut cursor = 0;
+    let mut copied_until = 0;
+    let mut output: Option<String> = None;
+    while let Some(offset) = input[cursor..].find(['{', '[', '"']) {
+        let start = cursor + offset;
+        if input.as_bytes()[start] == b'"'
+            && input.as_bytes()[..start]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count()
+                % 2
+                != 0
+        {
+            // An inner-container reroute can expose source-level escaped
+            // quotes. Starting a new literal there would repeatedly scan the
+            // remaining suffix. Each preceding backslash run is disjoint.
+            cursor = start + 1;
+            continue;
+        }
+        let (admitted, resume) = json_fragment_prefix(input, start, false);
+        if !admitted {
+            cursor = resume;
+            continue;
+        }
+        let (end, complete) = json_fragment_end(input, start);
+        cursor = end;
+        let fragment = &input[start..end];
+        let quoted = input.as_bytes()[start] == b'"';
+        // A prose quote can end on a JSON object's first key quote: "{" is a
+        // complete string, but consuming it would hide the object's opener.
+        // Resume at that inner container, never at every intervening quote.
+        if quoted && let Some(inner) = quoted_container_start(input, start + 1, end, false) {
+            if let Ok(keys) = serde_json::from_str::<EmbeddedJsonKeyCheck>(fragment) {
+                // This interpretation is speculative: only the final
+                // ambiguous result, not its decoded fields, is observable.
+                if redact_complete_json(
+                    fragment,
+                    redact_plain_text,
+                    &mut ignore_json_privacy_event,
+                    embedded_layers,
+                    keys,
+                    JsonSourceSpan { start, end },
+                    false,
+                ) != fragment
+                {
+                    // Decoding this overlapping prose quote also revealed a
+                    // secret. Its two interpretations cannot be spliced safely.
+                    observe(JsonPrivacyEvent::Ambiguous);
+                    return REDACTED.to_owned();
+                }
+            } else if input[start + 1..end]
+                .match_indices('{')
+                .any(|(offset, _)| json_fragment_prefix(input, start + 1 + offset, true).0)
+            {
+                // A malformed literal can contain a harmless raw array before
+                // an encoded object. Rerouting to the array would abandon the
+                // object's escaped keys, so hide this ambiguous containing text.
+                observe(JsonPrivacyEvent::Ambiguous);
+                return REDACTED.to_owned();
+            }
+            cursor = inner;
+            continue;
+        }
+        let protected = match serde_json::from_str::<EmbeddedJsonKeyCheck>(fragment) {
+            Ok(keys) => redact_complete_json(
+                fragment,
+                redact_plain_text,
+                observe,
+                embedded_layers,
+                keys,
+                JsonSourceSpan { start, end },
+                inspect_sensitive_values,
+            ),
+            Err(_) if quoted && quoted_container_start(input, start + 1, end, true).is_none() => {
+                // Windows paths and ordinary quoted prose need not be JSON
+                // strings. Without an actual (possibly encoded) container
+                // prefix, keep the original whole-text policy.
+                if !complete {
+                    break;
+                }
+                cursor = end - 1;
+                continue;
+            }
+            Err(_) if fragment.starts_with('[') && !fragment.contains(['{', '"']) => {
+                // A bracketed timestamp or numeric log label has no object
+                // fields or encoded strings. Keep its exact original bytes.
+                continue;
+            }
+            Err(_) => {
+                observe(JsonPrivacyEvent::Ambiguous);
+                REDACTED.to_owned()
+            }
+        };
+        if protected != fragment {
+            if quoted
+                && (input.as_bytes().get(end) == Some(&b'\\')
+                    || (matches!(input.as_bytes().get(end), Some(b'{' | b'['))
+                        && json_fragment_prefix(input, end, true).0))
+            {
+                // A changed decoded literal overlaps another possible encoded
+                // container. Neither interpretation may expose the other.
+                observe(JsonPrivacyEvent::Ambiguous);
+                return REDACTED.to_owned();
+            }
+            let buffer = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            buffer.push_str(&input[copied_until..start]);
+            buffer.push_str(&protected);
+            copied_until = end;
+        } else if quoted && complete {
+            cursor = end - 1;
+        }
+    }
+    match output {
+        Some(mut output) => {
+            output.push_str(&input[copied_until..]);
+            output
+        }
+        None => input.to_owned(),
+    }
 }
 
 #[doc(hidden)]
@@ -583,11 +1127,11 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v1:<blake3-hex>` where the hash covers
-/// every pattern source string concatenated with NUL separators. The
-/// `v1` epoch lets future maintainers force a manual bump even when
-/// the regex source set hasn't changed (e.g. if the replacement
-/// constant changes from `[REDACTED]` to something else).
+/// The fingerprint is `redact-v4:<blake3-hex>` where the hash covers
+/// every pattern source string concatenated with NUL separators and the
+/// replacement marker. The `v4` epoch covers mixed-text JSON fragments and
+/// original whole-text policy reconciliation at every decoded layer.
+/// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
     static FINGERPRINT: Lazy<String> = Lazy::new(|| {
         let mut hasher = blake3::Hasher::new();
@@ -596,7 +1140,7 @@ pub fn redaction_algorithm_fingerprint() -> String {
             hasher.update(&[0]);
         }
         hasher.update(REDACTED.as_bytes());
-        format!("redact-v1:{}", hasher.finalize().to_hex())
+        format!("redact-v4:{}", hasher.finalize().to_hex())
     });
     FINGERPRINT.clone()
 }
@@ -885,12 +1429,18 @@ impl MemoizingRedactor {
         }
     }
 
+    /// Structured transcript text keeps the same field policy as metadata;
+    /// only the plain-text leaves participate in the existing bounded cache.
+    pub(crate) fn redact_content(&mut self, input: &str) -> String {
+        redact_content_with_text_redactor(input, &mut |text| self.redact_text(text))
+    }
+
     /// Memoized counterpart to the shared JSON redactor. Field semantics and
     /// bounded embedded-JSON handling stay identical while plain-text string
     /// values and object keys are memoized independently.
     /// Arrays and objects themselves are not cached.
     pub(crate) fn redact_json(&mut self, value: &serde_json::Value) -> serde_json::Value {
-        redact_json_with(value, &mut |input| self.redact_text(input), 0)
+        redact_json_with_text_redactor(value, &mut |input| self.redact_text(input))
     }
 
     fn key_for(&self, input: &str) -> crate::indexer::memoization::MemoKey {
@@ -951,18 +1501,11 @@ mod tests {
         }
     }
 
-    /// FROZEN reference implementation of the redaction algorithm as of
-    /// the 2026-08 redaction-perf campaign baseline. This is a verbatim
-    /// copy of the pre-optimization `redact_text` body (RegexSet
-    /// prefilter + ordered per-pattern `replace_all` passes). Every
-    /// optimization to the production paths (`redact_text`,
-    /// `MemoizingRedactor::redact_text`, `redact_json`) must stay
-    /// byte-identical to THIS function on arbitrary input — enforced by
-    /// `production_redaction_paths_match_frozen_reference` below. Do
-    /// not "modernize" this copy alongside a production change; it is
-    /// the fixed point the equivalence proof hangs on. (A deliberate
-    /// pattern-list change is the one legitimate reason to update it,
-    /// together with the algorithm fingerprint bump.)
+    /// Historical sequential implementation from the 2026-08 redaction-perf
+    /// baseline. Keep its body unchanged: the literal golden corpus still
+    /// checks established disjoint-match behavior, while the overlap regression
+    /// below demonstrates why v2 intentionally differs. Arbitrary overlapping
+    /// inputs are checked against the independent original-span oracle.
     fn redact_text_reference(input: &str) -> Cow<'_, str> {
         let matches = SECRET_REGEX_SET.matches(input);
         if !matches.matched_any() {
@@ -978,6 +1521,141 @@ mod tests {
             }
         }
         output
+    }
+
+    /// Independent test oracle: collect all original spans, sort/merge them,
+    /// then replace from the end. Production instead sweeps bounded streams
+    /// forward without retaining a match list proportional to input size.
+    fn redact_text_original_span_reference(input: &str) -> String {
+        let mut spans = SECRET_PATTERNS
+            .iter()
+            .flat_map(|pattern| pattern.regex.find_iter(input).map(|found| found.range()))
+            .collect::<Vec<_>>();
+        spans.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+        for span in spans {
+            if let Some(previous) = merged.last_mut()
+                && span.start < previous.end
+            {
+                previous.end = previous.end.max(span.end);
+            } else {
+                merged.push(span);
+            }
+        }
+        let mut output = input.to_owned();
+        for span in merged.into_iter().rev() {
+            output.replace_range(span, REDACTED);
+        }
+        output
+    }
+
+    #[test]
+    fn quoted_secret_assignments_cover_multiline_escaped_and_truncated_values() {
+        let aws_snake = format!(
+            "AWS_SECRET_ACCESS_KEY=\"{}\nsynthetic-tail\"\nKEEP=public",
+            "A".repeat(40)
+        );
+        let aws_camel = format!(
+            "awsSecretAccessKey=\"{}\nsynthetic-tail\"\nKEEP=public",
+            "A".repeat(40)
+        );
+        let mut memo = MemoizingRedactor::with_capacity(32);
+        for (input, expected) in [
+            (
+                "DB_PASSWORD=\"first-private-line\nsecond-private-line\"\nKEEP=public",
+                "[REDACTED]\nKEEP=public",
+            ),
+            (
+                "DB_PASSWORD='first-private-line\r\nsecond-private-line'\r\nKEEP=public",
+                "[REDACTED]\r\nKEEP=public",
+            ),
+            (
+                "PASSWORD=\"before\\\"quoted\nsynthetic-tail\"; KEEP=public",
+                "[REDACTED]; KEEP=public",
+            ),
+            (
+                "PASSWORD=\"before\\\\\"\nKEEP=public",
+                "[REDACTED]\nKEEP=public",
+            ),
+            (
+                "MY_API_KEY=\"first-private-line\\\nsecond-private-line\"\nKEEP=public",
+                "[REDACTED]\nKEEP=public",
+            ),
+            (
+                "DB_PASSWORD=\"first-private-line\nunfinished-secret-line",
+                "[REDACTED]",
+            ),
+            (
+                "DB_PASSWORD='first-private-line\nunfinished-secret-line\\",
+                "[REDACTED]",
+            ),
+            (
+                "AWS_SESSION_TOKEN=\"first-private-line\nsecond-private-line\"\nKEEP=public",
+                "[REDACTED]\nKEEP=public",
+            ),
+            (aws_snake.as_str(), "[REDACTED]\nKEEP=public"),
+            (aws_camel.as_str(), "[REDACTED]\nKEEP=public"),
+            ("password='a'abcdefghij", "[REDACTED]"),
+        ] {
+            assert_eq!(redact_text(input), expected, "{input:?}");
+            assert_eq!(redact_text_original_span_reference(input), expected);
+            assert_eq!(memo.redact_text(input), expected);
+            assert_eq!(memo.redact_text(input), expected);
+            assert_eq!(redact_text(expected), expected);
+            let envelope = json!({"content": input, "message_index": 7});
+            let expected_envelope = json!({"content": expected, "message_index": 7});
+            assert_eq!(redact_json(&envelope), expected_envelope);
+            assert_eq!(memo.redact_json(&envelope), expected_envelope);
+        }
+        for input in [
+            "password=short",
+            "password=\"abc\"",
+            "DB_PASSWORD_LENGTH=\"first-public-line\nsecond-public-line\"",
+            "TOKENIZER=\"first-public-line\nsecond-public-line\"",
+            "ordinary \"first-public-line\nsecond-public-line\" prose",
+        ] {
+            assert!(matches!(redact_text(input), Cow::Borrowed(_)));
+            assert_eq!(redact_text(input), input);
+            assert_eq!(redact_text_reference(input), input);
+            assert_eq!(memo.redact_text(input), input);
+        }
+    }
+
+    #[test]
+    fn original_spans_prevent_provider_replacements_from_hiding_outer_credentials() {
+        // Keep this outer label AWS-specific: a generic credential suffix
+        // would independently cover it after the inner replacement shrinks
+        // the value below the AWS pattern's forty-character minimum.
+        let shrinking =
+            "awsSigningKey=\"AKIAABCDEFGHIJKLMNOP abcdefghijklmnopqrst\nTAIL\"\nKEEP=public";
+        assert!(redact_text_reference(shrinking).contains("TAIL"));
+        let private_key = concat!(
+            "API_SECRET=-----BEGIN RSA PRIVATE KEY-----\n",
+            "SYNTHETIC_PRIVATE_BODY\n-----END RSA PRIVATE KEY-----\nKEEP=public"
+        ); // ubs:ignore — synthetic key-block redaction fixture, not a private key.
+        let provider_in_password = format!(
+            "PASSWORD=\"before ghp_{}\nsynthetic-tail\"\nKEEP=public",
+            "A".repeat(36)
+        );
+        let mut memo = MemoizingRedactor::with_capacity(16);
+        for input in [shrinking, private_key, provider_in_password.as_str()] {
+            assert_eq!(redact_text(input), "[REDACTED]\nKEEP=public");
+            assert_eq!(
+                redact_text_original_span_reference(input),
+                "[REDACTED]\nKEEP=public"
+            );
+            assert_eq!(memo.redact_text(input), "[REDACTED]\nKEEP=public");
+            assert_eq!(memo.redact_text(input), "[REDACTED]\nKEEP=public");
+            let unicode = format!("前🔐 {input} 界");
+            assert_eq!(redact_text(&unicode), "前🔐 [REDACTED]\nKEEP=public 界");
+        }
+        let adjacent = "password=\"abcd\"password=\"efgh\"";
+        assert_eq!(redact_text(adjacent), "[REDACTED][REDACTED]");
+        assert_eq!(redact_text_reference(adjacent), "[REDACTED][REDACTED]");
+        assert_eq!(
+            redact_text_original_span_reference(adjacent),
+            "[REDACTED][REDACTED]"
+        );
     }
 
     #[test]
@@ -1028,6 +1706,223 @@ mod tests {
         let input = "Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload.signature";
         let output = redact_text(input);
         assert!(!output.contains("eyJhbGci"));
+    }
+
+    #[test]
+    fn redacts_http_authentication_without_consuming_the_next_header() -> Result<(), String> {
+        let mut memoized = MemoizingRedactor::with_capacity(16);
+        for header in [
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Proxy-Authorization: Basic dTo=",
+            "HTTP_AUTHORIZATION=NTLM YWJjZGVm",
+            "HTTP_PROXY_AUTHORIZATION=Negotiate YWJjZGVm",
+            "authorization: Token opaque-credential",
+            "Authorization:\r\n Basic dXNlcjpwYXNz",
+            "Authorization: Basic\r\n\tdXNlcjpwYXNz",
+            "Authorization: Bearer\r\n\topaque-credential",
+            "Authorization: Digest username=\"Mufasa\", realm=\"http-auth\", response=\"inert-response\"",
+            "Proxy-Authorization: Digest username=\"Mufasa\",\r\n\tresponse=\"inert-response\"",
+            "Authorization: AWS4-HMAC-SHA256 Credential=inert-id, SignedHeaders=host, Signature=inert-signature",
+            "Authorization: AWS inert-id:inert-signature",
+            "Authorization: OAuth oauth_consumer_key=\"inert-client\", oauth_signature=\"inert-signature\"",
+        ] {
+            let input = format!("café 界\n{header}\r\nX-Public: visible");
+            let expected = "café 界\n[REDACTED]\r\nX-Public: visible";
+            if redact_text(&input) != expected || redact_content(&input) != expected {
+                return Err("HTTP credential or neighboring header was handled incorrectly".into());
+            }
+            // Exercise both cache insertion and reuse through production entry points.
+            for _ in 0..2 {
+                if memoized.redact_text(&input) != expected
+                    || memoized.redact_content(&input) != expected
+                {
+                    return Err("memoized HTTP credential policy diverged".into());
+                }
+            }
+            if redact_content(expected) != expected {
+                return Err("HTTP redaction was not idempotent".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_authentication_redaction_preserves_noncredential_context() -> Result<(), String> {
+        let input = "curl -H 'Proxy-Authorization: Basic dTo=' --version";
+        if redact_text(input) != "curl -H '[REDACTED]' --version" {
+            return Err("token68 redaction consumed surrounding command syntax".into());
+        }
+        for benign in [
+            "Basic dXNlcjpwYXNz is an example without an authorization field",
+            "authorization_status=Basic dXNlcjpwYXNz",
+            "Authorization: Basic [REDACTED]",
+            "Authorization: Digest [REDACTED]",
+            "Explain basic authentication; café 界",
+        ] {
+            if redact_content(benign) != benign {
+                return Err("HTTP redaction changed noncredential context".into());
+            }
+        }
+        if Regex::new(HTTP_AUTHORIZATION_PATTERN)
+            .map_err(|error| error.to_string())?
+            .is_match("Authorization: [REDACTED]")
+        {
+            return Err("HTTP detector matched an existing redaction marker".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redacts_structured_proxy_and_cgi_authorization_fields() -> Result<(), String> {
+        let original = serde_json::json!({
+            "Proxy-Authorization": "Basic dXNlcjpwYXNz",
+            "HTTP_AUTHORIZATION": "NTLM YWJjZGVm",
+            "HTTP_PROXY_AUTHORIZATION": "Basic dTo=",
+            "authorization_mode": "Basic",
+            "message_index": 7,
+            "null_header": {"Proxy-Authorization": null}
+        });
+        let expected = serde_json::json!({
+            "Proxy-Authorization": REDACTED,
+            "HTTP_AUTHORIZATION": REDACTED,
+            "HTTP_PROXY_AUTHORIZATION": REDACTED,
+            "authorization_mode": "Basic",
+            "message_index": 7,
+            "null_header": {"Proxy-Authorization": null}
+        });
+        let mut memoized = MemoizingRedactor::with_capacity(16);
+        if redact_json(&original) != expected
+            || memoized.redact_json(&original) != expected
+            || redact_json(&expected) != expected
+        {
+            return Err("structured authorization policy diverged or changed public fields".into());
+        }
+        let encoded = serde_json::Value::String(original.to_string());
+        let protected = redact_json(&encoded);
+        let decoded = serde_json::from_str::<serde_json::Value>(
+            protected
+                .as_str()
+                .ok_or("encoded metadata changed JSON type")?,
+        )
+        .map_err(|error| error.to_string())?;
+        if decoded != expected {
+            return Err("JSON-encoded proxy credentials were not protected".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redacts_http_cookie_headers_and_cgi_values() -> Result<(), String> {
+        let mut memoized = MemoizingRedactor::with_capacity(16);
+        for header in [
+            "Cookie: session=inert-session; csrf=inert-csrf",
+            "Set-Cookie: __Host-session=\"inert-session\"; Path=/; Secure; HttpOnly; SameSite=Lax",
+            "Cookie: session=\"inert-session\"; csrf=\"inert-csrf\"",
+            "HTTP_COOKIE=session=inert-session; csrf=inert-csrf",
+            "HTTP_COOKIE=\"session=inert-session; csrf=inert-csrf\"",
+            "HTTP_COOKIE='session=inert-session; csrf=inert-csrf'",
+            "HTTP_SET_COOKIE=\"__Host-session=inert-session; HttpOnly\"",
+            "Cookie: session=inert-session;\r\n\tcsrf=inert-csrf",
+            "Set-Cookie:\r\n __Secure-session=inert-session; Secure",
+            "Set-Cookie: session=\"inert-truncated",
+            "Cookie: session=",
+            "cookie: a=1",
+            "HTTP_COOKIE=\"session=inert-session;\ncsrf=inert-csrf\"",
+        ] {
+            let input = format!("café 界\n{header}\r\nX-Public: visible");
+            let expected = "café 界\n[REDACTED]\r\nX-Public: visible";
+            if redact_text(&input) != expected || redact_content(&input) != expected {
+                return Err("HTTP cookie or neighboring header was handled incorrectly".into());
+            }
+            for _ in 0..2 {
+                if memoized.redact_text(&input) != expected
+                    || memoized.redact_content(&input) != expected
+                {
+                    return Err("memoized HTTP cookie policy diverged".into());
+                }
+            }
+            if redact_content(expected) != expected {
+                return Err("HTTP cookie redaction was not idempotent".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_cookie_redaction_preserves_context_and_masks_truncated_cgi() -> Result<(), String> {
+        for benign in [
+            "Discuss cookie persistence and CSRF validation; café 界",
+            "cookie_count=3",
+            "cookie_recipe=chocolate",
+            "cookies: session=inert-session",
+            "Cookie: [REDACTED]",
+            "Set-Cookie: [REDACTED]",
+            "cookie: \"recommendations for baking\"",
+            "session=inert-session; csrf=inert-csrf",
+        ] {
+            if redact_content(benign) != benign {
+                return Err(
+                    "HTTP cookie policy changed unrelated prose or a redaction marker".into(),
+                );
+            }
+        }
+        let quoted = "HTTP_COOKIE=\"session=inert-session\" --next public";
+        if redact_content(quoted) != "[REDACTED] --next public" {
+            return Err("quoted CGI cookie redaction consumed trailing command syntax".into());
+        }
+        for truncated in [
+            "HTTP_COOKIE=\"session=inert-truncated\nstill-private",
+            "HTTP_COOKIE='session=inert-truncated\nstill-private",
+            "HTTP_COOKIE=\"session=inert-truncated\\",
+        ] {
+            if redact_content(truncated) != REDACTED {
+                return Err("truncated CGI cookie retained private suffix bytes".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redacts_structured_http_cookie_fields() -> Result<(), String> {
+        let original = serde_json::json!({
+            "Cookie": "session=inert-session; csrf=inert-csrf",
+            "Set-Cookie": "__Host-session=inert-session; Secure",
+            "HTTP_COOKIE": "session=inert-session",
+            "HTTP_SET_COOKIE": ["session=inert-session", "csrf=inert-csrf"],
+            "cookie_count": 2,
+            "cookie_policy": "same-origin",
+            "null_header": {"HTTP_COOKIE": null}
+        });
+        let expected = serde_json::json!({
+            "Cookie": REDACTED,
+            "Set-Cookie": REDACTED,
+            "HTTP_COOKIE": REDACTED,
+            "HTTP_SET_COOKIE": REDACTED,
+            "cookie_count": 2,
+            "cookie_policy": "same-origin",
+            "null_header": {"HTTP_COOKIE": null}
+        });
+        let mut memoized = MemoizingRedactor::with_capacity(16);
+        if redact_json(&original) != expected
+            || memoized.redact_json(&original) != expected
+            || redact_json(&expected) != expected
+        {
+            return Err(
+                "structured HTTP cookie policy changed credentials or public metadata".into(),
+            );
+        }
+        let encoded = serde_json::Value::String(original.to_string());
+        let protected = redact_json(&encoded);
+        let decoded = serde_json::from_str::<serde_json::Value>(
+            protected
+                .as_str()
+                .ok_or("encoded cookie metadata changed JSON type")?,
+        )
+        .map_err(|error| error.to_string())?;
+        if decoded != expected {
+            return Err("JSON-encoded HTTP cookies were not protected".into());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1118,6 +2013,81 @@ mod tests {
                 "credential URL survived: {output}"
             );
         }
+    }
+
+    #[test]
+    fn credentialed_urls_redact_across_plain_structured_and_memoized_paths() {
+        let mut memoized = MemoizingRedactor::with_capacity(32);
+        for (input, expected) in [
+            (
+                "fetch https://inert-user:inert-pass@example.test/repo done",
+                "fetch [REDACTED]example.test/repo done",
+            ),
+            (
+                "HTTPS://inert-token@example.test/repo",
+                "[REDACTED]example.test/repo",
+            ),
+            ("git+https://u:p@host/repo", "[REDACTED]host/repo"),
+            ("rediss://:p@[::1]:6379/0", "[REDACTED][::1]:6379/0"),
+            (
+                "amqps://u:p@broker.test/vhost",
+                "[REDACTED]broker.test/vhost",
+            ),
+            ("custom.v1://a%40b:p%3Ass@host/path", "[REDACTED]host/path"),
+            ("https://user:can't@host/path", "[REDACTED]host/path"),
+            ("https://u:pa@ss@host/path", "[REDACTED]host/path"),
+            ("ftp://u:p@", "[REDACTED]"),
+            (
+                "café 界 https://u:p@host/path\nnext public line",
+                "café 界 [REDACTED]host/path\nnext public line",
+            ),
+        ] {
+            for actual in [
+                redact_text(input).into_owned(),
+                redact_content(input),
+                memoized.redact_text(input),
+                memoized.redact_content(input),
+                memoized.redact_text(input),
+            ] {
+                assert_eq!(actual, expected, "credential URL policy diverged");
+                assert_eq!(redact_text(&actual), actual, "redaction is not idempotent");
+            }
+
+            let structured = json!({"endpoint": input, "ordinary": 42});
+            let expected_json = json!({"endpoint": expected, "ordinary": 42});
+            assert_eq!(redact_json(&structured), expected_json);
+            assert_eq!(memoized.redact_json(&structured), expected_json);
+            let encoded = structured.to_string();
+            let decoded: serde_json::Value =
+                serde_json::from_str(&redact_content(&encoded)).expect("redacted JSON");
+            assert_eq!(decoded, expected_json);
+        }
+    }
+
+    #[test]
+    fn url_userinfo_redaction_does_not_consume_public_urls_or_neighboring_text() {
+        for input in [
+            "https://example.test/public",
+            "https://example.test/path/user@example.test",
+            "https://example.test?contact=user@example.test",
+            "https://example.test#user@example.test",
+            "mailto:user@example.test",
+            "git@example.test:repo",
+            "https://example.test\ncontact user@example.test",
+            "https://example.test contact user@example.test",
+            "https://example.test\\user@example.test",
+            r#""https://example.test"user@example.test"#,
+        ] {
+            assert_eq!(redact_text(input), input, "public context was removed");
+            assert!(
+                matches!(redact_text(input), Cow::Borrowed(_)),
+                "clean URL should keep the no-allocation path"
+            );
+        }
+
+        let input = "https://u:p@first.test/a?next=https://v:q@second.test/b";
+        let expected = "[REDACTED]first.test/a?next=[REDACTED]second.test/b";
+        assert_eq!(redact_text(input), expected);
     }
 
     #[test]
@@ -1318,6 +2288,45 @@ mod tests {
     }
 
     #[test]
+    fn camel_case_credential_assignments_redact_across_text_and_json_paths() {
+        let mut memo = MemoizingRedactor::with_capacity(32);
+        for key in [
+            "clientSecret",
+            "refreshToken",
+            "redisPassword",
+            "tenantApiKey",
+            "serviceAccessToken",
+            "ClientSecret",
+            "RefreshToken",
+            "redispassword",
+        ] {
+            assert!(is_sensitive_json_field(key));
+            for (assignment, suffix) in [
+                (format!("{key}: opaque-camel-fixture"), "\nKEEP=public"),
+                (format!("{key} = 'opaque camel fixture'"), "\nKEEP=public"),
+                (
+                    format!("{key}=\"opaque first line\nopaque second line\""),
+                    "\nKEEP=public",
+                ),
+                (format!("{key}=\"opaque truncated line\nopaque tail\\"), ""),
+            ] {
+                let input = format!("public café 界\n{assignment}{suffix}");
+                let expected = format!("public café 界\n{REDACTED}{suffix}");
+                assert_eq!(redact_text(&input), expected);
+                assert_eq!(redact_content(&input), expected);
+                assert_eq!(redact_json(&json!(input)), json!(expected));
+                // Both the first computation and a cached result must apply
+                // the same policy used for archived and direct-source exports.
+                for _ in 0..2 {
+                    assert_eq!(memo.redact_text(&input), expected);
+                    assert_eq!(memo.redact_content(&input), expected);
+                    assert_eq!(memo.redact_json(&json!(input)), json!(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gh547_assignment_prefixes_do_not_match_nonsecret_suffixes() {
         let mut memo = MemoizingRedactor::with_capacity(8);
         for input in [
@@ -1327,14 +2336,109 @@ mod tests {
             "MONKEY=ordinaryvalue",
             "TOKENIZER=ordinaryvalue",
             "GITHUB_TOKEN=short",
+            "token_count=1234567890",
+            "passwordLength='ordinary quoted value'",
+            "accessKeyCount=1234567890",
+            "apiKeyLabel='ordinary quoted value'",
+            "keyframe=ordinaryvalue",
+            "publicKey=ordinaryvalue",
+            "monkey=ordinaryvalue",
+            "tokenizer=ordinaryvalue",
         ] {
             assert_eq!(redact_text(input), input);
             assert_eq!(redact_text_reference(input), input);
+            assert_eq!(redact_content(input), input);
+            assert_eq!(redact_json(&json!(input)), json!(input));
             assert_eq!(memo.redact_text(input), input);
             assert_eq!(memo.redact_text(input), input);
         }
         assert_eq!(memo.stats().misses, 0);
         assert_eq!(memo.stats().hits, 0);
+    }
+
+    #[test]
+    fn structured_content_entry_points_share_json_policy() -> Result<(), serde_json::Error> {
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        for input in [
+            r#"{"registration_token":"tiny","token_count":42}"#,
+            r#"{"nested":[{"passphrase":"short"}]}"#,
+            "ordinary café 界",
+        ] {
+            let expected = redact_json(&json!(input));
+            assert_eq!(json!(redact_content(input)), expected);
+            assert_eq!(json!(memo.redact_content(input)), expected);
+            assert_eq!(json!(memo.redact_content(input)), expected);
+            let encoded = serde_json::to_string(input)?;
+            assert_eq!(
+                json!(redact_content(&encoded)),
+                redact_json(&json!(encoded))
+            );
+        }
+        let assignment = "DB_PASSWORD=synthetic-assignment";
+        assert_eq!(redact_content(assignment), REDACTED);
+        assert_eq!(memo.redact_content(assignment), REDACTED);
+        let encoded_assignment = serde_json::to_string(assignment)?;
+        assert_eq!(redact_content(&encoded_assignment), REDACTED);
+        assert_eq!(memo.redact_content(&encoded_assignment), REDACTED);
+        Ok(())
+    }
+
+    #[test]
+    fn structured_content_preserves_cross_field_plaintext_secret_spans()
+    -> Result<(), serde_json::Error> {
+        let input = concat!(
+            r#"{"head":"-----BEGIN PRIVATE KEY-----","#,
+            r#""tail":"synthetic-private-body","#,
+            r#""end":"-----END PRIVATE KEY-----","safe":42}"#,
+        );
+        assert!(!redact_text(input).contains("synthetic-private-body"));
+        assert_eq!(redact_content(input), REDACTED);
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        assert_eq!(memo.redact_content(input), REDACTED);
+        assert_eq!(memo.redact_content(input), REDACTED);
+        let encoded = serde_json::to_string(input)?;
+        assert_eq!(redact_content(&encoded), REDACTED);
+        assert_eq!(memo.redact_content(&encoded), REDACTED);
+
+        let single_field = json!({
+            "key": "-----BEGIN PRIVATE KEY-----\nsynthetic-private-body\n-----END PRIVATE KEY-----",
+            "safe": 42
+        });
+        assert_eq!(
+            redact_content(&single_field.to_string()),
+            json!({"key": REDACTED, "safe": 42}).to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn structured_content_preserves_original_encoded_secret_matches() {
+        let input = r#"{"s":"password=\u0061\u0062, SAFE"}"#;
+        let expected = redact_text(input).into_owned();
+        assert_ne!(expected, input);
+        assert_eq!(redact_content(input), expected);
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        assert_eq!(memo.redact_content(input), expected);
+
+        let with_field_secret =
+            r#"{"s":"password=\u0061\u0062, SAFE","registration_token":"tiny"}"#;
+        assert_eq!(redact_content(with_field_secret), REDACTED);
+        assert_eq!(memo.redact_content(with_field_secret), REDACTED);
+    }
+
+    #[test]
+    fn structured_content_preserves_plain_log_prefixes() {
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        for input in [
+            "[2026-11-22 22:35:42] Build succeeded",
+            "[INFO] Build succeeded",
+            "{ not JSON } but ordinary source code",
+            "{\"safe\":true} followed by commentary",
+            "\"ordinary quoted prose\" with a suffix",
+        ] {
+            assert_eq!(redact_content(input), input);
+            assert_eq!(memo.redact_content(input), input);
+        }
     }
 
     #[test]
@@ -1372,34 +2476,33 @@ mod tests {
     }
 
     #[test]
-    fn gh551_nested_embedded_json_redacts_and_preserves_memo_hits()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn gh551_nested_embedded_json_reconciles_original_matches_and_reuses_memo() {
         let details = json!([
             {"registration_token": "opaque-short-value", "detail": "DB_PASSWORD=synthetic-assignment"},
             {"detail": "DB_PASSWORD=synthetic-assignment"}
         ]);
         let input = json!({"content": json!({"output": details.to_string()}).to_string()});
-        let output = redact_json(&input);
-        let outer: serde_json::Value =
-            serde_json::from_str(output["content"].as_str().ok_or("outer string missing")?)?;
-        let decoded: serde_json::Value =
-            serde_json::from_str(outer["output"].as_str().ok_or("inner string missing")?)?;
-        assert_eq!(
-            decoded,
-            json!([
-                {"registration_token": REDACTED, "detail": REDACTED},
-                {"detail": REDACTED}
-            ])
-        );
+        // The original unquoted assignment match consumes an encoded closing
+        // quote. A field-by-field rewrite cannot prove that original span was
+        // preserved, so this containing encoded payload is hidden in full.
+        let expected = json!({"content": REDACTED});
+        assert_eq!(redact_json(&input), expected);
         let mut memo = MemoizingRedactor::with_capacity(16);
-        assert_eq!(memo.redact_json(&input), output);
-        assert_eq!(memo.stats().misses, 1);
-        assert_eq!(memo.stats().hits, 1);
-        assert_eq!(memo.redact_json(&input), output);
-        assert_eq!(memo.stats().misses, 1);
-        assert_eq!(memo.stats().hits, 3);
-        assert_eq!(redact_json(&output), output);
-        Ok(())
+        assert_eq!(memo.redact_json(&input), expected);
+        let misses = memo.stats().misses;
+        let hits = memo.stats().hits;
+        assert!(
+            misses > 0,
+            "the original candidate-bearing text must be checked"
+        );
+        assert!(
+            hits > 0,
+            "the repeated plain leaf must reuse its cached result"
+        );
+        assert_eq!(memo.redact_json(&input), expected);
+        assert_eq!(memo.stats().misses, misses);
+        assert!(memo.stats().hits > hits);
+        assert_eq!(redact_json(&expected), expected);
     }
 
     #[test]
@@ -1472,6 +2575,240 @@ mod tests {
         }
         assert_eq!(memo.stats().misses, 0);
         assert_eq!(memo.stats().hits, 0);
+    }
+
+    #[test]
+    fn gh551_mixed_text_json_fragments_redact_without_changing_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let structured = json!({
+            "registration_token": "synthetic-wrapped-credential",
+            "safe": "kept café 界",
+            "token_count": 42,
+            "nested": [{"passphrase": "tiny"}]
+        });
+        let protected = json!({
+            "registration_token": REDACTED,
+            "safe": "kept café 界",
+            "token_count": 42,
+            "nested": [{"passphrase": REDACTED}]
+        });
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        for (prefix, suffix) in [
+            ("Tool response: ", "\ncomplete"),
+            ("```json\n", "\n```"),
+            ("before café 界\n", "\nafter café 界"),
+            ("Result: \"prefix ", " suffix\""),
+            ("r#\"", "\"#"),
+        ] {
+            let mut payload = structured.to_string();
+            let mut expected_payload = protected.to_string();
+            for _ in 0..3 {
+                let input = format!("{prefix}{payload}{suffix}");
+                let expected = format!("{prefix}{expected_payload}{suffix}");
+                assert_eq!(redact_content(&input), expected, "{input}");
+                assert_eq!(redact_json(&json!(input)), json!(expected));
+                assert_eq!(memo.redact_content(&input), expected);
+                assert_eq!(memo.redact_content(&input), expected);
+                assert_eq!(redact_content(&expected), expected);
+                payload = serde_json::to_string(&payload)?;
+                expected_payload = serde_json::to_string(&expected_payload)?;
+            }
+        }
+        let input = format!("first: {structured}\nsecond: [{structured}]\nfinished");
+        let expected = format!("first: {protected}\nsecond: [{protected}]\nfinished");
+        assert_eq!(redact_content(&input), expected);
+        assert_eq!(memo.redact_content(&input), expected);
+        assert_eq!(redact_content(&expected), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn gh551_mixed_text_malformed_and_deep_json_fails_closed() {
+        let deep = format!(
+            "{}{}{}",
+            "[".repeat(130),
+            r#"{"registration_token":"synthetic-hidden"}"#,
+            "]".repeat(130)
+        );
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        for fragment in [
+            r#"{"registration_token":"synthetic-hidden","registration_token":null}"#,
+            r#"{"pin":"synthetic-hidden","\u0070in":null}"#,
+            r#"{"registration_token":"synthetic-hidden","number":1e400}"#,
+            r#"{"registration_token":"synthetic-hidden","text":"\uD800"}"#,
+        ] {
+            let input = format!("result: {fragment}\nfinished");
+            let expected = "result: [REDACTED]\nfinished";
+            assert_eq!(redact_content(&input), expected, "{input}");
+            assert_eq!(memo.redact_content(&input), expected);
+            assert_eq!(redact_content(expected), expected);
+        }
+        for fragment in [
+            deep.as_str(),
+            r#"[{"unclosed":], "registration_token":"synthetic-hidden"} trailing"#,
+            r#"[{"unclosed":]} , "registration_token":"synthetic-hidden"} trailing"#,
+            r#"{"registration_token":"synthetic-hidden""#,
+            r#"[{"registration_token":"synthetic-hidden"}"#,
+            r#"{"registration_token":"synthetic-hidden"#,
+            r#"{"registration_token":"synthetic-hidden","broken":[}"#,
+            r#""{\"registration_token\":\"synthetic-hidden\""#,
+        ] {
+            let input = format!("result: {fragment}");
+            let expected = "result: [REDACTED]";
+            assert_eq!(redact_content(&input), expected, "{input}");
+            assert_eq!(memo.redact_content(&input), expected);
+        }
+    }
+
+    #[test]
+    fn gh551_mixed_text_clean_bytes_and_plain_policy_preserved() {
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        for input in [
+            "[2026-11-22 22:35:42] Build succeeded",
+            "[INFO] response: { \"token_count\": 42, \"safe\": \"café 界\" }\ndone",
+            "```json\n[ { \"null_token\": null, \"safe\": true } ]\n```",
+            "code: [{ id: 1 }] and {not valid JSON}; [unfinished",
+            "\"ordinary quoted café 界\" with a suffix",
+            "{ not-json } then { \"safe\": 42 }",
+            r#"let message = "use {value}"#,
+            r#"prefix "ordinary invalid \q prose" suffix"#,
+            r#"response: "{\"safe\":\"kept café 界\"}" done"#,
+        ] {
+            assert_eq!(redact_content(input), input);
+            assert_eq!(redact_json(&json!(input)), json!(input));
+            assert_eq!(memo.redact_content(input), input);
+            assert_eq!(memo.redact_content(input), input);
+        }
+        for input in [
+            "DB_PASSWORD=\"before {} after\"",
+            r#"PASSWORD="before {\"ok\":true} after""#,
+            "-----BEGIN PRIVATE KEY-----\n{\"safe\":true}\n-----END PRIVATE KEY-----",
+        ] {
+            assert_eq!(redact_text(input), REDACTED);
+            assert_eq!(redact_content(input), REDACTED);
+            assert_eq!(memo.redact_content(input), REDACTED);
+        }
+    }
+
+    #[test]
+    fn gh551_mixed_text_preserves_original_and_custom_cross_boundary_protection() {
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        for input in [
+            concat!(
+                "-----BEGIN PRIVATE KEY-----\n",
+                "{\"registration_token\":\"tiny\",\"note\":\"PUBLICISH\"}\n",
+                "synthetic-private-tail\n-----END PRIVATE KEY-----",
+            ),
+            concat!(
+                "log: {\"note\":\"-----BEGIN PRIVATE KEY-----\"}\n",
+                "synthetic-private-tail\n-----END PRIVATE KEY-----",
+            ),
+            r#"log: "\u0073k-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij {"pin":12}"#,
+        ] {
+            let output = redact_content(input);
+            assert_eq!(output, REDACTED, "{input}");
+            assert_eq!(memo.redact_content(input), output);
+            assert_eq!(redact_json(&json!(input)), json!(output));
+        }
+        let custom = Regex::new(r"(?s)PRIVATE_BEGIN.*?PRIVATE_END").unwrap();
+        let input = concat!(
+            "before PRIVATE_BEGIN {\"registration_token\":\"tiny\"} ",
+            "synthetic-custom-tail PRIVATE_END after",
+        );
+        let mut scalar = |text: &str| custom.replace_all(text, "[CUSTOM]").into_owned();
+        assert_eq!(
+            redact_content_with_text_redactor(input, &mut scalar),
+            "before [CUSTOM] after"
+        );
+        assert_eq!(
+            redact_json_with_text_redactor(&json!({"content": input}), &mut scalar),
+            json!({"content": "before [CUSTOM] after"})
+        );
+        let input =
+            r#"before {"registration_token":"PRIVATE_BEGIN"} synthetic-tail PRIVATE_END after"#;
+        assert_eq!(
+            redact_content_with_text_redactor(input, &mut scalar),
+            REDACTED
+        );
+    }
+
+    #[test]
+    fn gh551_mixed_text_escaped_layers_keep_original_custom_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = json!({
+            "registration_token": "tiny",
+            "command": "rch exec -- sh -c $(synthetic-command)"
+        })
+        .to_string();
+        let mut scalar = |text: &str| {
+            if text.contains("$(") {
+                "[UNSAFE COMMAND]".to_owned()
+            } else {
+                text.to_owned()
+            }
+        };
+        let mut encoded = payload;
+        for _ in 0..4 {
+            let input = format!("Tool response: {encoded}");
+            assert_eq!(
+                redact_content_with_text_redactor(&input, &mut scalar),
+                REDACTED
+            );
+            encoded = serde_json::to_string(&encoded)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh551_mixed_text_escaped_quotes_do_not_restart_suffix_scans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for repetitions in [256, 512] {
+            let decoded = "[1] \" café 界 ".repeat(repetitions);
+            let input = format!("prefix {}", serde_json::to_string(&decoded)?);
+            let mut inspected_bytes = 0;
+            let mut scalar = |text: &str| {
+                inspected_bytes += text.len();
+                text.to_owned()
+            };
+            assert_eq!(
+                redact_content_with_text_redactor(&input, &mut scalar),
+                input
+            );
+            // Repeatedly decoding the suffix at every escaped quote makes
+            // the total inspected text quadratic. The bound allows ordinary
+            // whole-string, decoded-string, and short inner-literal passes.
+            assert!(inspected_bytes <= 32 * input.len(), "{inspected_bytes}");
+            assert_eq!(redact_content(&input), input);
+        }
+        for input in [
+            r#"prefix "bad \q [1] {\"registration_token\":\"tiny\"}" suffix"#,
+            r#"prefix "bad \q [1] {\"registration_token\":\"tiny\"}"#,
+        ] {
+            assert_eq!(redact_content(input), REDACTED);
+            assert_eq!(redact_json(&json!(input)), json!(REDACTED));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh551_mixed_text_long_refused_prefixes_keep_later_credentials_visible() {
+        let input = format!(
+            "before {}source-code {} after",
+            "[".repeat(16_384),
+            r#"{"pin":"synthetic-hidden"}"#,
+        );
+        let output = redact_content(&input);
+        assert!(output.starts_with("before "));
+        assert!(output.ends_with(" after"));
+        assert!(!output.contains("synthetic-hidden"));
+        assert!(output.contains(REDACTED));
+
+        let input = format!(
+            "before {}{}",
+            "[".repeat(16_384),
+            r#"{"pin":"synthetic-hidden"}"#,
+        );
+        assert_eq!(redact_content(&input), "before [REDACTED]");
     }
 
     #[test]
@@ -1740,17 +3077,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v1:<hex>`) guards against an
+    /// fingerprint structure (`redact-v4:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v1:"),
+            fingerprint.starts_with("redact-v4:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v1:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v4:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -1922,7 +3259,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v1:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v4:"));
         }
     }
 
@@ -2157,15 +3494,12 @@ mod tests {
         }
     }
 
-    /// Property-based equivalence gate for the redaction-perf campaign:
-    /// on inputs assembled from adversarial fragments (real secret
-    /// shapes, near-misses, whitespace variants, unicode, JSON-ish
-    /// punctuation), every production path must be byte-identical to
-    /// the FROZEN pre-optimization reference:
-    ///   redact_text == MemoizingRedactor (miss) == MemoizingRedactor
-    ///   (hit) == redact_text_reference.
+    /// Every production path must match an independent union of original
+    /// secret spans, including overlapping patterns, quoted multiline values,
+    /// adjacent credentials, near-misses, and Unicode boundaries. Sequential
+    /// replacement is deliberately not the oracle: it can hide a later match.
     #[test]
-    fn production_redaction_paths_match_frozen_reference() {
+    fn production_redaction_paths_match_original_span_reference() {
         use proptest::prelude::*;
 
         let fragment = proptest::sample::select(vec![
@@ -2180,6 +3514,11 @@ mod tests {
             "postgres://user:pass@host:5432/db",
             "api_key = \"abcdefgh12345678\"",
             "password:hunter2hunter2",
+            "PASSWORD=\"first-private-line\nsecond-private-line\"",
+            "AWS_SESSION_TOKEN='first-private-line\r\nsecond-private-line'",
+            "awsSecretAccessKey=\"AKIAABCDEFGHIJKLMNOP abcdefghijklmnopqrst\nTAIL\"",
+            "password=\"abcd\"password=\"efgh\"",
+            "PASSWORD=\"unterminated-private-line\nsynthetic-tail\\",
             "xoxb-123456789-abcdefghij",
             // concat! so push-protection does not treat the fixture as a live Stripe key
             concat!("sk_live_", "AAAABBBBCCCCDDDDEEEEFFFFGGGG"),
@@ -2209,7 +3548,7 @@ mod tests {
             proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(512));
         runner
             .run(&input_strategy, |input| {
-                let reference = redact_text_reference(&input).into_owned();
+                let reference = redact_text_original_span_reference(&input);
                 let plain = redact_text(&input).into_owned();
                 prop_assert_eq!(&plain, &reference, "plain redact_text diverged");
                 let mut memo = MemoizingRedactor::with_capacity(64);
@@ -2386,5 +3725,74 @@ mod tests {
         assert_eq!(audit.len(), 1);
         assert!(matches!(audit[0].event, MemoCacheEvent::Quarantine { .. }));
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn json_privacy_inspection_decodes_content_metadata_and_keys() {
+        let inner = r#"{"p\u0069n":"7319","ordinary":"public"}"#;
+        let envelope = json!({"tool_result": inner, "\u{03bb}": true});
+        let mut fields = Vec::new();
+        let mut layers = Vec::new();
+        inspect_json_content(&envelope.to_string(), &mut |event| match event {
+            JsonPrivacyEvent::SensitiveField { value, layer, .. } => {
+                fields.push(value.clone());
+                layers.push(layer);
+            }
+            JsonPrivacyEvent::DecodedText { .. }
+            | JsonPrivacyEvent::SensitiveFieldEnd
+            | JsonPrivacyEvent::Ambiguous => {}
+        });
+        assert_eq!(fields, [json!("7319")]);
+        assert_eq!(layers, [2]);
+        assert!(!redact_json(&envelope).to_string().contains("7319"));
+
+        let input = format!("tool output:\n```json\n{inner}\n```\npublic tail");
+        let mut content_fields = Vec::new();
+        inspect_json_content(&input, &mut |event| {
+            if let JsonPrivacyEvent::SensitiveField { value, .. } = event {
+                content_fields.push(value.clone());
+            }
+        });
+        assert_eq!(content_fields, fields);
+        let protected = redact_content(&input);
+        assert!(!protected.contains("7319"));
+        assert!(protected.contains("public tail"));
+    }
+
+    #[test]
+    fn json_privacy_inspection_reports_canonical_refusals() {
+        let mut deeply_encoded = r#"{"pin":"7319"}"#.to_owned();
+        for _ in 0..MAX_EMBEDDED_JSON_LAYERS {
+            deeply_encoded = serde_json::to_string(&deeply_encoded).unwrap();
+        }
+        for input in [
+            r#"tool output: {"pin":"7319""#.to_owned(),
+            r#"{"pin":"7319","p\u0069n":null}"#.to_owned(),
+            deeply_encoded,
+        ] {
+            let mut refused = false;
+            inspect_json_content(&input, &mut |event| {
+                refused |= matches!(event, JsonPrivacyEvent::Ambiguous);
+            });
+            assert!(refused, "canonical refusal must be observable");
+            assert!(!redact_content(&input).contains("7319"));
+        }
+        for input in [
+            "plain discussion of pin and password fields",
+            r#"Windows path "C:\Users\demo" and {value}"#,
+            "[2026-11-24] public log message",
+            r#"{"safe":"public","token_count":4}"#,
+        ] {
+            let mut refused = false;
+            let mut fields = 0;
+            inspect_json_content(input, &mut |event| match event {
+                JsonPrivacyEvent::Ambiguous => refused = true,
+                JsonPrivacyEvent::SensitiveField { .. } => fields += 1,
+                JsonPrivacyEvent::DecodedText { .. } | JsonPrivacyEvent::SensitiveFieldEnd => {}
+            });
+            assert!(!refused, "ordinary prose must remain inspectable: {input}");
+            assert_eq!(fields, 0);
+            assert_eq!(redact_content(input), input);
+        }
     }
 }

@@ -1,5 +1,5 @@
-// Admission policy for the existing v1 codec. All writes remain under the
-// store's mutation lock; no source, manifest, or blob format is changed.
+// Admission policy for raw-mirror captures. All writes remain under the store's
+// mutation lock, and budgets account for the bytes actually stored on disk.
 use super::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -429,6 +429,9 @@ fn stage_blob(
             .ok_or_else(|| anyhow!("invalid computed raw-mirror digest"))?,
         blob_blake3: digest.clone(),
         blob_size_bytes: bytes.len() as u64,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
     };
     if seen.insert(digest.clone()) && !content_addressed_blob_is_verified(root, &reference)? {
         let path = staging.write(budget, "blob", bytes)?;
@@ -441,31 +444,191 @@ fn stage_blob(
     Ok(reference)
 }
 
+struct ReusableSourceChunk {
+    reference: RawMirrorChunkRef,
+    fingerprint: RawMirrorStoredBlobFingerprint,
+}
+
+/// Previous source bytes are never trusted here. The caller still reads and
+/// hashes every byte of the new source. Only an unchanged, previously verified
+/// stored chunk may avoid another read or compression pass (GH #557).
+fn reusable_source_chunks(
+    root: &Path,
+    key: &RawMirrorBlobCacheKey,
+) -> Option<HashMap<String, ReusableSourceChunk>> {
+    if !raw_mirror_blob_cache_key_is_strong(key) {
+        return None;
+    }
+    let source_key = raw_mirror_blob_source_key(key);
+    let cached = BLOB_CAPTURE_CACHE
+        .get()
+        .and_then(|cache| cache.lock().ok()?.get(&source_key).cloned())
+        .or_else(|| read_persisted_raw_mirror_blob_cache_for_source(root, key))?;
+    if raw_mirror_blob_source_key(&cached.cache_key) != source_key
+        || !raw_mirror_blob_cache_key_is_strong(&cached.cache_key)
+    {
+        return None;
+    }
+    validate_raw_mirror_blob_record(&cached.record).ok()?;
+    let storage = cached.record.content_storage.as_ref()?;
+    // The advisory cache checksum alone cannot establish the mapping from
+    // compressed bytes to decoded content. Bind that mapping to a real,
+    // content-addressed descriptor before trusting any stored chunk witness.
+    let descriptor = RawMirrorChunkRef {
+        blob_relative_path: raw_mirror_blob_relative_path(&cached.record.blob_blake3)?,
+        blob_blake3: cached.record.blob_blake3.clone(),
+        blob_size_bytes: cached.record.blob_size_bytes,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
+    };
+    let bytes =
+        read_bounded_raw_mirror_blob(root, &descriptor, RAW_MIRROR_MANIFEST_MAX_BYTES).ok()?;
+    let observed: RawMirrorContentStorage = serde_json::from_slice(&bytes).ok()?;
+    if &observed != storage {
+        return None;
+    }
+    let fingerprints: HashMap<_, _> = cached
+        .stored_blob_fingerprints
+        .into_iter()
+        .map(|fingerprint| (fingerprint.blob_relative_path.clone(), fingerprint))
+        .collect();
+    let mut chunks = HashMap::new();
+    for mut reference in observed.chunks {
+        let Some(fingerprint) = fingerprints.get(&reference.blob_relative_path) else {
+            continue;
+        };
+        let digest = raw_mirror_chunk_content_hash(&reference).to_owned();
+        let size = raw_mirror_chunk_content_size(&reference);
+        // A v1 plain chunk remains readable inside a new v2 descriptor, with
+        // its content identity made explicit and its stored bytes unchanged.
+        reference.encoding.get_or_insert_with(|| "none".to_string());
+        reference.content_blake3 = Some(digest.clone());
+        reference.content_size_bytes = Some(size);
+        chunks.entry(digest).or_insert_with(|| ReusableSourceChunk {
+            reference,
+            fingerprint: fingerprint.clone(),
+        });
+    }
+    Some(chunks)
+}
+
+fn stage_source_chunk(
+    root: &Path,
+    staging: &mut Staging,
+    budget: &mut Budget<'_>,
+    bytes: &[u8],
+    reusable: &HashMap<String, ReusableSourceChunk>,
+    seen: &mut HashSet<String>,
+    files: &mut Vec<CopyToTempResult>,
+) -> Result<RawMirrorChunkRef> {
+    let content_blake3 = blake3::hash(bytes).to_hex().to_string();
+    if let Some(previous) = reusable.get(&content_blake3)
+        && raw_mirror_chunk_content_size(&previous.reference) == bytes.len() as u64
+    {
+        let verified = if raw_mirror_stored_blob_fingerprint(root, &previous.reference)
+            .is_some_and(|current| current == previous.fingerprint)
+        {
+            true
+        } else if content_addressed_blob_is_verified(root, &previous.reference)? {
+            // Changed metadata requires both stored and decoded verification;
+            // missing chunks fall through to capture from the current source.
+            stream_verified_raw_mirror_chunk(root, &previous.reference, |_| Ok(()))?;
+            true
+        } else {
+            false
+        };
+        if verified {
+            seen.insert(previous.reference.blob_blake3.clone());
+            return Ok(previous.reference.clone());
+        }
+    }
+    let plain = RawMirrorChunkRef {
+        blob_relative_path: raw_mirror_blob_relative_path(&content_blake3)
+            .ok_or_else(|| anyhow!("invalid computed raw-mirror content digest"))?,
+        blob_blake3: content_blake3.clone(),
+        blob_size_bytes: bytes.len() as u64,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
+    };
+    // A codec upgrade must not rewrite a previously preserved prefix just
+    // because its source grew. Reuse verified legacy plain bytes before
+    // considering compression, including identical chunks staged in this run.
+    let (mut reference, encoding) =
+        if seen.contains(&content_blake3) || content_addressed_blob_is_verified(root, &plain)? {
+            seen.insert(content_blake3.clone());
+            (plain, "none")
+        } else {
+            let compressed = crate::raw_mirror::codec::compress_chunk(bytes)?;
+            if compressed.len() < bytes.len() {
+                (
+                    stage_blob(root, staging, budget, &compressed, seen, files)?,
+                    "zstd",
+                )
+            } else {
+                (
+                    stage_blob(root, staging, budget, bytes, seen, files)?,
+                    "none",
+                )
+            }
+        };
+    reference.encoding = Some(encoding.to_string());
+    reference.content_blake3 = Some(content_blake3);
+    reference.content_size_bytes = Some(bytes.len() as u64);
+    Ok(reference)
+}
+
+/// The ordinary snapshot keeps its strict metadata checks. A proven prefix
+/// instead carries the original byte/object receipt for a fixed historical
+/// range; later bytes are outside this raw capture.
+struct CaptureSource<'a> {
+    metadata: &'a fs::Metadata,
+    prefix: Option<&'a crate::connectors::codex::StablePrefixReceipt>,
+}
+
 fn prepare_bounded(
     root: &Path,
     input: &RawMirrorCaptureInput<'_>,
-    metadata: &fs::Metadata,
+    source: CaptureSource<'_>,
     threshold: u64,
     chunk_size: usize,
     staging: &mut Staging,
     budget: &mut Budget<'_>,
 ) -> Result<PreparedRawMirrorContent> {
-    let chunked = metadata.len() >= threshold;
-    let count = metadata.len().div_ceil(chunk_size as u64);
-    if chunked && count > RAW_MIRROR_MANIFEST_MAX_BYTES / 256 {
+    anyhow::ensure!(
+        chunk_size > 0 && chunk_size <= crate::raw_mirror::codec::MAX_DECODED_CHUNK_BYTES,
+        "raw-mirror chunk size exceeds the bounded codec policy"
+    );
+    let CaptureSource { metadata, prefix } = source;
+    let source_bytes = prefix.map_or(metadata.len(), |receipt| receipt.committed_bytes);
+    let chunked = source_bytes >= threshold;
+    let count = source_bytes.div_ceil(chunk_size as u64);
+    if chunked && count > RAW_MIRROR_MANIFEST_MAX_BYTES / 512 {
         anyhow::bail!("raw-mirror source needs too many chunks for a bounded manifest");
     }
+    let reusable = if chunked && prefix.is_none() {
+        let key = raw_mirror_blob_cache_key(input, metadata, threshold, chunk_size);
+        reusable_source_chunks(root, &key).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     let mut source = open_stable_source_file(input.source_path, metadata)?;
-    // Never chase a concurrently appending writer to EOF. Truncation, append,
-    // in-place rewrites and replacement still fail the existing stability test.
-    let mut snapshot = (&mut source).take(metadata.len());
+    if let Some(receipt) = prefix {
+        receipt.validate_opened_source(&source)?;
+        source.rewind()?;
+    }
+    // Never chase a writer to a later EOF. Ordinary captures retain the
+    // unchanged whole-snapshot checks below. Prefixes are fixed at the
+    // admitted byte boundary and must match its independently recorded hash.
+    let mut snapshot = (&mut source).take(source_bytes);
     let buffer_size = if chunked {
         chunk_size
     } else {
-        usize::try_from(metadata.len()).context("raw-mirror source does not fit memory")?
+        usize::try_from(source_bytes).context("raw-mirror source does not fit memory")?
     };
     let mut buffer = vec![0_u8; buffer_size];
-    let mut remaining = metadata.len();
+    let mut remaining = source_bytes;
     let mut hasher = blake3::Hasher::new();
     let mut seen = HashSet::new();
     let mut files = Vec::new();
@@ -476,33 +639,54 @@ fn prepare_bounded(
             snapshot.read_exact(&mut buffer[..length])
         })?;
         hasher.update(&buffer[..length]);
-        chunks.push(stage_blob(
-            root,
-            staging,
-            budget,
-            &buffer[..length],
-            &mut seen,
-            &mut files,
-        )?);
+        chunks.push(if chunked {
+            stage_source_chunk(
+                root,
+                staging,
+                budget,
+                &buffer[..length],
+                &reusable,
+                &mut seen,
+                &mut files,
+            )?
+        } else {
+            stage_blob(
+                root,
+                staging,
+                budget,
+                &buffer[..length],
+                &mut seen,
+                &mut files,
+            )?
+        });
         remaining -= length as u64;
         if remaining == 0 {
             break;
         }
     }
-    if source_file_changed_during_capture(
+    let content_hash = hasher.finalize().to_hex().to_string();
+    if let Some(receipt) = prefix {
+        anyhow::ensure!(
+            content_hash == receipt.blake3,
+            "prefix capture bytes do not match the parsed source receipt"
+        );
+        // Verify the held object as well as its current name. A replacement,
+        // in-place rewrite, truncation or new advisory lock cannot authorize
+        // publication merely because a bounded read already finished.
+        receipt.validate_opened_source(&source)?;
+    } else if source_file_changed_during_capture(
         metadata,
         &raw_mirror_io("fstat_source", input.source_path, || source.metadata())?,
     ) || source_path_changed_identity_during_capture(input.source_path, metadata)
     {
         anyhow::bail!("raw-mirror source changed during bounded capture; retry a stable snapshot");
     }
-    let content_hash = hasher.finalize().to_hex().to_string();
     let (reference, content_storage) = if chunked {
         let storage = RawMirrorContentStorage {
-            kind: RAW_MIRROR_FIXED_CHUNKS_KIND.to_string(),
+            kind: RAW_MIRROR_FIXED_CHUNKS_V2_KIND.to_string(),
             content_hash_algorithm: RAW_MIRROR_HASH_ALGORITHM.to_string(),
             content_blake3: content_hash.clone(),
-            content_size_bytes: metadata.len(),
+            content_size_bytes: source_bytes,
             chunk_size_bytes: chunk_size as u64,
             chunks,
         };
@@ -522,7 +706,7 @@ fn prepare_bounded(
             blob_blake3: reference.blob_blake3,
             blob_size_bytes: reference.blob_size_bytes,
             source_content_blake3: content_hash,
-            source_size_bytes: metadata.len(),
+            source_size_bytes: source_bytes,
             content_storage,
         },
         files,
@@ -585,7 +769,10 @@ pub(super) fn prepare_for_test(
     prepare_bounded(
         root,
         &input,
-        metadata,
+        CaptureSource {
+            metadata,
+            prefix: None,
+        },
         threshold,
         chunk_size,
         &mut staging,
@@ -650,7 +837,33 @@ pub(crate) fn capture(
     chunk_size: usize,
     policy: RawMirrorRetentionPolicy,
 ) -> Result<RawMirrorCaptureRecord> {
-    if matches!(input.provider, "shelley" | "grok_bot" | "pi_durable") {
+    capture_with_prefix(input, threshold, chunk_size, policy, None)
+}
+
+pub(crate) fn capture_codex_prefix(
+    input: RawMirrorCaptureInput<'_>,
+    receipt: &crate::connectors::codex::StablePrefixReceipt,
+    threshold: u64,
+    chunk_size: usize,
+    policy: RawMirrorRetentionPolicy,
+) -> Result<RawMirrorCaptureRecord> {
+    anyhow::ensure!(
+        input.provider == receipt.provider.slug()
+            && input.source_path == receipt.source_path.as_path(),
+        "prefix capture does not match its admitted provider and source"
+    );
+    receipt.validate_source()?;
+    capture_with_prefix(input, threshold, chunk_size, policy, Some(receipt))
+}
+
+fn capture_with_prefix(
+    input: RawMirrorCaptureInput<'_>,
+    threshold: u64,
+    chunk_size: usize,
+    policy: RawMirrorRetentionPolicy,
+    prefix: Option<&crate::connectors::codex::StablePrefixReceipt>,
+) -> Result<RawMirrorCaptureRecord> {
+    if crate::raw_mirror::is_sensitive_container_provider(input.provider) {
         anyhow::bail!(
             "disabled_sensitive_container: {} source files cannot be raw-mirrored",
             input.provider
@@ -661,6 +874,9 @@ pub(crate) fn capture(
     }
     if chunk_size == 0 {
         anyhow::bail!("raw mirror chunk size must be greater than zero");
+    }
+    if chunk_size > crate::raw_mirror::codec::MAX_DECODED_CHUNK_BYTES {
+        anyhow::bail!("raw mirror chunk size exceeds the bounded codec policy");
     }
     let metadata = raw_mirror_symlink_metadata(input.source_path)
         .with_context(|| format!("stat raw mirror source {}", input.source_path.display()))?;
@@ -676,12 +892,31 @@ pub(crate) fn capture(
             input.source_path.display()
         );
     }
+    if crate::raw_mirror::zcode_source_is_sensitive(input.source_path)? {
+        anyhow::bail!(
+            "disabled_sensitive_container: ZCode database and store files cannot be raw-mirrored"
+        );
+    }
     let root = ensure_raw_mirror_root(input.data_dir)?;
     let _mutation = acquire_raw_mirror_mutation_lock(&root)?;
-    let metadata = raw_mirror_symlink_metadata(input.source_path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    // Ordinary admission is bound to the pre-lock source snapshot. A prefix
+    // instead supplies its original object/content proof below, allowing only
+    // appends outside the admitted bytes while the mutation lock was pending.
+    let current = raw_mirror_symlink_metadata(input.source_path)?;
+    if current.file_type().is_symlink()
+        || !current.is_file()
+        || (prefix.is_none() && source_file_changed_during_capture(&metadata, &current))
+    {
         anyhow::bail!("raw mirror source changed identity while waiting for capture");
     }
+    // The original name owns privacy, provenance and manifest identity.
+    // Recheck prefix evidence after waiting for the mutation lock. Its reader
+    // binds to this current object while the ordinary path keeps the original
+    // pre-lock snapshot. No unbudgeted full-size temporary view is created.
+    if let Some(receipt) = prefix {
+        receipt.validate_source()?;
+    }
+    let reader_metadata = if prefix.is_some() { &current } else { &metadata };
     // Validate coordination even on a cache hit, but do not rewrite it until
     // this capture actually needs to publish something. Repeated watch scans
     // of unchanged sources must not create staging trees or mutation events.
@@ -693,7 +928,13 @@ pub(crate) fn capture(
         inventoried: false,
     };
     let key = raw_mirror_blob_cache_key(&input, &metadata, threshold, chunk_size);
-    let cached = cached_record(&root, &key);
+    // Publishing B bytes while the source has grown to N must not associate
+    // the B-byte blob with N's full-file fingerprint, even on a later process.
+    let cached = if prefix.is_none() {
+        cached_record(&root, &key)
+    } else {
+        None
+    };
     let was_cached = cached.is_some();
     let mut staging = Staging::new(&root);
     let prepared = match cached {
@@ -704,7 +945,10 @@ pub(crate) fn capture(
         None => prepare_bounded(
             &root,
             &input,
-            &metadata,
+            CaptureSource {
+                metadata: reader_metadata,
+                prefix,
+            },
             threshold,
             chunk_size,
             &mut staging,
@@ -712,6 +956,16 @@ pub(crate) fn capture(
         )?,
     };
     let record = prepared.record;
+    if let Some(receipt) = prefix {
+        anyhow::ensure!(
+            record.source_size_bytes == receipt.committed_bytes
+                && record.source_content_blake3 == receipt.blake3,
+            "prefix capture bytes do not match the parsed source receipt"
+        );
+        // No content-addressed blob or manifest is visible yet. Reject a
+        // replacement or in-place edit before the publication reservation.
+        receipt.validate_source()?;
+    }
     let path_hash = raw_mirror_original_path_blake3(&input.source_path.display().to_string());
     let id = raw_mirror_manifest_id(
         input.provider,
@@ -745,7 +999,16 @@ pub(crate) fn capture(
         source_size_bytes: record.source_size_bytes,
         content_storage: record.content_storage.clone(),
         compression: RawMirrorCompressionEnvelope {
-            state: "none".to_string(),
+            state: if record
+                .content_storage
+                .as_ref()
+                .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND)
+            {
+                "per_chunk"
+            } else {
+                "none"
+            }
+            .to_string(),
             algorithm: None,
             uncompressed_size_bytes: Some(record.source_size_bytes),
         },
@@ -816,7 +1079,7 @@ pub(crate) fn capture(
     } else {
         publish_manifest_bytes_create_new(&root, &path, &bytes, &record.blob_blake3)?;
     }
-    if !was_cached {
+    if !was_cached && prefix.is_none() {
         // Cache admission is optional; successfully preserving the source must
         // not be reported as a failed capture merely because its cache cannot fit.
         if let Err(error) = save_cache(&root, key, record.clone(), &mut staging, &mut budget) {
@@ -851,6 +1114,11 @@ mod tests {
     include!("policy_tests.rs");
 }
 
+#[cfg(test)]
+mod compression_tests {
+    include!("capture_compression_tests.rs");
+}
+
 pub(crate) fn capture_default(
     input: RawMirrorCaptureInput<'_>,
     policy: RawMirrorRetentionPolicy,
@@ -866,7 +1134,7 @@ pub(crate) fn capture_default(
 mod retention {
     include!("retention.rs");
 }
+pub(crate) use retention::maintain_while_index_owned;
 pub use retention::{
     RawMirrorAutomaticRetention, RawMirrorMaintenanceReport, maintain_before_index,
 };
-pub(crate) use retention::maintain_while_index_owned;

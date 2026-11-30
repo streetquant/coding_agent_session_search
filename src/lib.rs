@@ -1314,8 +1314,17 @@ pub enum Commands {
         #[arg(long, visible_alias = "robot")]
         json: bool,
     },
-    /// List recent sessions, with optional workspace/current-session filtering
+    /// List recent sessions or resolve exact session IDs and harness URIs
     Sessions {
+        /// Resolve an external session ID or URI (repeatable; matches metadata, not message text)
+        #[arg(long = "id", visible_alias = "session-id", value_name = "ID_OR_URI")]
+        ids: Vec<String>,
+        /// Filter to this agent/provider (repeatable)
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Exact source_id from search output (e.g. 'local', 'work-laptop')
+        #[arg(long, alias = "source-id")]
+        source: Option<String>,
         /// Filter to sessions for this workspace/project directory
         #[arg(long, value_hint = ValueHint::DirPath)]
         workspace: Option<PathBuf>,
@@ -1334,7 +1343,7 @@ pub enum Commands {
         /// Require the exact literal stored workspace; no path normalization or ancestor matching
         #[arg(long, requires_all = ["exact_source_id", "exact_agent", "exact_external_id"])]
         exact_workspace: Option<String>,
-        /// Maximum sessions to return (defaults: 10, or 1 with --current)
+        /// Maximum sessions to return (defaults: all ID matches, otherwise 10, or 1 with --current)
         #[arg(long)]
         limit: Option<usize>,
         /// Only sessions active since this ISO date (YYYY-MM-DD or
@@ -1446,9 +1455,11 @@ pub enum Commands {
         /// Include tool use details in export
         #[arg(long)]
         include_tools: bool,
-        /// Include skill content in export (default: stripped for privacy)
-        #[arg(long)]
-        include_skills: bool,
+        /// Export only user prompts and assistant prose, preserving the full archive.
+        #[arg(long, conflicts_with_all = ["include_tools", "include_skills", "include_system_reminders"])]
+        messages_only: bool,
+        #[command(flatten)]
+        injections: crate::export::ExportInjections,
         /// Include credentials from the source text (sensitive output).
         /// By default exports redact recognized secrets, regardless of index settings.
         #[arg(long)]
@@ -1492,6 +1503,10 @@ pub enum Commands {
         )]
         include_tools: bool,
 
+        /// Export only user prompts and assistant prose, preserving the full archive.
+        #[arg(long, conflicts_with_all = ["include_tools", "include_skills", "include_system_reminders"])]
+        messages_only: bool,
+
         /// Show message timestamps; `--show-timestamps=false` hides them
         /// (default: true)
         #[arg(
@@ -1508,11 +1523,8 @@ pub enum Commands {
         #[arg(long)]
         no_cdns: bool,
 
-        /// Include skill content in export (default: stripped for privacy).
-        /// Skills injected by Claude Code/Codex contain proprietary SKILL.md
-        /// content that should not appear in shared/published exports.
-        #[arg(long)]
-        include_skills: bool,
+        #[command(flatten)]
+        injections: crate::export::ExportInjections,
 
         /// Include credentials from the source text (sensitive output, even when encrypted).
         /// By default exports redact recognized secrets, regardless of index settings.
@@ -1744,7 +1756,7 @@ pub enum Commands {
         group(clap::ArgGroup::new("exclusion_action")
             .multiple(false)
             .args(["list", "reinclude"])),
-        after_long_help = "Repeat --source-path for a batch of exact stored paths; glob metacharacters and whitespace are literal. Repeat --source-glob for a union of patterns. The union of all source paths and globs is intersected with workspace and age, then deleted in one transaction with one derived rebuild. Duplicates and overlaps select each conversation once. A zero-match apply skips rebuilding unless an interrupted forget still needs repair.\n\nGlobs match stored paths case-sensitively; * also matches /. A source path can be a logical database/session handle. Missing workspaces do not match --workspace-glob. Age uses the latest message timestamp, strictly before the reported cutoff; sessions with no messages or any missing message timestamp are kept.\n\nShared stores use durable per-session tombstones scoped by source provenance, agent, source path and external session ID. Edits, appends, sibling changes, --full and changes to CASS_EXCLUDE_WORKSPACES do not restore that identity. Inspect exclusions with --list, then preview an explicit release with --reinclude and --source-path, --source-glob, --source-id, --agent and/or --external-id. These management modes accept only one source path or glob. Add --apply to release the reviewed exclusions, then run cass index. Current workspace/path policies still apply.\n\nHistorical exclusions have no recorded workspace or message-age metadata, so --workspace-glob and --older-than cannot select --list or --reinclude records. Exact identity selectors never silently release a path-wide source exclusion; preview a source-only release if such an overlap is reported.\n\nOrdinary single-session files retain size/mtime tombstones: unchanged files stay forgotten, and a changed stamp makes the file eligible for indexing again. Source files and existing raw-mirror captures are kept. All deletion and re-inclusion is explicit; there is no automatic age pruning."
+        after_long_help = "Repeat --source-path for a batch of exact stored paths; glob metacharacters and whitespace are literal. Repeat --source-glob for a union of patterns. The union of all source paths and globs is intersected with workspace and age, validated in full, then deleted in bounded transactions with one derived rebuild. Duplicates and overlaps select each conversation once. Each transaction holds at most 256 conversations and targets 8 MiB of canonical payload; one oversized conversation remains atomic. Earlier batches survive interruption: retry the same selectors with --apply. A zero-match apply skips rebuilding unless an interrupted forget still needs repair.\n\nThe optional fallback FTS shadow respects CASS_FTS_SHADOW_MAX_MESSAGES; oversized shadows are retired before any canonical write and stay retired during repair. Lexical rebuilding defaults to the bounded profile. Progress phases go to stderr; JSON reports fallback_fts and rebuild_profile.\n\nGlobs match stored paths case-sensitively; * also matches /. A source path can be a logical database/session handle. Missing workspaces do not match --workspace-glob. Age uses the latest message timestamp, strictly before the reported cutoff; sessions with no messages or any missing message timestamp are kept.\n\nShared stores use durable per-session tombstones scoped by source provenance, agent, source path and external session ID. Edits, appends, sibling changes, --full and changes to CASS_EXCLUDE_WORKSPACES do not restore that identity. Inspect exclusions with --list, then preview an explicit release with --reinclude and --source-path, --source-glob, --source-id, --agent and/or --external-id. These management modes accept only one source path or glob. Add --apply to release the reviewed exclusions, then run cass index. Current workspace/path policies still apply.\n\nHistorical exclusions have no recorded workspace or message-age metadata, so --workspace-glob and --older-than cannot select --list or --reinclude records. Exact identity selectors never silently release a path-wide source exclusion; preview a source-only release if such an overlap is reported.\n\nOrdinary single-session files retain size/mtime tombstones: unchanged files stay forgotten, and a changed stamp makes the file eligible for indexing again. Source files and existing raw-mirror captures are kept. All deletion and re-inclusion is explicit; there is no automatic age pruning."
     )]
     Forget {
         /// Glob over conversation `source_path`; repeat to select a union.
@@ -2500,6 +2512,9 @@ pub enum SourcesCommand {
         /// Don't re-index after sync
         #[arg(long)]
         no_index: bool,
+        /// Override the data directory for mirrors, search assets, and locks
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<PathBuf>,
         /// Show detailed transfer information
         #[arg(long, short)]
         verbose: bool,
@@ -2532,6 +2547,9 @@ pub enum SourcesCommand {
         /// an incremental ingest pass
         #[arg(long)]
         full: bool,
+        /// Override the data directory containing the existing mirrors
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<PathBuf>,
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
@@ -2653,6 +2671,9 @@ pub enum SourcesCommand {
         /// Skip syncing data after setup completes
         #[arg(long)]
         skip_sync: bool,
+        /// Override the local data directory used by the final sync and index
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<PathBuf>,
         /// SSH connection timeout in seconds
         #[arg(long, default_value = "10")]
         timeout: u64,
@@ -4431,6 +4452,21 @@ fn assignment_option_for_command(command: &str, key: &str) -> Option<AssignmentO
             _ => None,
         },
         "sessions" => match key {
+            "id" | "session-id" | "session_id" => Some(AssignmentOption {
+                flag: "--id",
+                aliases: &["--id", "--session-id"],
+                repeatable: true,
+            }),
+            "agent" => Some(AssignmentOption {
+                flag: "--agent",
+                aliases: &["--agent"],
+                repeatable: true,
+            }),
+            "source" | "source-id" | "source_id" => Some(AssignmentOption {
+                flag: "--source",
+                aliases: &["--source", "--source-id"],
+                repeatable: false,
+            }),
             "workspace" => Some(AssignmentOption {
                 flag: "--workspace",
                 aliases: &["--workspace"],
@@ -5512,6 +5548,9 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
     let mut rest: Vec<String> = Vec::new();
     let mut sub_seen = false;
     let mut corrections: Vec<String> = Vec::new();
+    // `--verbose`/`-v` written after a subcommand that declares its own detail
+    // flag. Re-attached after the positional rewrites below (GH #546).
+    let mut command_local_verbose: Option<String> = None;
 
     // Known long flags (without --) for single-dash and case normalization
     const KNOWN_LONG_FLAGS: &[&str] = &[
@@ -5597,6 +5636,8 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         "conversation-id",
         "file",
         "session",
+        "id",
+        "session-id",
         "line",
         "context",
         "output",
@@ -5887,6 +5928,20 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
                 i += 1;
                 continue;
             }
+        }
+
+        // `--verbose`/`-v` after a subcommand with its own `verbose` field
+        // (diag, doctor, pages, sources list|sync|setup) asks for that
+        // command's detail output. Hoisting it bound it to the global
+        // log-level flag instead, so those fields could never be set (GH #546).
+        // Before the subcommand it stays the global flag.
+        if sub_seen
+            && matches!(normalized_arg.as_str(), "--verbose" | "-v")
+            && post_subcommand_verbose_is_command_local(&rest, &args[i + 1..])
+        {
+            command_local_verbose.get_or_insert(normalized_arg);
+            i += 1;
+            continue;
         }
 
         // Handle global flags
@@ -6236,6 +6291,15 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         corrections
             .push("Top-level --json/--robot → 'triage --json' (read-only agent preflight)".into());
     }
+    // Re-attach a command-local detail flag after the verb rewrites above
+    // (`doctor -v check` → `doctor --check -v`), ahead of any `--` separator.
+    if let Some(flag) = command_local_verbose {
+        let at = rest
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(rest.len());
+        rest.insert(at, flag);
+    }
     normalized.push(prog.clone());
     normalized.extend(globals);
     normalized.extend(rest);
@@ -6254,6 +6318,31 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         ))
     };
     (normalized, note)
+}
+
+/// Whether a `--verbose`/`-v` seen after the subcommand belongs to a command
+/// that declares its own `verbose` field rather than to the global log flag.
+///
+/// `seen` holds the tokens already routed after the subcommand name (aliases
+/// already canonicalized); `remaining` is the raw argv after the flag. Only the
+/// innermost command decides: `pages key …` has no detail flag, and the
+/// `sources` group declares one only on `list`, `sync` and `setup`.
+fn post_subcommand_verbose_is_command_local(seen: &[String], remaining: &[&String]) -> bool {
+    let Some(command_at) = seen.iter().position(|arg| !arg.starts_with('-')) else {
+        return false;
+    };
+    let after_command = &seen[command_at + 1..];
+    match seen[command_at].to_ascii_lowercase().as_str() {
+        "diag" | "doctor" => true,
+        "pages" => !after_command
+            .iter()
+            .chain(remaining.iter().copied())
+            .any(|arg| arg.eq_ignore_ascii_case("key")),
+        "sources" => after_command.first().is_some_and(|sub| {
+            matches!(sub.to_ascii_lowercase().as_str(), "list" | "sync" | "setup")
+        }),
+        _ => false,
+    }
 }
 
 /// Build a helpful error message when a command group (e.g. `analytics`, `sources`,
@@ -7254,6 +7343,138 @@ mod canonical_top_level_command_tests {
             !normalized.iter().any(|arg| arg == "search"),
             "forget must not be folded into an implicit search query (GH #367): {normalized:?}"
         );
+    }
+
+    /// GH #546: `--verbose`/`-v` after a subcommand that declares its own
+    /// detail flag must set that flag. It used to be hoisted to the global
+    /// log-level flag, so `cass doctor check --json --verbose` (the command
+    /// doctor itself prints for full details) stayed capped at 64 records.
+    /// Before the subcommand, or after one without a local flag, it stays
+    /// global.
+    #[test]
+    fn post_subcommand_verbose_reaches_command_local_detail_flags() {
+        let parse = |args: &[&str]| {
+            let (normalized, _) = normalize_args(args.iter().map(ToString::to_string).collect());
+            Cli::try_parse_from(normalized.clone())
+                .unwrap_or_else(|err| panic!("parse {normalized:?}: {err}"))
+        };
+        for flag in ["--verbose", "-v"] {
+            for args in [
+                vec!["cass", "doctor", "check", "--json", flag],
+                vec!["cass", "doctor", flag, "check", "--json"],
+                vec![
+                    "cass",
+                    "doctor",
+                    "--check",
+                    "--json",
+                    flag,
+                    "--data-dir",
+                    "/x",
+                ],
+            ] {
+                let cli = parse(&args);
+                assert!(!cli.verbose, "{args:?} must not set the global flag");
+                assert!(
+                    matches!(
+                        cli.command,
+                        Some(Commands::Doctor {
+                            check: true,
+                            verbose: true,
+                            ..
+                        })
+                    ),
+                    "{args:?} must set doctor's own verbose flag: {:?}",
+                    cli.command
+                );
+            }
+            let cli = parse(&["cass", "doctor", "repair", "--dry-run", "--json", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Doctor {
+                    repair: true,
+                    dry_run: true,
+                    verbose: true,
+                    ..
+                })
+            ));
+            for args in [
+                vec!["cass", "diag", "--json", flag],
+                vec!["cass", "check", flag],
+            ] {
+                let cli = parse(&args);
+                assert!(!cli.verbose, "{args:?}");
+                assert!(
+                    matches!(cli.command, Some(Commands::Diag { verbose: true, .. })),
+                    "{args:?}: {:?}",
+                    cli.command
+                );
+            }
+            let cli = parse(&["cass", "pages", "--verify", "/x", "--json", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Pages {
+                    subcommand: None,
+                    verbose: true,
+                    ..
+                })
+            ));
+            let cli = parse(&["cass", "sources", "list", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sources(SourcesCommand::List {
+                    verbose: true,
+                    ..
+                }))
+            ));
+            let cli = parse(&["cass", "sources", "sync", "--source", "laptop", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sources(SourcesCommand::Sync {
+                    verbose: true,
+                    ..
+                }))
+            ));
+            let cli = parse(&["cass", "sources", "setup", "--hosts", "a,b", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sources(SourcesCommand::Setup {
+                    verbose: true,
+                    ..
+                }))
+            ));
+
+            // Global placements and commands without a local flag keep the
+            // global log-level meaning.
+            let cli = parse(&["cass", flag, "doctor", "check", "--json"]);
+            assert!(cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Doctor {
+                    check: true,
+                    verbose: false,
+                    ..
+                })
+            ));
+            let cli = parse(&["cass", "search", "needle", "--robot", flag]);
+            assert!(cli.verbose);
+            assert!(matches!(cli.command, Some(Commands::Search { .. })));
+            let cli = parse(&["cass", "pages", "key", "list", "--archive", "/x", flag]);
+            assert!(cli.verbose, "pages key has no local detail flag");
+            let cli = parse(&["cass", "sources", "doctor", flag]);
+            assert!(cli.verbose, "sources doctor has no local detail flag");
+        }
+
+        // A repeated flag is one request, not a clap duplicate-argument error.
+        let cli = parse(&["cass", "doctor", "check", "--json", "-v", "--verbose"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Doctor { verbose: true, .. })
+        ));
     }
 }
 
@@ -8654,14 +8875,19 @@ async fn execute_cli(
                     }
                     // Handle --verify first
                     if let Some(verify_path) = verify {
-                        let result = crate::pages::verify::verify_bundle(&verify_path, verbose)
-                            .map_err(|e| CliError {
-                                code: 9,
-                                kind: CliErrorKind::Pages.kind_str(),
-                                message: format!("Verification failed: {e}"),
-                                hint: None,
-                                retryable: false,
-                            })?;
+                        // Progress lines go to stdout; structured output carries
+                        // every check result already and must stay one document.
+                        let result = crate::pages::verify::verify_bundle(
+                            &verify_path,
+                            verbose && structured_format.is_none(),
+                        )
+                        .map_err(|e| CliError {
+                            code: 9,
+                            kind: CliErrorKind::Pages.kind_str(),
+                            message: format!("Verification failed: {e}"),
+                            hint: None,
+                            retryable: false,
+                        })?;
 
                         if let Some(fmt) = structured_format {
                             output_structured_value(
@@ -9480,6 +9706,9 @@ async fn execute_cli(
                     )?;
                 }
                 Commands::Sessions {
+                    ids,
+                    agents,
+                    source,
                     workspace,
                     current,
                     exact_source_id,
@@ -9503,6 +9732,9 @@ async fn execute_cli(
                                 exact_workspace,
                             )?,
                         },
+                        &ids,
+                        &agents,
+                        source.as_deref(),
                         limit,
                         since.as_deref(),
                         &data_dir,
@@ -9536,7 +9768,8 @@ async fn execute_cli(
                     output,
                     clipboard,
                     include_tools,
-                    include_skills,
+                    messages_only,
+                    injections,
                     include_secrets,
                 } => {
                     run_export(
@@ -9547,8 +9780,9 @@ async fn execute_cli(
                         output.as_deref(),
                         clipboard,
                         include_tools,
-                        include_skills,
+                        injections,
                         include_secrets,
+                        messages_only,
                     )?;
                 }
                 Commands::ExportHtml {
@@ -9559,9 +9793,10 @@ async fn execute_cli(
                     encrypt,
                     password_stdin,
                     include_tools,
+                    messages_only,
                     show_timestamps,
                     no_cdns,
-                    include_skills,
+                    injections,
                     include_secrets,
                     theme,
                     dry_run,
@@ -9581,13 +9816,14 @@ async fn execute_cli(
                         include_tools,
                         show_timestamps,
                         !no_cdns,
-                        include_skills,
+                        injections,
                         include_secrets,
                         &theme,
                         dry_run,
                         explain,
                         open,
                         structured_format,
+                        messages_only,
                     )?;
                 }
                 Commands::Expand {
@@ -10440,6 +10676,13 @@ impl ForgetCommandOptions {
     }
 }
 
+/// Long maintenance phases must be visible even when tracing is disabled.
+/// Keep diagnostics on stderr so robot stdout remains a single JSON report.
+fn forget_phase(phase: &str) {
+    tracing::info!(target: "cass::forget", phase, "forget maintenance phase");
+    eprintln!("forget: {phase}");
+}
+
 /// Prune an explicitly selected subset of archived conversations. Preview
 /// opens strictly read-only; apply holds maintenance ownership through both
 /// canonical deletion and publication of the replacement search generation.
@@ -10526,6 +10769,19 @@ fn run_forget_command(
         });
     }
 
+    // Invalidate sync completion before canonical deletion or exclusion
+    // release. Hold this lease through mutation so a finishing sync cannot
+    // acknowledge history that forget has just removed. The lock order is
+    // always sync journal -> index/maintenance, matching sources sync.
+    let mut sync_index_guard = if apply {
+        Some(
+            crate::sources::sync::SyncIndexJournal::acquire(&data_dir)
+                .map_err(sources_sync_journal_error)?,
+        )
+    } else {
+        None
+    };
+
     // An active-owner probe alone races a new index/daemon job. Acquire the
     // same data-directory and archive writer leases as indexing, and keep
     // them until all derived assets have stopped serving the deleted rows.
@@ -10553,7 +10809,76 @@ fn run_forget_command(
             })
         })
         .transpose()?;
-    let storage = if apply {
+    if let Some(journal) = sync_index_guard.as_mut() {
+        journal
+            .invalidate_all_completed()
+            .map_err(sources_sync_journal_error)?;
+    }
+    // GH #565: a writable open can hydrate the entire optional FTS5 shadow
+    // before the first canonical deletion. Inspect without canonical writes
+    // first, permitting only locked WAL-index recovery after a typed
+    // BusyRecovery refusal. An interrupted forget must reach its pending
+    // repair even when every selected conversation was already deleted.
+    // Then use the indexer's deferred-FTS retirement preflight under the
+    // maintenance lease. A healthy no-op leaves derived assets alone.
+    let mut no_op_report = None;
+    if apply && !exclusion_action {
+        let inspection =
+            FrankenStorage::open_applied_forget_inspection(&db_path).map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to inspect canonical database: {error:#}"),
+                hint: None,
+                retryable: crate::storage::sqlite::retryable_franken_anyhow(&error),
+            })?;
+        let mut preview = inspection
+            .forget_conversations(
+                filter
+                    .as_ref()
+                    .ok_or_else(|| CliError::usage("missing forget selectors", None))?,
+                true,
+            )
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("forget selection failed: {error:#}"),
+                hint: Some("Preview the same selectors before adding --apply.".to_string()),
+                retryable: false,
+            })?;
+        let pending = inspection
+            .forget_derived_rebuild_pending()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to inspect forget rebuild state: {error}"),
+                hint: Some("Retry the same forget command with --apply.".to_string()),
+                retryable: true,
+            })?;
+        inspection
+            .close_without_checkpoint()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to close forget inspection: {error}"),
+                hint: None,
+                retryable: true,
+            })?;
+        if preview.conversations_matched > 0 || pending {
+            forget_phase("fallback-fts-preflight");
+            crate::indexer::preflight_fts_shadow_before_lexical_readers(&db_path)
+                .map_err(|error| CliError {
+                    code: 5,
+                    kind: "forget",
+                    message: format!("failed to prepare bounded-memory forget: {error:#}"),
+                    hint: Some("No new canonical deletion was applied; retry the same selectors with --apply.".to_string()),
+                    retryable: true,
+                })?;
+        } else {
+            preview.dry_run = false;
+            no_op_report = Some(preview);
+        }
+    }
+    let storage = if apply && no_op_report.is_none() {
         FrankenStorage::open(&db_path)
     } else {
         FrankenStorage::open_strict_readonly(&db_path)
@@ -10572,18 +10897,26 @@ fn run_forget_command(
 
     let filter = filter.ok_or_else(|| CliError::usage("missing forget selectors", None))?;
 
-    let report = storage
-        .forget_conversations(&filter, !apply)
-        .map_err(|e| CliError {
-            code: 5,
-            kind: "forget",
-            message: format!("forget failed: {e}"),
-            hint: Some(
-                "Preview the same selectors with `cass forget ... --json` before adding --apply."
-                    .to_string(),
-            ),
-            retryable: false,
-        })?;
+    let report = if let Some(report) = no_op_report {
+        report
+    } else {
+        if apply {
+            forget_phase("canonical-delete");
+        }
+        storage
+            .forget_conversations(&filter, !apply)
+            .map_err(|e| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("forget failed: {e:#}"),
+                hint: Some(if apply {
+                    "Earlier deletion batches may have committed. Retry the same selectors with --apply to finish deletion and rebuild derived data.".to_string()
+                } else {
+                    "Review the selectors before adding --apply.".to_string()
+                }),
+                retryable: apply,
+            })?
+    };
 
     // A previous attempt may have committed deletion before rebuilding failed.
     // Its durable marker must also trigger repair when this retry matches no
@@ -10605,8 +10938,28 @@ fn run_forget_command(
     // until the lexical generation is rebuilt a plain search kept returning
     // the forgotten text (2l1b0.50). Failures are typed errors: a warning
     // with exit 0 would report success while the text stays searchable.
+    let mut fallback_fts = None;
+    let mut rebuild_profile = None;
     let remaining_conversations = if apply && (report.conversations_deleted > 0 || rebuild_pending)
     {
+        // Older releases persisted only the SQL repair marker. A zero-match
+        // retry must install reader admission before rebuilding rollups in
+        // bounded transactions, just as a fresh deletion does.
+        if !crate::search::privacy::repair_pending(&db_path).map_err(|error| CliError {
+            code: 5,
+            kind: "forget",
+            message: format!("failed to inspect forget reader admission: {error}"),
+            hint: Some("Retry the same forget command with --apply.".to_string()),
+            retryable: true,
+        })? {
+            crate::search::privacy::begin_forget(&db_path).map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to protect readers during forget repair: {error}"),
+                hint: Some("Retry the same forget command with --apply.".to_string()),
+                retryable: true,
+            })?;
+        }
         let derived_error = |kind: CliErrorKind, surface: &str, error: anyhow::Error| {
             CliError {
             code: 5,
@@ -10622,9 +10975,15 @@ fn run_forget_command(
             retryable: true,
         }
         };
-        storage
-            .rebuild_fts()
-            .map_err(|e| derived_error(CliErrorKind::ArchiveFtsRebuild, "the FTS fallback", e))?;
+        forget_phase("fallback-fts");
+        fallback_fts = Some(
+            storage
+                .rebuild_search_fallback_after_forget()
+                .map_err(|e| {
+                    derived_error(CliErrorKind::ArchiveFtsRebuild, "the FTS fallback", e)
+                })?,
+        );
+        forget_phase("analytics");
         storage.rebuild_analytics().map_err(|e| {
             derived_error(
                 CliErrorKind::ArchiveAnalyticsRebuild,
@@ -10632,16 +10991,20 @@ fn run_forget_command(
                 e,
             )
         })?;
+        forget_phase("daily-stats");
         storage
-            .rebuild_daily_stats()
+            .rebuild_daily_stats_after_forget()
             .map_err(|e| derived_error(CliErrorKind::ArchiveDailyStatsRebuild, "daily stats", e))?;
-        storage.rebuild_token_daily_stats().map_err(|e| {
-            derived_error(
-                CliErrorKind::ArchiveTokenDailyStatsRebuild,
-                "token daily stats",
-                e,
-            )
-        })?;
+        forget_phase("token-daily-stats");
+        storage
+            .rebuild_token_daily_stats_after_forget()
+            .map_err(|e| {
+                derived_error(
+                    CliErrorKind::ArchiveTokenDailyStatsRebuild,
+                    "token daily stats",
+                    e,
+                )
+            })?;
         Some(
             storage.total_conversation_count().map_err(|e| {
                 derived_error(CliErrorKind::ArchiveCount, "the conversation count", e)
@@ -10680,6 +11043,12 @@ fn run_forget_command(
     }
 
     if let Some(remaining_conversations) = remaining_conversations {
+        // Forget is maintenance work, including recovery of an interrupted
+        // deletion. Use the existing bounded lexical pipeline by default;
+        // explicit per-knob environment overrides retain their normal meaning.
+        crate::indexer::set_lexical_rebuild_profile(crate::indexer::LexicalRebuildProfile::Bounded);
+        rebuild_profile = Some(crate::indexer::lexical_rebuild_profile_report());
+        forget_phase("lexical-index");
         // The marker stays set across this failure, including a retry whose
         // selector no longer matches any canonical rows.
         let rebuilt = if dotenvy::var("CASS_TEST_FORGET_LEXICAL_REBUILD_FAILURE")
@@ -10755,6 +11124,11 @@ fn run_forget_command(
             obj.insert(
                 "derived_rebuilt".to_string(),
                 serde_json::json!(remaining_conversations.is_some()),
+            );
+            obj.insert("fallback_fts".to_string(), serde_json::json!(fallback_fts));
+            obj.insert(
+                "rebuild_profile".to_string(),
+                serde_json::json!(rebuild_profile),
             );
             obj.insert("older_than".to_string(), serde_json::json!(older_than));
             obj.insert(
@@ -22397,6 +22771,10 @@ struct StateDbSnapshot {
     /// healthy lease. This is source-root debt, not a known session count.
     /// None means the bounded metadata probe could not establish its absence.
     watch_lexical_replay_pending: Option<bool>,
+    /// GH #578: up to 16 decoded pending replay roots, so readiness can name
+    /// a command that clears each. Empty unless replay is pending; debt this
+    /// build cannot decode stays pending without a listed root.
+    watch_lexical_replay_roots: Vec<crate::indexer::WatchLexicalReplayRoot>,
     /// i6upe: result of the bounded real-column integrity probe. `None` when
     /// the probe did not run (watermarks-only health path, unopened DB) or
     /// could not classify (busy/transient error). A probe, not a proof:
@@ -23010,6 +23388,31 @@ fn probe_state_db_strict_worker(
             None
         }
     };
+    if snapshot.watch_lexical_replay_pending == Some(true) {
+        // Same bounded primary-key range. A failure here lists no root, which
+        // keeps the generic advice; it never turns pending debt into success.
+        set_phase("watch_lexical_replay_roots");
+        match conn.query_map_collect(
+            "SELECT value FROM meta WHERE key >= 'watch_lexical_replay_v1:' \
+             AND key < 'watch_lexical_replay_v1;' ORDER BY key LIMIT 16",
+            &[],
+            |row| row.get_typed::<String>(0),
+        ) {
+            Ok(values) => {
+                snapshot.watch_lexical_replay_roots = values
+                    .iter()
+                    .filter_map(|value| crate::indexer::watch_lexical_replay_root(value))
+                    .collect();
+            }
+            Err(error) => {
+                tracing::warn!(
+                    db_path = %db_path.display(),
+                    %error,
+                    "could not list pending watch replay roots"
+                );
+            }
+        }
+    }
 
     // i6upe: real-column corruption probe on the status surface, gated by the
     // physical bundle ceiling (GH #413) — the exact configuration in which
@@ -24247,6 +24650,7 @@ fn state_meta_json_inner(
     });
     let mut last_indexed_at = db_snapshot.last_indexed_at;
     let watch_lexical_replay_pending = db_snapshot.watch_lexical_replay_pending;
+    let watch_lexical_replay_roots = db_snapshot.watch_lexical_replay_roots;
     let db_opened = db_snapshot.opened;
     let db_open_error = db_snapshot.open_error;
     let db_open_retryable = db_snapshot.open_retryable;
@@ -24937,6 +25341,27 @@ fn state_meta_json_inner(
         if let Some(coverage) = &tier.coverage {
             state["semantic"][name]["coverage"] = serde_json::json!(coverage);
         }
+    }
+    // GH #578: name the pending replay roots additively, only while replay is
+    // pending, so existing status/health JSON is byte-identical otherwise.
+    if watch_lexical_replay_pending == Some(true)
+        && let Some(pending) = state.get_mut("pending").and_then(|v| v.as_object_mut())
+    {
+        let roots = watch_lexical_replay_roots
+            .iter()
+            .map(|root| {
+                serde_json::json!({
+                    "connector": root.connector,
+                    "source_id": root.source_id,
+                    "path": root.path.display().to_string(),
+                    "full_index_clears": root.full_index_clears,
+                })
+            })
+            .collect();
+        pending.insert(
+            "lexical_replay_roots".to_string(),
+            serde_json::Value::Array(roots),
+        );
     }
     // zn1xn: emit the "canonical FTS shadow may be half-rebuilt" signal
     // additively — present only when the last full index run left the shadow
@@ -25697,6 +26122,29 @@ fn readiness_command_recommendation(
 
 const SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION: &str =
     "Run 'cass index' to scan sources for new or changed sessions";
+/// GH #578: a plain `cass index` never clears watch replay debt. A full
+/// source scan clears it for an OpenCode database. For other connectors the
+/// debt names the source root, and only a watch run that covers that whole
+/// root, with no source in it still being written, clears it: a watch-once of
+/// one session file or subdirectory leaves it pending.
+const WATCH_REPLAY_PENDING_RECOMMENDED_ACTION: &str = "Run 'cass index --full' to finish the pending watch replay of an OpenCode database. For any other source, run 'cass index --watch-once <dir>' on that source's root directory (for Claude Code, ~/.claude/projects) while no agent is writing to it; a single session file does not clear it. A plain 'cass index' leaves the replay pending.";
+
+/// Advice for a stale index or pending sessions. Pending watch replay needs
+/// its own command, because the generic refresh cannot clear it.
+fn stale_index_recommended_action(state: &serde_json::Value, pending_sessions: u64) -> String {
+    if state
+        .pointer("/pending/lexical_replay")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return WATCH_REPLAY_PENDING_RECOMMENDED_ACTION.to_string();
+    }
+    if pending_sessions > 0 {
+        format!("Run 'cass index' to refresh the index ({pending_sessions} sessions pending)")
+    } else {
+        "Run 'cass index' to refresh the index".to_string()
+    }
+}
 const CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION: &str = "The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing";
 
 fn readiness_recommended_commands(
@@ -25748,11 +26196,6 @@ fn readiness_recommended_commands(
         .and_then(|pending| pending.get("sessions"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let source_scan_overdue = state
-        .get("index")
-        .and_then(|index| index.get("source_scan_overdue"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
 
     // b4uax: legacy Tantivy generation — the only fix is a full rebuild.
     let index_engine_incompatible = state
@@ -25941,6 +26384,94 @@ fn readiness_recommended_commands(
         return commands;
     }
 
+    // GH #578: pending watch replay outlives a plain `cass index`, so an agent
+    // following the generic refresh below would loop. Name the command that
+    // clears each listed root. Debt this build cannot decode lists no root
+    // and keeps the generic advice.
+    let replay_roots: Vec<&serde_json::Value> = if state
+        .pointer("/pending/lexical_replay")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        state
+            .pointer("/pending/lexical_replay_roots")
+            .and_then(serde_json::Value::as_array)
+            .map(|roots| roots.iter().collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !replay_roots.is_empty() {
+        let full_index_clears = |root: &serde_json::Value| {
+            root.get("full_index_clears")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        };
+        if replay_roots.iter().any(|root| full_index_clears(root)) {
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "finish-watch-replay-full",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &["index", "--full", "--json", "--no-progress-events"],
+                    ),
+                    purpose: "Finish the pending watch replay of an OpenCode database with a complete source scan.",
+                    safety: "writes-cass-archive-and-derived-index",
+                    run_when: "Run when pending.lexical_replay_roots lists a root with full_index_clears=true.",
+                    success_signal: "success=true, then pending.lexical_replay_roots no longer lists that database",
+                    parse_fields: &["success", "conversations", "messages", "error"],
+                    retry_after_ms: None,
+                },
+            ));
+        }
+        let mut replayed: BTreeSet<&str> = BTreeSet::new();
+        for root in replay_roots.iter().filter(|root| !full_index_clears(root)) {
+            let Some(path) = root.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if !replayed.insert(path) {
+                continue;
+            }
+            let quoted_path = shell_quote_arg(path);
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "replay-watch-root",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &[
+                            "index",
+                            "--watch-once",
+                            &quoted_path,
+                            "--json",
+                            "--no-progress-events",
+                        ],
+                    ),
+                    purpose: "Replay the pending watch recovery of one source root.",
+                    safety: "writes-cass-archive-and-derived-index",
+                    run_when: "Run while no agent is writing to a session under this root. A watch-once of one session file or subdirectory leaves the root's replay pending.",
+                    success_signal: "success=true, then pending.lexical_replay_roots no longer lists this root",
+                    parse_fields: &["success", "conversations", "messages", "error"],
+                    retry_after_ms: None,
+                },
+            ));
+        }
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "verify-watch-replay",
+                command: cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+                purpose: "Confirm the pending watch replay is cleared.",
+                safety: "read-only",
+                run_when: "Run after the replay commands finish. If an OpenCode database is still listed, run 'cass index --watch-once <database>' while OpenCode is closed.",
+                success_signal: "pending.lexical_replay=false",
+                parse_fields: &["status", "healthy", "pending", "recommended_commands"],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
     // Only project the source-scan advice actually selected by the caller.
     // Quarantine and corruption advice must keep priority even when a scan is old.
     let source_scan_overdue = healthy
@@ -26022,38 +26553,6 @@ fn readiness_recommended_commands(
                 } else {
                     &["status", "healthy", "state.index", "recommended_commands"]
                 },
-                retry_after_ms: None,
-            },
-        ));
-        return commands;
-    }
-
-    if source_scan_overdue {
-        commands.push(readiness_command_recommendation(
-            ReadinessCommandRecommendation {
-                id: "refresh-lexical-index",
-                command: cass_dataset_command(
-                    data_dir,
-                    db_path,
-                    &["index", "--json", "--no-progress-events"],
-                ),
-                purpose: "Scan source roots for newly changed sessions; the derived index is fresh but the source-scan watermark is overdue.",
-                safety: "writes-cass-archive-and-derived-index",
-                run_when: "Run when index.fresh=true but index.source_scan_overdue=true.",
-                success_signal: "success=true, then index.source_scan_overdue=false",
-                parse_fields: &["success", "conversations", "messages", "error"],
-                retry_after_ms: None,
-            },
-        ));
-        commands.push(readiness_command_recommendation(
-            ReadinessCommandRecommendation {
-                id: "verify-refresh",
-                command: cass_dataset_command(data_dir, db_path, &["status", "--json"]),
-                purpose: "Confirm the source scan watermark advanced.",
-                safety: "read-only",
-                run_when: "Run after refresh-lexical-index finishes.",
-                success_signal: "index.source_scan_overdue=false",
-                parse_fields: &["index", "warnings", "recommended_commands"],
                 retry_after_ms: None,
             },
         ));
@@ -26391,6 +26890,109 @@ mod readiness_projection_tests {
                 assert_eq!(commands[0]["id"], "inspect-archive-health", "{state}");
                 assert_eq!(commands[0]["safety"], "read-only");
             }
+        }
+    }
+
+    /// GH #578: pending watch replay outlives a plain `cass index`, so the
+    /// list must name a command that clears each listed root.
+    #[test]
+    fn gh578_watch_replay_commands_name_a_clearing_command_per_root() {
+        let data_dir = std::path::Path::new("/archive with spaces");
+        let db_path = data_dir.join("agent_search.db");
+        let claude = "/home/u/My Projects/.claude/projects";
+        let opencode = "/home/u/.local/share/opencode/opencode.db";
+        let codex = "/home/u/.codex/sessions";
+        let mut state = json!({
+            "index": { "exists": true, "status": "stale", "fresh": false },
+            "database": { "exists": true, "opened": true },
+            "pending": {
+                "sessions": 2,
+                "lexical_replay": true,
+                "lexical_replay_roots": [
+                    { "connector": "claude", "source_id": "local", "path": claude, "full_index_clears": false },
+                    { "connector": "opencode", "source_id": "local", "path": opencode, "full_index_clears": true },
+                    { "connector": "codex", "source_id": "local", "path": codex, "full_index_clears": false },
+                    // Discovery-only and publication debt can name one root.
+                    { "connector": "codex", "source_id": "local", "path": codex, "full_index_clears": false }
+                ]
+            },
+            "rebuild": { "active": false }
+        });
+        let action = Some(super::WATCH_REPLAY_PENDING_RECOMMENDED_ACTION);
+        let recommend = |state: &serde_json::Value, status: &str, action: Option<&str>| {
+            super::readiness_recommended_commands(
+                data_dir, &db_path, state, status, false, false, action,
+            )
+        };
+        let commands = recommend(&state, "unhealthy", action);
+        let listed: Vec<(&str, &str, &str)> = commands
+            .iter()
+            .map(|command| {
+                (
+                    command["id"].as_str().unwrap(),
+                    command["command"].as_str().unwrap(),
+                    command["safety"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "finish-watch-replay-full",
+                    "cass index --full --json --no-progress-events --data-dir '/archive with spaces'",
+                    "writes-cass-archive-and-derived-index",
+                ),
+                (
+                    "replay-watch-root",
+                    "cass index --watch-once '/home/u/My Projects/.claude/projects' --json --no-progress-events --data-dir '/archive with spaces'",
+                    "writes-cass-archive-and-derived-index",
+                ),
+                (
+                    "replay-watch-root",
+                    "cass index --watch-once /home/u/.codex/sessions --json --no-progress-events --data-dir '/archive with spaces'",
+                    "writes-cass-archive-and-derived-index",
+                ),
+                (
+                    "verify-watch-replay",
+                    "cass status --json --data-dir '/archive with spaces'",
+                    "read-only",
+                ),
+            ]
+        );
+        assert_eq!(
+            commands[3]["success_signal"],
+            "pending.lexical_replay=false"
+        );
+
+        // Only OpenCode databases need the full scan; other roots never get it.
+        state["pending"]["lexical_replay_roots"] = json!([
+            { "connector": "claude", "source_id": "local", "path": claude, "full_index_clears": false }
+        ]);
+        let commands = recommend(&state, "unhealthy", action);
+        let ids: Vec<&str> = commands
+            .iter()
+            .map(|command| command["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["replay-watch-root", "verify-watch-replay"]);
+
+        // Higher-priority blockers keep their advice.
+        state["rebuild"]["active"] = json!(true);
+        let commands = recommend(&state, "rebuilding", action);
+        assert_eq!(commands[0]["id"], "poll-active-rebuild");
+        state["rebuild"]["active"] = json!(false);
+        state["database"]["integrity"] = json!("corrupt");
+        let commands = recommend(&state, "unhealthy", action);
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+        state["database"]["integrity"] = json!("ok");
+
+        // Debt this build cannot decode lists no root; the generic refresh
+        // stays, as does every state without pending replay.
+        for (replay, roots) in [(json!(true), json!([])), (json!(false), json!(null))] {
+            state["pending"]["lexical_replay"] = replay;
+            state["pending"]["lexical_replay_roots"] = roots;
+            let commands = recommend(&state, "unhealthy", None);
+            assert_eq!(commands[0]["id"], "refresh-lexical-index", "{state}");
         }
     }
 
@@ -29285,8 +29887,11 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "    last_completed_at_ms is the start watermark of the last successfully completed scan; age is measured from that start.".to_string(),
             "    An overdue scan recommends cass index on an otherwise healthy archive; CASS_AUTO_REFRESH_SOURCE_SCAN_SECS defaults to 300, and 0 disables the age check.".to_string(),
             "  cass diag [--json] [--verbose] [--data-dir DIR]".to_string(),
-            "  cass sessions [--workspace DIR] [--current] [--limit N] [--since WHEN] [--json]"
+            "  cass sessions [--id ID_OR_URI] [--agent AGENT] [--source SOURCE] [--workspace DIR] [--current] [--limit N] [--since WHEN] [--json]"
                 .to_string(),
+            "    Repeat --id (alias --session-id) for a union. Matches external_id and whole path components/file stems, never message text; exact external IDs rank first.".to_string(),
+            "    ID lookups return all ambiguous candidates unless --limit is explicit. JSON includes conversation_id, external_id, source_id, timestamps and id_matches with the applied rule.".to_string(),
+            "    codex://threads/<id> scopes to Codex; conversation://<id> is provider-neutral. Preserve non-UUID IDs verbatim; --agent and --source intersect the lookup.".to_string(),
             "  cass view <path> [-n LINE] [-C CONTEXT] [--json]".to_string(),
             "  cass index [--full] [--watch] [--json] [--robot-trace-ingest] [--data-dir DIR]"
                 .to_string(),
@@ -29363,7 +29968,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  cass expand <path> --message-index N [--source ID] [--conversation-id ID] [-C CONTEXT] [--json]  Follow search line_number; --line is for raw JSONL.".to_string(),
             "  cass resume <path> [--shell]     Resolve a session path into its native-harness resume command.".to_string(),
             "  cass timeline [--since DATE] [--until DATE] [--json]  Activity timeline over a time range.".to_string(),
-            "  cass forget [--source-path PATH]... [--source-glob '<glob>']... [--workspace-glob '<glob>'] [--older-than 90d] [--apply] [--json]  Require at least one selector. Source paths/globs form a union, intersected with workspace and age. Apply deletes the batch atomically and rebuilds once; no-match skips rebuilding unless a repair is pending. Shared-session tombstones persist until explicitly released.".to_string(),
+            "  cass forget [--source-path PATH]... [--source-glob '<glob>']... [--workspace-glob '<glob>'] [--older-than 90d] [--apply] [--json]  Require at least one selector. Source paths/globs form a union, intersected with workspace and age. Apply validates the selection, commits bounded deletion batches and rebuilds once with the bounded lexical profile; no-match skips rebuilding unless a repair is pending. Retry the same selectors after interruption. Shared-session tombstones persist until explicitly released.".to_string(),
             "  cass forget --list [--source-glob '<glob>' | --source-path PATH] [--source-id ID] [--agent SLUG] [--external-id ID] --json  Inspect recorded exclusions; historical records have no workspace or message-age metadata.".to_string(),
             "  cass forget --reinclude [identity selectors] [--apply] --json  Preview explicit exclusion release; at least one selector is required. After apply, run cass index; current indexing policies still apply.".to_string(),
             "  cass mirror prune [--older-than 90d] [--max-size 100GB] [--keep-latest 1] [--keep-tag important] [--apply] [--json]  Plan or apply raw-mirror retention with an audit log.".to_string(),
@@ -29490,6 +30095,9 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES=<N>  max estimated output bytes per lexical merge run (default 1073741824 = 1 GiB)".to_string(),
             "  CASS_MUSE_DATA_ROOT=<path>               Muse Code data root (default ~/.local/share/muse)".to_string(),
             "  CASS_OMP_DATA_ROOT=<path>                OMP-only archive/store root override".to_string(),
+            "  ZCODE_SESSION_DB_PATH=<path>            ZCode SQLite session database (highest-priority override)".to_string(),
+            "  ZCODE_SESSION_DB=<path>                 fallback ZCode session database override".to_string(),
+            "  ZCODE_STORAGE_DIR=<path>                ZCode storage base (default ~/.zcode); cli/config.json storage.sessionDbPath precedes cli/db/db.sqlite".to_string(),
             "  CASS_QUILL_QUERY_FUEL_BUDGET=<N>         deterministic per-query work ceiling for Quill lexical queries (default 10000000)".to_string(),
             "  CASS_REDACT_MEMO_CAPACITY=<N>            per-worker redaction memo cache entry cap during batched persist (default 4096)".to_string(),
             "  CASS_REDACT_SECRETS=0|1                  legacy redaction toggle (default 1; CASS_INDEX_REDACTION takes precedence)".to_string(),
@@ -29543,7 +30151,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  Pack vs search: use search to explore/paginate/aggregate candidates; use pack once you need a bounded handoff artifact.".to_string(),
             "  Pack vs export-html: export-html creates a complete browsable session archive; pack creates a token-budgeted evidence bundle.".to_string(),
             "  Pack vs doctor/status: status/health report readiness before a handoff; doctor diagnoses or repairs derived assets and is not a summarizer.".to_string(),
-            "  Pack warnings: inspect health, freshness, privacy, and warnings for semantic_fallback_lexical (realized.fallback_reason names the cause; pack_enrichment_unavailable means pack itself selects evidence lexically), privacy_redactions_applied, and no_evidence_found before copying output; stale evidence is structural via freshness.stale_evidence_count.".to_string(),
+            "  Pack warnings: inspect health, freshness, privacy, and warnings for semantic_fallback_lexical (realized.fallback_reason names the cause), privacy_redactions_applied, and no_evidence_found before copying output; stale evidence is structural via freshness.stale_evidence_count.".to_string(),
             "  Pack budgets: tune --max-tokens, --max-evidence, --max-sessions, --max-excerpt-chars, and --fields summary/minimal to fit the recipient context.".to_string(),
             "  Default search: hybrid-preferred. With --robot-meta, inspect requested_search_mode, search_mode, semantic_refinement, fallback_tier, and fallback_reason.".to_string(),
             "  Quick history: use --workspace PATH --days 7 --mode lexical --no-maintenance --robot --robot-meta --fields source_path,line_number,agent,source_id,conversation_id --limit 5 --max-tokens 2000 --timeout 2000.".to_string(),
@@ -29633,6 +30241,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             String::new(),
             "# Discover session files for follow-up actions".to_string(),
             "  cass sessions --current --json             # best match for current cwd".to_string(),
+            "  cass sessions --id codex://threads/<uuid> --json # resolve a native thread link".to_string(),
+            "  cass sessions --id cron_abcd_20260101_120000 --source local --json".to_string(),
             "  cass sessions --workspace /myproject --json --limit 5".to_string(),
             String::new(),
             "# Follow up on search results".to_string(),
@@ -29708,6 +30318,13 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
         RobotTopic::Sources => vec![
             "sources:".to_string(),
             String::new(),
+            "# Selecting the local archive".to_string(),
+            "Use cass --db <path> sources ... (or CASS_DB_PATH) to select the archive.".to_string(),
+            "A database outside the default data dir moves mirrors, assets, and locks alongside it.".to_string(),
+            "For sync, reingest, and setup, --data-dir explicitly selects those local assets.".to_string(),
+            "Source configuration remains shared in sources.toml.".to_string(),
+            "  cass --db /archive/custom.db sources reingest --data-dir /mirrors --json".to_string(),
+            String::new(),
             "# Persisted agent indexing exclusions".to_string(),
             "Use this when you want cass to ignore a connector entirely even if".to_string(),
             "the backing session files still exist on disk.".to_string(),
@@ -29755,6 +30372,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  --skip-install       Don't install cass on remotes".to_string(),
             "  --skip-index         Don't run remote indexing".to_string(),
             "  --skip-sync          Don't sync after setup".to_string(),
+            "  --data-dir <path>    Local mirrors, search assets, and locks for the final sync".to_string(),
             "  --json               Output progress as JSON for scripting".to_string(),
             "  --timeout <secs>     SSH connection timeout (default: 10)".to_string(),
             "  --verbose            Show detailed progress".to_string(),
@@ -32045,6 +32663,88 @@ mod search_lexical_self_heal_tests {
     }
 
     #[test]
+    fn retained_lexical_cli_queries_preserve_privacy_refusals() {
+        use crate::search::query::{SearchClientOptions, SearchMode, SemanticTierMode};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        build_standalone_lexical_index_without_checkpoint(data_dir, "privacyneedle");
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let client = std::sync::Arc::new(
+            SearchClient::open_with_options(
+                &index_path,
+                None,
+                SearchClientOptions {
+                    enable_reload: false,
+                    enable_warm: false,
+                    strict_read_only: true,
+                },
+            )
+            .expect("open pinned lexical client")
+            .expect("lexical generation"),
+        );
+        let search = || {
+            execute_search_operation(
+                std::sync::Arc::clone(&client),
+                "privacyneedle".to_string(),
+                SearchFilters::default(),
+                10,
+                0,
+                0,
+                FieldMask::new(false, false, true, false),
+                false,
+                SemanticTierMode::Single,
+                SearchModeMeta::new(SearchMode::Lexical, false),
+            )
+        };
+        assert_eq!(search().expect("positive control").0.hits.len(), 1);
+
+        crate::search::privacy::begin_forget(&db_path).expect("start privacy fence");
+        let pending = search().expect_err("pending repair must refuse queries");
+        assert_eq!((pending.code, pending.kind), (9, "forget-repair-pending"));
+        assert!(!pending.retryable);
+        assert!(pending.hint.is_none());
+
+        crate::search::privacy::complete_forget(&db_path).expect("complete fence transition");
+        let invalidated = search().expect_err("completing repair must not renew a pinned reader");
+        assert_eq!(
+            (invalidated.code, invalidated.kind),
+            (9, "privacy-snapshot-invalidated")
+        );
+        assert!(invalidated.retryable);
+        assert!(invalidated.hint.is_none());
+    }
+
+    #[test]
+    fn semantic_cli_setup_preserves_pending_privacy_refusal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let open = || {
+            open_cli_search_setup(
+                data_dir,
+                &db_path,
+                &index_path,
+                Some(crate::search::query::SearchMode::Semantic),
+                None,
+                Instant::now(),
+                true,
+                true,
+            )
+        };
+        assert!(open().is_ok(), "positive control before forget");
+        crate::search::privacy::begin_forget(&db_path).expect("start privacy fence");
+        let error = open()
+            .err()
+            .expect("semantic-only setup must respect pending privacy repair");
+        assert_eq!((error.code, error.kind), (9, "forget-repair-pending"));
+        assert!(!error.retryable);
+        assert!(error.hint.is_none());
+    }
+
+    #[test]
     fn gh452_strict_search_setup_opens_the_admitted_reader_once() {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path();
@@ -32430,7 +33130,14 @@ mod search_lexical_self_heal_tests {
         let (outcome, _) =
             inspect_lexical_assets_for_search_read_only(data_dir, &db_path, &index_path)
                 .expect("passive checkpoint validation must not open the canonical database");
-        assert_eq!(outcome.action, "skipped");
+        // c5ad94ce9 binds Current freshness to the observed archive identity.
+        // Rewritten database bytes are not the checkpointed archive, so the
+        // complete published generation is served without maintenance rather
+        // than reported Current, as the strict read in
+        // `gh496_repeated_reads_defer_epoch_verification_without_rebuilding`
+        // also expects.
+        assert_eq!(outcome.action, "no-maintenance-searching-existing-index");
+        assert!(outcome.reason.is_some());
         assert_eq!(before, data_tree_snapshot(data_dir));
     }
 
@@ -33548,6 +34255,124 @@ where
     }
 }
 
+/// Load and run the optional reranker as one operation so a caller's deadline
+/// also covers cold model loading, daemon attestation and local fallback.
+/// Budgeted callers must disable daemon spawning before entering a worker.
+fn search_rerank_scores(
+    query: &str,
+    docs: &[String],
+    data_dir: &Path,
+    daemon_embedder_id: Option<&str>,
+    use_daemon: bool,
+    auto_spawn_daemon: bool,
+) -> Option<Vec<f32>> {
+    use crate::search::fastembed_reranker::{FastEmbedReranker, LazyFastEmbedReranker};
+    use crate::search::reranker::{Reranker, rerank_texts};
+    use std::sync::Arc;
+
+    if docs.iter().any(String::is_empty) {
+        tracing::debug!("Skipping rerank: one or more hits have empty content and snippet");
+        return None;
+    }
+    maybe_test_search_worker_delay("CASS_TEST_SEARCH_RERANK_SLOW_MS");
+
+    let local_reranker: Option<Arc<dyn Reranker>> = if use_daemon {
+        Some(Arc::new(LazyFastEmbedReranker::new(data_dir)))
+    } else {
+        let model_dir = FastEmbedReranker::default_model_dir(data_dir);
+        match FastEmbedReranker::load_from_dir(&model_dir) {
+            Ok(reranker) => Some(Arc::new(reranker)),
+            Err(error) => {
+                tracing::debug!(error = %error, "Reranker not available, skipping rerank");
+                None
+            }
+        }
+    };
+
+    let reranker: Option<Arc<dyn Reranker>> = if use_daemon {
+        #[cfg(unix)]
+        {
+            let config = crate::search::daemon_client::DaemonRetryConfig::from_env();
+            let daemon = if auto_spawn_daemon {
+                crate::daemon::client::connect_or_spawn_for_embedder(
+                    daemon_embedder_id.unwrap_or(
+                        crate::search::fastembed_embedder::FastEmbedder::embedder_id_static(),
+                    ),
+                    data_dir,
+                )
+                .ok()
+            } else {
+                crate::daemon::client::try_connect_for_data_dir(data_dir)
+            };
+            match daemon {
+                Some(daemon) => match daemon.attestation_channel(data_dir) {
+                    Ok((connection, verifier)) => {
+                        let daemon: Arc<dyn crate::search::daemon_client::DaemonClient> = daemon;
+                        match crate::search::daemon_client::DaemonFallbackReranker::new_verified(
+                            daemon,
+                            local_reranker.clone(),
+                            config,
+                            connection,
+                            verifier,
+                        ) {
+                            Ok(reranker) => Some(Arc::new(reranker) as Arc<dyn Reranker>),
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    "Daemon reranker attestation was rejected"
+                                );
+                                local_reranker
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "Daemon reranker attestation channel could not be established"
+                        );
+                        local_reranker
+                    }
+                },
+                None => local_reranker,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (daemon_embedder_id, auto_spawn_daemon);
+            local_reranker
+        }
+    } else {
+        local_reranker
+    };
+
+    let reranker = reranker?;
+    let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+    match rerank_texts(&*reranker, query, &doc_refs) {
+        Ok(scores) => {
+            tracing::debug!(
+                reranker_id = reranker.id(),
+                hits_reranked = scores.len(),
+                "Reranking complete"
+            );
+            Some(scores)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "Reranking failed, returning original results");
+            None
+        }
+    }
+}
+
+fn search_timeout_error(budget_ms: u64, phase: &str) -> CliError {
+    CliError {
+        code: 10,
+        kind: CliErrorKind::Timeout.kind_str(),
+        message: format!("Operation timed out after {budget_ms}ms ({phase})"),
+        hint: Some("Increase --timeout value or simplify query".to_string()),
+        retryable: true,
+    }
+}
+
 /// Deterministic slowdown for bounded-search E2E coverage. Production callers
 /// never set this test-only environment variable.
 fn maybe_test_search_delay() {
@@ -33695,6 +34520,33 @@ struct CliSearchSetup {
     rebuild_active: bool,
 }
 
+fn title_search_config_from_env() -> CliResult<crate::search::title_fusion::TitleSearchConfig> {
+    crate::search::title_fusion::TitleSearchConfig::from_env().map_err(|error| CliError {
+        code: 2,
+        kind: CliErrorKind::Usage.kind_str(),
+        message: format!("Invalid title search configuration: {error}"),
+        hint: Some("Check CASS_SEMANTIC_TITLES and CASS_TITLE_* settings".into()),
+        retryable: false,
+    })
+}
+
+/// Privacy refusals are authoritative across every search mode. In particular,
+/// `privacy-state-unavailable` must not match the ordinary semantic-unavailable
+/// fallback and silently turn into a lexical answer.
+fn privacy_search_cli_error(error: &anyhow::Error) -> Option<CliError> {
+    let privacy = error.downcast_ref::<crate::search::privacy::PrivacyError>()?;
+    Some(CliError {
+        code: 9,
+        kind: privacy.kind(),
+        message: privacy.to_string(),
+        hint: None,
+        retryable: matches!(
+            privacy,
+            crate::search::privacy::PrivacyError::SnapshotInvalidated { .. }
+        ),
+    })
+}
+
 fn empty_search_result() -> crate::search::query::SearchResult {
     crate::search::query::SearchResult {
         hits: Vec::new(),
@@ -33703,6 +34555,7 @@ fn empty_search_result() -> crate::search::query::SearchResult {
         suggestions: Vec::new(),
         ann_stats: None,
         ann_unavailable_reason: None,
+        title_search: None,
         total_count: None,
     }
 }
@@ -33721,6 +34574,38 @@ fn lexical_engine_invariant_hint(error: &anyhow::Error) -> Option<String> {
          was one such engine defect, fixed in frankensearch-quill 0.3.2)"
             .to_string()
     })
+}
+
+/// Preserve the same actionable engine failure on human, robot and fallback
+/// paths. A fuel ceiling can be retried with a smaller query or a larger
+/// budget; a posting-cursor invariant needs a repaired generation (GH #567).
+fn lexical_search_cli_error(error: &anyhow::Error, message: String) -> CliError {
+    if let Some(privacy) = privacy_search_cli_error(error) {
+        return privacy;
+    }
+    let invariant_hint = lexical_engine_invariant_hint(error);
+    let retryable = invariant_hint.is_none();
+    let hint = if crate::search::quill_bridge::is_query_fuel_exhausted(error) {
+        Some(format!(
+            "the lexical engine hit its per-query work ceiling (usually a long, \
+             stopword-heavy query on an archive with many index segments); retry \
+             with fewer or rarer terms, raise {} above {}, or run 'cass index' \
+             (its maintenance pass consolidates segments in place; 'cass index \
+             --full' rebuilds from scratch and needs the headroom doctor's \
+             full_rebuild_readiness reports)",
+            crate::search::quill_bridge::CASS_QUILL_QUERY_FUEL_BUDGET_ENV,
+            crate::search::quill_bridge::cass_quill_config().query_fuel_budget
+        ))
+    } else {
+        invariant_hint
+    };
+    CliError {
+        code: 9,
+        kind: CliErrorKind::Search.kind_str(),
+        message,
+        hint,
+        retryable,
+    }
 }
 
 #[cfg(test)]
@@ -33780,38 +34665,10 @@ fn execute_search_operation(
                 search_sparse_threshold,
                 field_mask,
             )
-            .map_err(|error| {
-                // GH #441: a lexical-only search has no semantic leg to
-                // degrade to, so name the two real remedies instead of a bare
-                // engine error.
-                let fuel_exhausted = crate::search::quill_bridge::is_query_fuel_exhausted(&error);
-                let invariant_hint = lexical_engine_invariant_hint(&error);
-                let retryable = invariant_hint.is_none();
-                let hint = if fuel_exhausted {
-                    Some(format!(
-                        "the lexical engine hit its per-query work ceiling (usually a long, \
-                         stopword-heavy query on an archive with many index segments); retry \
-                         with fewer or rarer terms, raise {} above {}, or run 'cass index' \
-                         (its maintenance pass consolidates segments in place; 'cass index \
-                         --full' rebuilds from scratch and needs the headroom doctor's \
-                         full_rebuild_readiness reports)",
-                        crate::search::quill_bridge::CASS_QUILL_QUERY_FUEL_BUDGET_ENV,
-                        crate::search::quill_bridge::cass_quill_config().query_fuel_budget
-                    ))
-                } else {
-                    invariant_hint
-                };
-                CliError {
-                    code: 9,
-                    kind: CliErrorKind::Search.kind_str(),
-                    message: format!("search failed: {error}"),
-                    hint,
-                    retryable,
-                }
-            })?,
+            .map_err(|error| lexical_search_cli_error(&error, format!("search failed: {error}")))?,
         SearchMode::Semantic => {
-            let (hits, ann_stats, semantic_coverage) = client
-                .search_semantic_with_tier_and_coverage(
+            let outcome = client
+                .search_semantic_with_metadata(
                     &query,
                     filters.clone(),
                     search_limit,
@@ -33821,6 +34678,9 @@ fn execute_search_operation(
                     semantic_execution_tier,
                 )
                 .map_err(|error| {
+                    if let Some(privacy) = privacy_search_cli_error(&error) {
+                        return privacy;
+                    }
                     let message = error.to_string();
                     if message.contains("HNSW index") {
                         CliError {
@@ -33858,7 +34718,7 @@ fn execute_search_operation(
                         }
                     }
                 })?;
-            mode_meta.semantic_coverage = semantic_coverage;
+            mode_meta.semantic_coverage = outcome.coverage;
             let ann_unavailable_reason = if approximate {
                 client
                     .ann_unavailability_reason()
@@ -33876,12 +34736,13 @@ fn execute_search_operation(
                 None
             };
             crate::search::query::SearchResult {
-                hits,
+                hits: outcome.hits,
                 wildcard_fallback: false,
                 cache_stats: crate::search::query::CacheStats::default(),
                 suggestions: Vec::new(),
-                ann_stats,
+                ann_stats: outcome.ann_stats,
                 ann_unavailable_reason,
+                title_search: outcome.titles,
                 total_count: None,
             }
         }
@@ -33900,6 +34761,9 @@ fn execute_search_operation(
                 result
             }
             Err(error) => {
+                if let Some(privacy) = privacy_search_cli_error(&error) {
+                    return Err(privacy);
+                }
                 let message = error.to_string();
                 if hybrid_fail_open
                     && (message.contains("unavailable") || message.contains("no embedder"))
@@ -33916,16 +34780,12 @@ fn execute_search_operation(
                             field_mask,
                         )
                         .map_err(|fallback_error| {
-                            let invariant_hint = lexical_engine_invariant_hint(&fallback_error);
-                            CliError {
-                                code: 9,
-                                kind: CliErrorKind::Search.kind_str(),
-                                message: format!(
+                            lexical_search_cli_error(
+                                &fallback_error,
+                                format!(
                                     "hybrid search failed ({error}); lexical fallback failed: {fallback_error}"
                                 ),
-                                retryable: invariant_hint.is_none(),
-                                hint: invariant_hint,
-                            }
+                            )
                         })?
                 } else if message.contains("unavailable") || message.contains("no embedder") {
                     return Err(CliError {
@@ -33980,6 +34840,7 @@ fn configure_bounded_search_semantics(
     use std::sync::Arc;
 
     maybe_test_search_worker_delay("CASS_TEST_SEARCH_SEMANTIC_SETUP_SLOW_MS");
+    let title_config = title_search_config_from_env()?;
 
     let registry = EmbedderRegistry::new(&data_dir);
     let env_model = dotenvy::var("CASS_SEMANTIC_EMBEDDER")
@@ -34097,6 +34958,9 @@ fn configure_bounded_search_semantics(
             filter_maps,
             roles,
         ) {
+            if let Some(privacy) = privacy_search_cli_error(&error) {
+                return Err(privacy);
+            }
             let hint = if prefer_hash {
                 "Run 'cass index --semantic --embedder hash' to rebuild the hash vector index, or omit --mode semantic when lexical evidence is acceptable"
                     .to_string()
@@ -34116,6 +34980,16 @@ fn configure_bounded_search_semantics(
                     retryable: false,
                 });
             }
+        } else {
+            client
+                .set_title_search_config(&data_dir, title_config)
+                .map_err(|error| CliError {
+                    code: 9,
+                    kind: CliErrorKind::Search.kind_str(),
+                    message: format!("Failed to configure title search: {error}"),
+                    hint: None,
+                    retryable: true,
+                })?;
         }
     } else {
         let _ = client.clear_semantic_context();
@@ -34164,6 +35038,7 @@ fn open_cli_search_setup(
                 path: index_path.to_path_buf(),
                 reader: None,
                 federated_readers: None,
+                privacy: Ok(None),
             }),
         )
     } else if no_maintenance {
@@ -34197,12 +35072,14 @@ fn open_cli_search_setup(
         None => SearchClient::open_with_options(index_path, Some(db_path), options),
     };
     let client = std::sync::Arc::new(
-        client.map_err(|error| CliError {
-            code: 9,
-            kind: CliErrorKind::OpenIndex.kind_str(),
-            message: format!("failed to open index: {error}"),
-            hint: Some("try cass index --full".to_string()),
-            retryable: true,
+        client.map_err(|error| {
+            privacy_search_cli_error(&error).unwrap_or_else(|| CliError {
+                code: 9,
+                kind: CliErrorKind::OpenIndex.kind_str(),
+                message: format!("failed to open index: {error}"),
+                hint: Some("try cass index --full".to_string()),
+                retryable: true,
+            })
         })?
         .ok_or_else(|| {
             let (message, hint) = if rebuild_active && !lexical_initialized {
@@ -34386,12 +35263,17 @@ fn run_cli_search(
         } else {
             None
         });
-    let search_budget = effective_robot.map(|_| {
-        crate::robot_budget_envelope::RobotBudget::with_start(
-            search_budget_ms(timeout_ms),
-            start_time,
-        )
-    });
+    // A human read-only request has the same in-flight deadline as a robot
+    // request when a timeout was resolved from argv, environment or config.
+    // Mutating human setup stays on the caller: timing out a detached worker
+    // must never leave a repair or persistent process running (GH #568).
+    let search_budget = (effective_robot.is_some() || (no_maintenance && timeout_ms.is_some()))
+        .then(|| {
+            crate::robot_budget_envelope::RobotBudget::with_start(
+                search_budget_ms(timeout_ms),
+                start_time,
+            )
+        });
     let mut skipped_sections = Vec::<String>::new();
     let mut session_paths_timed_out = false;
 
@@ -34586,6 +35468,13 @@ fn run_cli_search(
     });
 
     let output_early_timeout = |mut skipped_sections: Vec<String>| {
+        let budget = search_budget.as_ref().expect("bounded search has a budget");
+        let Some(format) = effective_robot else {
+            return Err(search_timeout_error(
+                budget.total_ms(),
+                "during search setup",
+            ));
+        };
         for (requested, section) in [
             (semantic_opts.rerank, "reranking"),
             (explain, "explanation"),
@@ -34598,8 +35487,8 @@ fn run_cli_search(
         }
         output_search_budget_partial(
             query,
-            effective_robot.expect("bounded search is robot-only"),
-            search_budget.as_ref().expect("robot search has a budget"),
+            format,
+            budget,
             skipped_sections,
             search_retry.clone(),
             (
@@ -34850,6 +35739,7 @@ fn run_cli_search(
     };
 
     if execute_semantic {
+        let title_config = title_search_config_from_env()?;
         maybe_test_search_worker_delay("CASS_TEST_SEARCH_DIRECT_SEMANTIC_SETUP_SLOW_MS");
         // Use embedder registry for model selection (bd-2mbe).
 
@@ -34962,6 +35852,9 @@ fn run_cli_search(
                 filter_maps,
                 roles,
             ) {
+                if let Some(privacy) = privacy_search_cli_error(&err) {
+                    return Err(privacy);
+                }
                 let hint = if prefer_hash {
                     "Run 'cass index --semantic --embedder hash' to rebuild the hash vector index, or omit --mode semantic when lexical evidence is acceptable"
                         .to_string()
@@ -34981,6 +35874,16 @@ fn run_cli_search(
                         retryable: false,
                     });
                 }
+            } else {
+                client
+                    .set_title_search_config(&data_dir, title_config)
+                    .map_err(|error| CliError {
+                        code: 9,
+                        kind: CliErrorKind::Search.kind_str(),
+                        message: format!("Failed to configure title search: {error}"),
+                        hint: None,
+                        retryable: true,
+                    })?;
             }
         } else {
             let _ = client.clear_semantic_context();
@@ -35166,7 +36069,10 @@ fn run_cli_search(
     let result = if let Some((result, realized_mode_meta)) = bounded_result {
         mode_meta = realized_mode_meta;
         result
-    } else if search_budget.is_some() {
+    } else if let Some(budget) = search_budget.as_ref() {
+        if effective_robot.is_none() {
+            return Err(search_timeout_error(budget.total_ms(), "during search"));
+        }
         if semantic_requested {
             mode_meta.semantic_work_completed = false;
         }
@@ -35183,16 +36089,7 @@ fn run_cli_search(
                     search_sparse_threshold,
                     field_mask,
                 )
-                .map_err(|e| {
-                    let invariant_hint = lexical_engine_invariant_hint(&e);
-                    CliError {
-                        code: 9,
-                        kind: CliErrorKind::Search.kind_str(),
-                        message: format!("search failed: {e}"),
-                        retryable: invariant_hint.is_none(),
-                        hint: invariant_hint,
-                    }
-                })?,
+                .map_err(|e| lexical_search_cli_error(&e, format!("search failed: {e}")))?,
             SearchMode::Semantic => {
                 // The former `semantic` Cargo feature (and its `-baseline`
                 // refusal arm for the ONNX-era AVX2 hazard, cass#256) was retired
@@ -35200,8 +36097,8 @@ fn run_cli_search(
                 // frankensearch/native backend, so semantic availability is a
                 // runtime question (model/vector assets), not a compile-time one.
                 {
-                    let (hits, ann_stats, semantic_coverage) = client
-                    .search_semantic_with_tier_and_coverage(
+                    let outcome = client
+                    .search_semantic_with_metadata(
                         query,
                         filters.clone(),
                         search_limit,
@@ -35211,6 +36108,9 @@ fn run_cli_search(
                         semantic_execution_tier,
                     )
                     .map_err(|e| {
+                        if let Some(privacy) = privacy_search_cli_error(&e) {
+                            return privacy;
+                        }
                         let err_str = e.to_string();
                         if err_str.contains("HNSW index") {
                             CliError {
@@ -35250,7 +36150,7 @@ fn run_cli_search(
                             }
                         }
                     })?;
-                    mode_meta.semantic_coverage = semantic_coverage;
+                    mode_meta.semantic_coverage = outcome.coverage;
                     let ann_unavailable_reason = if approximate {
                         client.ann_unavailability_reason().map_err(|e| CliError {
                             code: 9,
@@ -35266,12 +36166,13 @@ fn run_cli_search(
                         None
                     };
                     crate::search::query::SearchResult {
-                        hits,
+                        hits: outcome.hits,
                         wildcard_fallback: false,
                         cache_stats: crate::search::query::CacheStats::default(),
                         suggestions: Vec::new(),
-                        ann_stats,
+                        ann_stats: outcome.ann_stats,
                         ann_unavailable_reason,
+                        title_search: outcome.titles,
                         total_count: None,
                     }
                 }
@@ -35291,6 +36192,9 @@ fn run_cli_search(
                     result
                 }
                 Err(e) => {
+                    if let Some(privacy) = privacy_search_cli_error(&e) {
+                        return Err(privacy);
+                    }
                     let err_str = e.to_string();
                     if hybrid_fail_open
                         && (err_str.contains("unavailable") || err_str.contains("no embedder"))
@@ -35307,16 +36211,12 @@ fn run_cli_search(
                             field_mask,
                         )
                         .map_err(|fallback_err| {
-                            let invariant_hint = lexical_engine_invariant_hint(&fallback_err);
-                            CliError {
-                                code: 9,
-                                kind: CliErrorKind::Search.kind_str(),
-                                message: format!(
+                            lexical_search_cli_error(
+                                &fallback_err,
+                                format!(
                                     "hybrid search failed ({e}); lexical fallback failed: {fallback_err}"
                                 ),
-                                retryable: invariant_hint.is_none(),
-                                hint: invariant_hint,
-                            }
+                            )
                         })?
                     } else if err_str.contains("unavailable") || err_str.contains("no embedder") {
                         return Err(CliError {
@@ -35353,163 +36253,70 @@ fn run_cli_search(
         maybe_test_search_delay();
     }
 
-    // Apply reranking if enabled (bd-2t2d)
+    // Apply reranking if enabled (bd-2t2d). Loading and inference share the
+    // original deadline; completed evidence stays usable if reranking stalls.
     let rerank_start = Instant::now();
     let rerank_budget_available = search_budget
         .as_ref()
         .is_none_or(|budget| budget.is_healthy());
-    let result = if semantic_opts.rerank && !rerank_budget_available {
+    let mut result = result;
+    if semantic_opts.rerank && !rerank_budget_available {
         skipped_sections.push("reranking".to_string());
-        result
     } else if semantic_opts.rerank && !result.hits.is_empty() {
-        use crate::search::fastembed_reranker::{FastEmbedReranker, LazyFastEmbedReranker};
-        use crate::search::reranker::{Reranker, rerank_texts};
-
-        let local_reranker: Option<Arc<dyn Reranker>> = if semantic_opts.use_daemon {
-            Some(Arc::new(LazyFastEmbedReranker::new(&data_dir)))
-        } else {
-            let model_dir = FastEmbedReranker::default_model_dir(&data_dir);
-            match FastEmbedReranker::load_from_dir(&model_dir) {
-                Ok(reranker) => Some(Arc::new(reranker)),
-                Err(e) => {
-                    tracing::debug!(error = %e, "Reranker not available, skipping rerank");
+        // Keep the completed search evidence on the caller. The worker returns
+        // only scores, so a timeout cannot discard hits or partially change
+        // their scores/order.
+        let docs: Vec<String> = result
+            .hits
+            .iter()
+            .map(|hit| {
+                if hit.content.is_empty() {
+                    hit.snippet.clone()
+                } else {
+                    hit.content.clone()
+                }
+            })
+            .collect();
+        let worker_query = query.to_string();
+        let worker_data_dir = data_dir.clone();
+        let use_daemon = semantic_opts.use_daemon;
+        // A timed-out worker must never leave a newly spawned persistent daemon.
+        let auto_spawn_daemon = semantic_opts.auto_spawn_daemon && search_budget.is_none();
+        let rerank = move || {
+            Ok(search_rerank_scores(
+                &worker_query,
+                &docs,
+                &worker_data_dir,
+                daemon_embedder_id_for_rerank.as_deref(),
+                use_daemon,
+                auto_spawn_daemon,
+            ))
+        };
+        let scores = if let Some(budget) = search_budget.as_ref() {
+            match run_read_only_search_worker(budget.remaining_ms(), rerank)? {
+                Some(scores) => scores,
+                None => {
+                    if effective_robot.is_none() {
+                        return Err(search_timeout_error(budget.total_ms(), "during reranking"));
+                    }
+                    skipped_sections.push("reranking".to_string());
                     None
                 }
             }
-        };
-
-        let reranker: Option<Arc<dyn Reranker>> = if semantic_opts.use_daemon {
-            #[cfg(unix)]
-            {
-                let config = crate::search::daemon_client::DaemonRetryConfig::from_env();
-                // A budgeted (structured) search never spawns a persistent
-                // daemon, for reranking any more than for embedding; it uses
-                // one that is already running (2l1b0.68).
-                let daemon = if semantic_opts.auto_spawn_daemon && search_budget.is_none() {
-                    crate::daemon::client::connect_or_spawn_for_embedder(
-                        daemon_embedder_id_for_rerank.as_deref().unwrap_or(
-                            crate::search::fastembed_embedder::FastEmbedder::embedder_id_static(),
-                        ),
-                        &data_dir,
-                    )
-                    .ok()
-                } else {
-                    crate::daemon::client::try_connect_for_data_dir(&data_dir)
-                };
-                match daemon {
-                    Some(daemon) => match daemon.attestation_channel(&data_dir) {
-                        Ok((connection, verifier)) => {
-                            let daemon: Arc<dyn crate::search::daemon_client::DaemonClient> =
-                                daemon;
-                            match crate::search::daemon_client::DaemonFallbackReranker::new_verified(
-                                daemon,
-                                local_reranker.clone(),
-                                config,
-                                connection,
-                                verifier,
-                            ) {
-                                Ok(reranker) => Some(Arc::new(reranker) as Arc<dyn Reranker>),
-                                Err(error) => {
-                                    tracing::warn!(
-                                        error = %error,
-                                        "Daemon reranker attestation was rejected"
-                                    );
-                                    local_reranker
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                "Daemon reranker attestation channel could not be established"
-                            );
-                            local_reranker
-                        }
-                    },
-                    None => local_reranker,
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                // Only the Unix daemon reranks with the search's embedder.
-                let _ = daemon_embedder_id_for_rerank;
-                local_reranker
-            }
         } else {
-            local_reranker
+            rerank()?
         };
-
-        if let Some(reranker) = reranker {
-            // Extract content from hits for reranking (use snippet if content is empty)
-            let docs: Vec<String> = result
-                .hits
-                .iter()
-                .map(|hit| {
-                    if hit.content.is_empty() {
-                        hit.snippet.clone()
-                    } else {
-                        hit.content.clone()
-                    }
-                })
-                .collect();
-
-            // Skip reranking if any document is empty (reranker rejects empty docs)
-            let has_empty_doc = docs.iter().any(|d| d.is_empty());
-            if has_empty_doc {
-                tracing::debug!("Skipping rerank: one or more hits have empty content and snippet");
-                result
-            } else {
-                let doc_refs: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
-
-                match rerank_texts(&*reranker, query, &doc_refs) {
-                    Ok(scores) => {
-                        // Update scores and re-sort hits
-                        let mut scored_hits: Vec<_> = result
-                            .hits
-                            .into_iter()
-                            .zip(scores)
-                            .map(|(mut hit, score)| {
-                                hit.score = score;
-                                hit
-                            })
-                            .collect();
-                        scored_hits.sort_by(|a, b| {
-                            b.score
-                                .partial_cmp(&a.score)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        });
-
-                        tracing::debug!(
-                            reranker_id = reranker.id(),
-                            hits_reranked = scored_hits.len(),
-                            "Reranking complete"
-                        );
-
-                        crate::search::query::SearchResult {
-                            hits: scored_hits,
-                            wildcard_fallback: result.wildcard_fallback,
-                            cache_stats: result.cache_stats,
-                            suggestions: result.suggestions,
-                            ann_stats: result.ann_stats,
-                            ann_unavailable_reason: result.ann_unavailable_reason,
-                            total_count: result.total_count,
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Reranking failed, returning original results"
-                        );
-                        result
-                    }
-                }
+        if let Some(scores) = scores {
+            for (hit, score) in result.hits.iter_mut().zip(scores) {
+                hit.score = score;
             }
-        } else {
-            result
+            result.hits.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
         }
-    } else {
-        result
-    };
+    }
     // Track reranking time (0 if not applied) (T7.4)
     let rerank_ms = if semantic_opts.rerank {
         rerank_start.elapsed().as_millis() as u64
@@ -35566,6 +36373,7 @@ fn run_cli_search(
                 suggestions: result.suggestions.clone(),
                 ann_stats: result.ann_stats.clone(),
                 ann_unavailable_reason: result.ann_unavailable_reason,
+                title_search: result.title_search.clone(),
                 total_count: result.total_count,
             };
             let has_more = total > offset_val + display.hits.len();
@@ -35593,6 +36401,7 @@ fn run_cli_search(
                 suggestions: result.suggestions.clone(),
                 ann_stats: result.ann_stats.clone(),
                 ann_unavailable_reason: result.ann_unavailable_reason,
+                title_search: result.title_search.clone(),
                 total_count: result.total_count,
             };
             (Aggregations::default(), display, total, has_more, false)
@@ -35621,6 +36430,7 @@ fn run_cli_search(
                 suggestions: result.suggestions,
                 ann_stats: result.ann_stats,
                 ann_unavailable_reason: result.ann_unavailable_reason,
+                title_search: result.title_search,
                 total_count: result.total_count,
             };
             (
@@ -35739,11 +36549,22 @@ fn run_cli_search(
     // spawning background index runs as a side effect of this warning.
     let human_freshness =
         if effective_robot.is_none() && state_meta.is_none() && state_meta_budget_available {
-            state_index_freshness(&state_meta_json_for_strict_read(
-                &data_dir,
-                &db_path,
-                DEFAULT_STALE_THRESHOLD_SECS,
-            ))
+            let worker_data_dir = data_dir.clone();
+            let worker_db_path = db_path.clone();
+            let probe = move || {
+                Ok(state_index_freshness(&state_meta_json_for_strict_read(
+                    &worker_data_dir,
+                    &worker_db_path,
+                    DEFAULT_STALE_THRESHOLD_SECS,
+                )))
+            };
+            if let Some(budget) = search_budget.as_ref() {
+                run_read_only_search_worker(budget.remaining_ms(), probe)?.ok_or_else(|| {
+                    search_timeout_error(budget.total_ms(), "during search freshness")
+                })?
+            } else {
+                probe()?
+            }
         } else {
             None
         };
@@ -35892,6 +36713,16 @@ fn run_cli_search(
     } else {
         None
     };
+
+    if is_human_search
+        && let Some(budget) = search_budget.as_ref()
+        && budget.is_exhausted()
+    {
+        return Err(search_timeout_error(
+            budget.total_ms(),
+            "before search output",
+        ));
+    }
 
     if let Some(format) = effective_robot {
         let expanded_trust_fields = expand_field_presets(&fields);
@@ -36159,6 +36990,11 @@ fn maybe_test_pack_plan_delay() {
 }
 
 fn maybe_test_pack_render_delay() {
+    // Let a subprocess test invalidate privacy after search and planning,
+    // without relying on a guessed archive-open duration.
+    if let Ok(path) = dotenvy::var("CASS_TEST_PACK_RENDER_READY_FILE") {
+        let _ = std::fs::write(path, b"ready\n");
+    }
     maybe_test_pack_worker_delay("CASS_TEST_PACK_RENDER_SLOW_MS");
 }
 
@@ -36330,11 +37166,11 @@ fn run_cli_pack(
     interpretation: &InvocationInterpretation,
 ) -> CliResult<()> {
     use crate::search::pack_planner::{
-        PackLexicalReadiness, PackPlanRequest, PackPlannerLimits, PackReadinessSnapshot,
-        PackRenderFormat, PackRenderRequest, PackSemanticReadiness, budget_fallback_answer_pack,
-        pack_candidate_fetch_limit, plan_answer_pack,
+        PackEvidenceRole, PackLexicalReadiness, PackPlanRequest, PackPlannerLimits,
+        PackReadinessSnapshot, PackRenderFormat, PackRenderRequest, PackSemanticReadiness,
+        budget_fallback_answer_pack, pack_candidate_fetch_limit, plan_answer_pack,
     };
-    use crate::search::query::{FieldMask, SearchFilters};
+    use crate::search::query::{FieldMask, SearchFilters, SearchMode, SemanticTierMode};
     use crate::sources::provenance::SourceFilter;
 
     let start_time = Instant::now();
@@ -36354,8 +37190,9 @@ fn run_cli_pack(
     }
     let render_format = resolve_pack_render_format(robot_format, display_format)?;
     let structured_pack = !matches!(render_format, PackRenderFormat::Markdown);
+    let bounded_pack = structured_pack || timeout_ms.is_some();
     let pack_budget = crate::robot_budget_envelope::RobotBudget::with_start(
-        if structured_pack || timeout_ms.is_some() {
+        if bounded_pack {
             pack_budget_ms(timeout_ms)
         } else {
             u64::MAX
@@ -36423,19 +37260,10 @@ fn run_cli_pack(
 
     let requested_mode = mode.unwrap_or_default();
     let mut mode_meta = SearchModeMeta::new(requested_mode, mode.is_none());
-    if matches!(requested_mode, crate::search::query::SearchMode::Semantic) {
-        return Err(CliError {
-            code: 15,
-            kind: CliErrorKind::SemanticUnavailable.kind_str(),
-            message: "cass pack cannot currently run semantic-only evidence selection".to_string(),
-            hint: Some("Use --mode lexical or the default hybrid-preferred mode, which fails open to lexical evidence.".to_string()),
-            retryable: true,
-        });
-    }
-    if matches!(requested_mode, crate::search::query::SearchMode::Hybrid) {
-        mode_meta
-            .fall_back_to_lexical("pack semantic enrichment unavailable; using lexical evidence");
-    }
+    // Asset admission alone is not semantic evidence. Empty scopes and workers
+    // that exceed the budget must never claim a completed semantic join.
+    mode_meta.semantic_work_completed = false;
+    let strict_semantic = matches!(requested_mode, SearchMode::Semantic);
 
     if cass_not_initialized(
         db_path.exists(),
@@ -36454,10 +37282,40 @@ fn run_cli_pack(
         });
     }
 
+    // Keep the privacy admission alive through planning, source verification,
+    // and rendering. Search's own fence cannot cover those later stages. An
+    // explicit semantic request deliberately does not open lexical assets.
+    let privacy_error = |error: anyhow::Error| {
+        privacy_search_cli_error(&error).unwrap_or_else(|| CliError {
+            code: 9,
+            kind: CliErrorKind::Search.kind_str(),
+            message: format!("failed to validate pack privacy: {error}"),
+            hint: None,
+            retryable: false,
+        })
+    };
+    let database_privacy =
+        crate::search::privacy::PrivacySnapshot::for_database(&db_path).map_err(privacy_error)?;
+    let lexical_privacy = if strict_semantic {
+        None
+    } else {
+        Some(
+            crate::search::privacy::PrivacySnapshot::for_index(&index_path)
+                .map_err(privacy_error)?,
+        )
+    };
+    let validate_pack_privacy = || -> CliResult<()> {
+        database_privacy.validate().map_err(privacy_error)?;
+        if let Some(snapshot) = &lexical_privacy {
+            snapshot.validate().map_err(privacy_error)?;
+        }
+        Ok(())
+    };
+
     if let Some(ref sessions_from_arg) = sessions_from {
         match read_session_paths_bounded(
             sessions_from_arg,
-            structured_pack.then(|| pack_budget.remaining_ms()),
+            bounded_pack.then(|| pack_budget.remaining_ms()),
         )? {
             BoundedSessionPaths::Complete(session_paths) => {
                 session_scope_empty = session_paths.is_empty();
@@ -36472,7 +37330,7 @@ fn run_cli_pack(
 
     // 2l1b0.68: pack runs a search and echoes what it ran in `_meta.effective`
     // like `search --robot-meta`, without the search-only daemon policy.
-    let effective = search_effective_interpretation(
+    let mut effective = search_effective_interpretation(
         "pack",
         query,
         &db_path,
@@ -36488,7 +37346,7 @@ fn run_cli_pack(
         None,
     );
 
-    let setup = if structured_pack && !hard_deadline_reached {
+    let setup = if bounded_pack && !hard_deadline_reached {
         let worker_data_dir = data_dir.clone();
         let worker_db_path = db_path.clone();
         let worker_index_path = index_path.clone();
@@ -36497,14 +37355,14 @@ fn run_cli_pack(
                 &worker_data_dir,
                 &worker_db_path,
                 &worker_index_path,
-                Some(crate::search::query::SearchMode::Lexical),
+                Some(requested_mode),
                 timeout_ms,
                 start_time,
                 true,
                 true,
             )
             .map_err(|mut error| {
-                if error.kind == "maintenance-required" {
+                if structured_pack && error.kind == "maintenance-required" {
                     error.hint = Some(format!(
                         "Run `cass --db {} index --full --json --data-dir {}` in a mutating workflow, then retry this pack. Structured pack output does not repair archive assets.",
                         shell_quote_arg(&worker_db_path.display().to_string()),
@@ -36514,14 +37372,14 @@ fn run_cli_pack(
                 error
             })
         })?
-    } else if structured_pack {
+    } else if bounded_pack {
         None
     } else {
         Some(open_cli_search_setup(
             &data_dir,
             &db_path,
             &index_path,
-            Some(crate::search::query::SearchMode::Lexical),
+            Some(requested_mode),
             timeout_ms,
             start_time,
             true,
@@ -36554,21 +37412,99 @@ fn run_cli_pack(
         );
     }
 
-    let timeout_duration = timeout_ms.map(Duration::from_millis);
-    if !structured_pack
-        && let Some(timeout) = timeout_duration
-        && start_time.elapsed() >= timeout
+    if (!structured_pack || strict_semantic)
+        && bounded_pack
+        && (hard_deadline_reached || pack_budget.is_exhausted())
     {
-        return Err(CliError {
-            code: 10,
-            kind: CliErrorKind::Timeout.kind_str(),
-            message: format!(
-                "Operation timed out after {}ms (before pack search started)",
-                timeout.as_millis()
-            ),
-            hint: Some("Increase --timeout value or simplify query".to_string()),
-            retryable: true,
-        });
+        return Err(search_timeout_error(
+            pack_budget.total_ms(),
+            "during pack setup",
+        ));
+    }
+
+    let lexical_admitted = client.is_some() && !strict_semantic;
+    if !session_scope_empty
+        && matches!(
+            mode_meta.realized,
+            SearchMode::Semantic | SearchMode::Hybrid
+        )
+    {
+        let setup_snapshot = bounded_pack.then(|| BudgetSnapshot::capture(&pack_budget));
+        match semantic_budget_action(&mode_meta, setup_snapshot) {
+            SemanticBudgetAction::StrictSemanticTimeout => {
+                return Err(strict_semantic_budget_error(
+                    &mode_meta,
+                    setup_snapshot,
+                    SemanticBudgetCheckpoint::BeforeSetup,
+                ));
+            }
+            SemanticBudgetAction::HybridLexicalFallback => {
+                skipped_sections.push("semantic_refinement".to_string());
+                mode_meta.fall_back_to_lexical(semantic_budget_fallback_reason(
+                    SemanticBudgetCheckpoint::BeforeSetup,
+                ));
+            }
+            SemanticBudgetAction::Execute => {
+                if let Some(client) = &client {
+                    let worker_client = std::sync::Arc::clone(client);
+                    let worker_data_dir = data_dir.clone();
+                    let worker_db_path = db_path.clone();
+                    let worker_mode = mode_meta.clone();
+                    let configure = move || {
+                        configure_bounded_search_semantics(
+                            worker_client,
+                            worker_data_dir,
+                            worker_db_path,
+                            worker_mode,
+                            SemanticSearchOptions::default(),
+                            true,
+                        )
+                    };
+                    let configured = if bounded_pack {
+                        run_read_only_search_worker(pack_budget.remaining_ms(), configure)
+                    } else {
+                        configure().map(Some)
+                    };
+                    // Semantic loaders may describe an invalidated privacy
+                    // fence as unavailable context. Preserve the authoritative
+                    // typed refusal before considering that fallback or error.
+                    validate_pack_privacy()?;
+                    if let Some((configured_mode, _)) = configured? {
+                        mode_meta = configured_mode;
+                    } else {
+                        if strict_semantic {
+                            return Err(search_timeout_error(
+                                pack_budget.total_ms(),
+                                "during pack semantic setup",
+                            ));
+                        }
+                        hard_deadline_reached = true;
+                        skipped_sections.push("semantic_setup".to_string());
+                        mode_meta.fall_back_to_lexical(
+                            "semantic refinement skipped because semantic setup exceeded the robot search budget",
+                        );
+                    }
+                }
+            }
+        }
+
+        let search_snapshot = bounded_pack.then(|| BudgetSnapshot::capture(&pack_budget));
+        match semantic_budget_action(&mode_meta, search_snapshot) {
+            SemanticBudgetAction::StrictSemanticTimeout => {
+                return Err(strict_semantic_budget_error(
+                    &mode_meta,
+                    search_snapshot,
+                    SemanticBudgetCheckpoint::BeforeSearch,
+                ));
+            }
+            SemanticBudgetAction::HybridLexicalFallback => {
+                skipped_sections.push("semantic_refinement".to_string());
+                mode_meta.fall_back_to_lexical(semantic_budget_fallback_reason(
+                    SemanticBudgetCheckpoint::BeforeSearch,
+                ));
+            }
+            SemanticBudgetAction::Execute => {}
+        }
     }
 
     let candidate_limit = if limit == 0 {
@@ -36577,9 +37513,16 @@ fn run_cli_pack(
         limit
     };
     let search_sparse_threshold = sparse_threshold_for_visible_limit(3, candidate_limit, false);
+    let mut answer_context = Vec::new();
     let result = if session_scope_empty {
         empty_search_result()
-    } else if structured_pack && (hard_deadline_reached || pack_budget.is_exhausted()) {
+    } else if bounded_pack && (hard_deadline_reached || pack_budget.is_exhausted()) {
+        if !structured_pack || strict_semantic {
+            return Err(search_timeout_error(
+                pack_budget.total_ms(),
+                "before pack search",
+            ));
+        }
         hard_deadline_reached = true;
         if !skipped_sections.iter().any(|section| section == "search") {
             skipped_sections.push("search".to_string());
@@ -36588,51 +37531,75 @@ fn run_cli_pack(
     } else {
         let client = client.expect("completed pack setup provides a search client");
         let query = query.to_string();
+        let worker_mode = mode_meta.clone();
         let search_task = move || {
             maybe_test_pack_delay();
-            client
-                .search_with_fallback(
-                    &query,
-                    filters,
-                    candidate_limit,
-                    0,
-                    search_sparse_threshold,
-                    FieldMask::FULL,
-                )
-                .map_err(|error| {
-                    let invariant_hint = lexical_engine_invariant_hint(&error);
-                    CliError {
-                        code: 9,
-                        kind: CliErrorKind::Search.kind_str(),
-                        message: format!("pack search failed: {error}"),
-                        retryable: invariant_hint.is_none(),
-                        hint: invariant_hint.or_else(|| {
-                            Some(
-                                "Try `cass search <query> --robot --robot-meta` to inspect the search path."
-                                    .to_string(),
-                            )
-                        }),
+            let (result, completed_mode) = execute_search_operation(
+                std::sync::Arc::clone(&client),
+                query,
+                filters.clone(),
+                candidate_limit,
+                0,
+                search_sparse_threshold,
+                FieldMask::FULL,
+                false,
+                SemanticTierMode::Single,
+                worker_mode,
+            )?;
+            // A quoted question can match even when its actual reply does not.
+            // Read bounded canonical neighbors under the same search deadline;
+            // the planner admits them only as a qualifying decision reply.
+            let (context, context_unavailable) =
+                match client.pack_answer_context(&result.hits, &filters) {
+                    Ok(context) => (context, false),
+                    Err(error) => {
+                        if let Some(privacy) = privacy_search_cli_error(&error) {
+                            return Err(privacy);
+                        }
+                        // Lexical stored content can remain usable when the
+                        // optional canonical context reader is unavailable.
+                        tracing::warn!(
+                            error = %error,
+                            "answer-pack context unavailable; retaining ranked search evidence"
+                        );
+                        (Vec::new(), true)
                     }
-                })
+                };
+            Ok((result, completed_mode, context, context_unavailable))
         };
-        if structured_pack {
-            match run_read_only_search_worker(pack_budget.remaining_ms(), search_task)? {
-                Some(result) => result,
-                None => {
-                    hard_deadline_reached = true;
-                    skipped_sections.push("search".to_string());
-                    empty_search_result()
-                }
-            }
+        let completed = if bounded_pack {
+            run_read_only_search_worker(pack_budget.remaining_ms(), search_task)?
         } else {
-            search_task()?
+            Some(search_task()?)
+        };
+        if let Some((result, mut completed_mode, context, context_unavailable)) = completed {
+            completed_mode.semantic_work_completed = matches!(
+                completed_mode.realized,
+                SearchMode::Semantic | SearchMode::Hybrid
+            );
+            mode_meta = completed_mode;
+            answer_context = context;
+            if context_unavailable {
+                effective["answer_context"] = serde_json::json!("unavailable");
+            }
+            result
+        } else {
+            if !structured_pack || strict_semantic {
+                return Err(search_timeout_error(
+                    pack_budget.total_ms(),
+                    "during pack search",
+                ));
+            }
+            hard_deadline_reached = true;
+            skipped_sections.push("search".to_string());
+            empty_search_result()
         }
     };
 
     let query_term_count = pack_query_term_count(query);
     let query_phrase_count = pack_query_phrase_count(query);
     let source_explicitly_requested = source.is_some() || sessions_from.is_some();
-    let candidates = result
+    let mut candidates = result
         .hits
         .iter()
         .enumerate()
@@ -36642,11 +37609,63 @@ fn run_cli_pack(
                 query_term_count,
                 query_phrase_count,
             );
-            candidate.hybrid_rank = Some(index + 1);
+            match mode_meta.realized {
+                SearchMode::Lexical => {
+                    // Retain the existing lexical pack's reciprocal-rank
+                    // signal as well as its raw lexical score.
+                    candidate.hybrid_rank = Some(index + 1);
+                }
+                SearchMode::Semantic => {
+                    candidate.semantic_score = candidate.lexical_score.take();
+                }
+                SearchMode::Hybrid => {
+                    // A hybrid hit carries a fused score, not either leg's
+                    // raw score. Preserve its combined rank as the signal.
+                    candidate.lexical_score = None;
+                    candidate.hybrid_rank = Some(index + 1);
+                }
+            }
             candidate.source_explicitly_requested = source_explicitly_requested;
             candidate
         })
         .collect::<Vec<_>>();
+
+    // Canonical context has its own small hard bound and never displaces an
+    // engine-ranked retrieval slot. Its match type prevents ordinary ranking
+    // from treating an unqueried neighbor as an independent search match.
+    for (hit, stored_role) in answer_context {
+        let stored_role = stored_role.trim().to_ascii_lowercase();
+        if matches!(stored_role.as_str(), "system" | "developer") {
+            continue;
+        }
+        let mut candidate = crate::search::pack_planner::PackCandidate::from_search_hit(
+            &hit,
+            query_term_count,
+            query_phrase_count,
+        );
+        candidate.lexical_score = None;
+        candidate.semantic_score = None;
+        candidate.hybrid_rank = None;
+        candidate.match_type = "answer_context".to_string();
+        candidate.source_explicitly_requested = source_explicitly_requested;
+        // A stored assistant role does not itself prove a conclusion. Preserve
+        // that uncertainty while excluding actual tool payloads from decisions.
+        candidate.role = match stored_role.as_str() {
+            "tool" | "tool_result" | "tool-result" => PackEvidenceRole::ToolResult,
+            "tool_call" | "tool-call" => PackEvidenceRole::ToolCallArgument,
+            _ => PackEvidenceRole::Unknown,
+        };
+        if let Some(existing) = candidates
+            .iter_mut()
+            .find(|existing| existing.candidate_id == candidate.candidate_id)
+        {
+            if candidate.role != PackEvidenceRole::Unknown {
+                existing.role = candidate.role;
+            }
+            continue;
+        }
+        candidates.push(candidate);
+    }
 
     let generated_at_ms = Utc::now().timestamp_millis();
     let realized_explain_selection = if explain_selection && !pack_budget.is_healthy() {
@@ -36665,7 +37684,7 @@ fn run_cli_pack(
         include_skill_content,
     };
     let candidate_count = plan_request.candidates.len();
-    let mut plan = if structured_pack {
+    let mut plan = if bounded_pack {
         if pack_budget.is_exhausted() {
             hard_deadline_reached = true;
             skipped_sections.push("pack_planning".to_string());
@@ -36720,6 +37739,15 @@ fn run_cli_pack(
         );
         plan
     };
+    if (!structured_pack || strict_semantic)
+        && bounded_pack
+        && (hard_deadline_reached || pack_budget.is_exhausted())
+    {
+        return Err(search_timeout_error(
+            pack_budget.total_ms(),
+            "during pack planning",
+        ));
+    }
     if skipped_sections
         .iter()
         .any(|section| section == "pack_planning")
@@ -36810,15 +37838,23 @@ fn run_cli_pack(
             index_generation: search_self_heal
                 .indexed_docs
                 .map(|count| format!("indexed_docs:{count}")),
-            lexical_readiness: if rebuild_active {
+            lexical_readiness: if !lexical_admitted {
+                PackLexicalReadiness::Unknown
+            } else if rebuild_active {
                 PackLexicalReadiness::Rebuilding
             } else {
                 PackLexicalReadiness::Ready
             },
-            semantic_readiness: if mode_meta.fell_back_to_lexical() {
+            semantic_readiness: if mode_meta.semantic_refinement() {
+                PackSemanticReadiness::Joined
+            } else if mode_meta.fell_back_to_lexical() {
                 PackSemanticReadiness::FallbackLexical
-            } else {
+            } else if matches!(requested_mode, SearchMode::Lexical) {
                 PackSemanticReadiness::Disabled
+            } else {
+                // No completed semantic work and no lexical fallback: an
+                // empty scope or expired worker is not unavailable evidence.
+                PackSemanticReadiness::NotReported
             },
             active_rebuild: rebuild_active,
             lock_state: rebuild_active.then(|| "index-run-lock-active".to_string()),
@@ -36828,7 +37864,7 @@ fn run_cli_pack(
         },
     };
 
-    if !structured_pack {
+    if !bounded_pack {
         let correlation = crate::search::trust_correlation::build_for_cwd();
         let rendered = render_cli_pack_with_output_budget(
             plan,
@@ -36838,6 +37874,7 @@ fn run_cli_pack(
             start_time,
             &correlation,
         )?;
+        validate_pack_privacy()?;
         return write_cli_pack_output(&rendered);
     }
 
@@ -36875,6 +37912,12 @@ fn run_cli_pack(
         budget_fallback_answer_pack(&limits, candidate_count).map_err(pack_invalid_limit_error)?;
 
     let render_result = if pack_budget.is_exhausted() {
+        if !structured_pack || strict_semantic {
+            return Err(search_timeout_error(
+                pack_budget.total_ms(),
+                "before pack rendering",
+            ));
+        }
         hard_deadline_reached = true;
         if !skipped_sections
             .iter()
@@ -36911,6 +37954,12 @@ fn run_cli_pack(
         match receiver.recv_timeout(Duration::from_millis(pack_budget.remaining_ms().max(1))) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !structured_pack || strict_semantic {
+                    return Err(search_timeout_error(
+                        pack_budget.total_ms(),
+                        "during pack rendering",
+                    ));
+                }
                 hard_deadline_reached = true;
                 if !skipped_sections
                     .iter()
@@ -36941,9 +37990,16 @@ fn run_cli_pack(
         }
     };
     let rendered = render_result?;
+    if (!structured_pack || strict_semantic) && pack_budget.is_exhausted() {
+        return Err(search_timeout_error(
+            pack_budget.total_ms(),
+            "before pack output",
+        ));
+    }
     if fields.is_some() && matches!(render_format, PackRenderFormat::Jsonl) {
         eprintln!("Warning: --fields is ignored for pack JSONL output.");
     }
+    validate_pack_privacy()?;
     write_cli_pack_output(&rendered)
 }
 
@@ -36987,7 +38043,19 @@ fn render_cli_pack_with_output_budget(
                     PackRenderFormat::CompactJson => RobotFormat::Compact,
                     _ => RobotFormat::Toon,
                 };
-                encode_structured_value(value, format)?
+                if matches!(request.format, PackRenderFormat::Json) {
+                    let pretty = encode_structured_value(value.clone(), format)?;
+                    // Keep the complete payload before spending the evidence
+                    // budget on indentation. Include the newline that the
+                    // final admission below adds to either JSON encoding.
+                    if pretty.chars().count().saturating_add(1).div_ceil(4) <= token_limit {
+                        pretty
+                    } else {
+                        encode_structured_value(value, RobotFormat::Compact)?
+                    }
+                } else {
+                    encode_structured_value(value, format)?
+                }
             }
             PackRenderFormat::Jsonl | PackRenderFormat::Markdown => {
                 render_answer_pack_with_correlation(&plan, &request, correlation)
@@ -37475,7 +38543,27 @@ mod pack_field_mask_tests {
             )
             .unwrap();
             assert_eq!(exact, output);
-            boundary.diagnostics.budget.max_output_tokens_with_overflow = tokens - 1;
+            let minimum_tokens = if matches!(format, PackRenderFormat::Json) {
+                let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+                let compact = format!("{}\n", serde_json::to_string(&value).unwrap());
+                let compact_tokens = compact.chars().count().div_ceil(4);
+                assert!(compact_tokens < tokens);
+                boundary.diagnostics.budget.max_output_tokens_with_overflow = compact_tokens;
+                let exact_compact = render_cli_pack_with_output_budget(
+                    boundary.clone(),
+                    request.clone(),
+                    None,
+                    false,
+                    Instant::now(),
+                    &correlation,
+                )
+                .unwrap();
+                assert_eq!(exact_compact, compact);
+                compact_tokens
+            } else {
+                tokens
+            };
+            boundary.diagnostics.budget.max_output_tokens_with_overflow = minimum_tokens - 1;
             let error = render_cli_pack_with_output_budget(
                 boundary,
                 request,
@@ -37488,6 +38576,82 @@ mod pack_field_mask_tests {
             assert_eq!(error.kind, "pack-budget-too-small");
             assert_eq!(error.code, 2);
             assert!(!error.retryable);
+        }
+    }
+
+    #[test]
+    fn pack_json_budget_preserves_evidence_before_indentation() {
+        use crate::search::pack_planner::{
+            PackCandidate, PackPlanRequest, PackRenderFormat, PackRenderRequest,
+        };
+        let hit = crate::search::query::SearchHit {
+            title: String::new(),
+            snippet: String::new(),
+            source_path: "/sessions/pack-budget.jsonl".to_string(),
+            content: "Useful quoted \"matrix\" evidence with Unicode 界😀 and a newline\n"
+                .to_string(),
+            content_hash: 7,
+            conversation_id: Some(42),
+            line_number: Some(3),
+            score: 1.0,
+            agent: "codex".to_string(),
+            workspace: "/project".to_string(),
+            workspace_original: None,
+            created_at: None,
+            match_type: crate::search::query::MatchType::Exact,
+            source_id: "local".to_string(),
+            origin_kind: "local".to_string(),
+            origin_host: None,
+        };
+        let candidate = PackCandidate::from_search_hit(&hit, 1, 0);
+        let plan = crate::search::pack_planner::plan_answer_pack(PackPlanRequest {
+            candidates: vec![candidate],
+            ..PackPlanRequest::default()
+        })
+        .unwrap();
+        assert_eq!(plan.evidence.len(), 1);
+        let mut request = PackRenderRequest {
+            format: PackRenderFormat::Json,
+            query_text: "matrix".to_string(),
+            ..PackRenderRequest::default()
+        };
+        request.budget.timed_out = true;
+        let correlation = crate::search::trust_correlation::CorrelationIndex::default();
+        let pretty = render_cli_pack_with_output_budget(
+            plan.clone(),
+            request.clone(),
+            None,
+            true,
+            Instant::now(),
+            &correlation,
+        )
+        .unwrap();
+        let expected: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        let compact = format!("{}\n", serde_json::to_string(&expected).unwrap());
+        let token_limit = compact.chars().count().div_ceil(4);
+        assert!(pretty.chars().count().div_ceil(4) > token_limit);
+        let mut bounded_plan = plan;
+        bounded_plan
+            .diagnostics
+            .budget
+            .max_output_tokens_with_overflow = token_limit;
+        for require_evidence in [false, true] {
+            let actual = render_cli_pack_with_output_budget(
+                bounded_plan.clone(),
+                request.clone(),
+                None,
+                require_evidence,
+                Instant::now(),
+                &correlation,
+            )
+            .unwrap();
+            assert_eq!(actual, compact);
+            let value: serde_json::Value = serde_json::from_str(&actual).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(value["evidence"][0]["excerpt"], hit.content);
+            assert_eq!(value["evidence"][0]["excerpt_truncated"], false);
+            assert_eq!(value["omitted"]["count"], 0);
+            assert_eq!(value["_meta"]["format"], "json");
         }
     }
 
@@ -39287,8 +40451,12 @@ fn output_robot_results(
     if coverage_on_diagnostics && let Some(coverage) = &search_mode_meta.semantic_coverage {
         eprintln!("{}", serde_json::json!({"semantic_coverage": coverage}));
     }
-    let include_meta =
-        include_meta || (search_mode_meta.semantic_coverage.is_some() && !coverage_on_diagnostics);
+    if coverage_on_diagnostics && let Some(titles) = &result.title_search {
+        eprintln!("{}", serde_json::json!({"title_search": titles}));
+    }
+    let include_meta = include_meta
+        || ((search_mode_meta.semantic_coverage.is_some() || result.title_search.is_some())
+            && !coverage_on_diagnostics);
 
     if matches!(format, RobotFormat::Sessions) {
         // Output unique session paths only, one per line.
@@ -39905,6 +41073,9 @@ fn output_robot_results(
                 if let Some(coverage) = &search_mode_meta.semantic_coverage {
                     meta["semantic_coverage"] = serde_json::json!(coverage);
                 }
+                if let Some(titles) = &result.title_search {
+                    meta["title_search"] = serde_json::json!(titles);
+                }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut m) = meta
                 {
@@ -40059,6 +41230,9 @@ fn output_robot_results(
                 });
                 if let Some(coverage) = &search_mode_meta.semantic_coverage {
                     meta["_meta"]["semantic_coverage"] = serde_json::json!(coverage);
+                }
+                if let Some(titles) = &result.title_search {
+                    meta["_meta"]["title_search"] = serde_json::json!(titles);
                 }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut outer) = meta
@@ -40282,6 +41456,9 @@ fn output_robot_results(
                 if let Some(coverage) = &search_mode_meta.semantic_coverage {
                     meta["semantic_coverage"] = serde_json::json!(coverage);
                 }
+                if let Some(titles) = &result.title_search {
+                    meta["title_search"] = serde_json::json!(titles);
+                }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut m) = meta
                 {
@@ -40468,6 +41645,9 @@ fn output_robot_results(
                 });
                 if let Some(coverage) = &search_mode_meta.semantic_coverage {
                     meta["semantic_coverage"] = serde_json::json!(coverage);
+                }
+                if let Some(titles) = &result.title_search {
+                    meta["title_search"] = serde_json::json!(titles);
                 }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut m) = meta
@@ -52051,6 +53231,25 @@ fn doctor_raw_mirror_storage_metadata(
     )
 }
 
+fn doctor_raw_mirror_compression_supported(
+    compression: &DoctorRawMirrorCompressionEnvelope,
+    storage_kind: &str,
+    source_size_bytes: Option<u64>,
+) -> bool {
+    if compression.algorithm.is_some() {
+        return false;
+    }
+    match (storage_kind, compression.state.as_str()) {
+        ("whole_blob_v1" | "fixed_chunks_v1", "none") => compression
+            .uncompressed_size_bytes
+            .is_none_or(|size| source_size_bytes == Some(size)),
+        ("fixed_chunks_v2", "per_chunk") => {
+            source_size_bytes.is_some() && compression.uncompressed_size_bytes == source_size_bytes
+        }
+        _ => false,
+    }
+}
+
 fn doctor_raw_mirror_none_state() -> String {
     "none".to_string()
 }
@@ -52078,7 +53277,7 @@ fn doctor_raw_mirror_layout_report() -> DoctorRawMirrorLayoutReport {
         source_identity_scope: "manifest metadata records provider, source_id, origin_kind, origin_host, original path hash, and db_links back to archive conversations/messages".to_string(),
         db_link_contract: "db_links entries identify archived conversations without embedding raw session content in manifests".to_string(),
         case_insensitive_collision_behavior: "no original path segment is used as a storage directory; path identity is hashed from exact bytes, so case-folding filesystems cannot collide user paths".to_string(),
-        migration_contract: "schema_version and raw-mirror/vN keep future layouts side-by-side; v1 manifests without content_storage remain whole-blob captures, while new large-source manifests declare fixed_chunks_v1 metadata".to_string(),
+        migration_contract: "schema_version and raw-mirror/vN keep future layouts side-by-side; whole_blob_v1 and fixed_chunks_v1 captures remain readable without rewriting, while new chunked captures declare fixed_chunks_v2 with explicit per-chunk encoding and decoded content identity".to_string(),
     }
 }
 
@@ -52160,13 +53359,13 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
         compression_policy: DoctorRawMirrorCodecPolicyReport {
             default_state: "none",
             optional: true,
-            allowed_states: vec!["none", "compressed"],
+            allowed_states: vec!["none", "per_chunk"],
             required_metadata_fields: vec![
                 "state",
                 "algorithm",
                 "uncompressed_size_bytes",
             ],
-            raw_content_hash_scope: "blob_blake3 always names the stored bytes; compression metadata must preserve the uncompressed byte count for future verification",
+            raw_content_hash_scope: "blob_blake3 and blob_size_bytes always name stored bytes; fixed_chunks_v2 content_blake3 and content_size_bytes name decoded bytes, and full source verification hashes the reconstructed byte stream",
         },
         encryption_policy: DoctorRawMirrorEncryptionPolicyReport {
             default_state: "none",
@@ -52205,7 +53404,7 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
             default_robot_json_includes_raw_content: false,
             public_artifact_contract: "Pages, HTML exports, robot logs, and default support bundles must not include raw mirror bytes, exact source paths, prompts, attachment payloads, or decrypted/encrypted evidence blobs".to_string(),
         },
-        compression_contract: "v1 stores plain bytes by default; large sources use fixed_chunks_v1 content-addressed chunking without compression, while future compression must be declared in the compression envelope and preserve uncompressed size/hash metadata".to_string(),
+        compression_contract: "whole blobs and chunk descriptors remain plain; new fixed_chunks_v2 captures reuse verified plain chunks or store zstd when smaller, with per_chunk metadata and at most 4 MiB decoded per chunk; readers verify stored and decoded identities and preserve legacy capture bytes".to_string(),
         encryption_contract: "v1 stores unencrypted local evidence by default; future encryption must be explicit in the encryption envelope and must not weaken manifest integrity checks".to_string(),
         support_bundle_redaction_contract: "support bundles use redacted_original_path and original_path_blake3; raw bytes are not exported unless an operator explicitly asks for evidence export".to_string(),
         missing_upstream_semantics: "missing upstream provider files are distinct from missing cass mirror evidence; a verified mirror blob is preserved archive evidence even if the original source path was pruned".to_string(),
@@ -52681,6 +53880,23 @@ fn doctor_verify_raw_mirror_manifest(
         }
     }
 
+    if !doctor_raw_mirror_compression_supported(
+        &manifest.compression,
+        &storage_kind,
+        manifest.source_size_bytes,
+    ) || manifest.encryption.state != "none"
+        || manifest.encryption.algorithm.is_some()
+        || manifest.encryption.key_id.is_some()
+        || manifest.encryption.envelope_version.is_some()
+    {
+        status = "invalid_manifest".to_string();
+        invalid_reason = Some(
+            "raw mirror compression or encryption envelope is unsupported or inconsistent"
+                .to_string(),
+        );
+        verified_stored_blobs.clear();
+    }
+
     let original_path_blake3 = doctor_raw_mirror_original_path_blake3(&manifest.original_path);
     if original_path_blake3 != manifest.original_path_blake3 {
         invalid_reason = Some("original_path_blake3 does not match original_path".to_string());
@@ -52993,16 +54209,21 @@ fn doctor_raw_mirror_amplification_version_from_manifest_path(
     if manifest.manifest_blake3.as_deref() != Some(computed_manifest_blake3.as_str()) {
         return None;
     }
+    let (storage_kind, _, _) = doctor_raw_mirror_storage_metadata(&manifest);
+    if !doctor_raw_mirror_compression_supported(
+        &manifest.compression,
+        &storage_kind,
+        manifest.source_size_bytes,
+    ) || manifest.encryption.state != "none"
+        || manifest.encryption.algorithm.is_some()
+        || manifest.encryption.key_id.is_some()
+        || manifest.encryption.envelope_version.is_some()
+    {
+        return None;
+    }
     let mut stored_blobs = vec![(manifest.blob_blake3.clone(), manifest.blob_size_bytes)];
     let expected_content_blake3 = if let Some(storage) = manifest.content_storage.as_ref() {
-        if storage.get("kind").and_then(serde_json::Value::as_str) != Some("fixed_chunks_v1")
-            || storage
-                .get("content_hash_algorithm")
-                .and_then(serde_json::Value::as_str)
-                != Some(DOCTOR_RAW_MIRROR_HASH_ALGORITHM)
-        {
-            return None;
-        }
+        crate::raw_mirror::validate_content_storage_metadata(storage).ok()?;
         let content_blake3 = storage
             .get("content_blake3")
             .and_then(serde_json::Value::as_str)?;
@@ -53036,15 +54257,19 @@ fn doctor_raw_mirror_amplification_version_from_manifest_path(
             let chunk_blob_size_bytes = chunk
                 .get("blob_size_bytes")
                 .and_then(serde_json::Value::as_u64)?;
+            let chunk_content_size_bytes = chunk
+                .get("content_size_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(chunk_blob_size_bytes);
             let is_last = index + 1 == chunks.len();
             if chunk_blob_size_bytes == 0
-                || chunk_blob_size_bytes > declared_chunk_size_bytes
-                || (!is_last && chunk_blob_size_bytes != declared_chunk_size_bytes)
+                || chunk_content_size_bytes > declared_chunk_size_bytes
+                || (!is_last && chunk_content_size_bytes != declared_chunk_size_bytes)
             {
                 return None;
             }
             reconstructed_size_bytes =
-                reconstructed_size_bytes.checked_add(chunk_blob_size_bytes)?;
+                reconstructed_size_bytes.checked_add(chunk_content_size_bytes)?;
             if doctor_raw_mirror_blob_relative_path(chunk_blake3)?.as_str() != chunk_relative_path {
                 return None;
             }
@@ -53271,15 +54496,34 @@ fn doctor_raw_mirror_estimated_verification_bytes(manifest_entries: &[(PathBuf, 
             continue;
         };
         estimated_bytes = estimated_bytes.saturating_add(manifest.blob_size_bytes);
-        if manifest.content_storage.is_some() {
-            // Chunked verification reads the manifest a second time through the
-            // raw-mirror validator. The descriptor is read three times total:
-            // once by doctor, then once for its raw checksum and once for typed
-            // descriptor parsing. Chunk bytes are streamed once in source order.
+        if let Some(storage) = &manifest.content_storage {
+            // Preserve the conservative descriptor allowance and cover both
+            // physical input and decoded hashing work. A valid compressed frame
+            // can be larger than its decoded content even though capture only
+            // chooses compression when it saves space.
+            let stored_chunk_bytes = storage
+                .get("chunks")
+                .and_then(serde_json::Value::as_array)
+                .map(|chunks| {
+                    chunks.iter().fold(0_u64, |total, chunk| {
+                        total.saturating_add(
+                            chunk
+                                .get("blob_size_bytes")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or_default(),
+                        )
+                    })
+                })
+                .unwrap_or_default();
             estimated_bytes = estimated_bytes
                 .saturating_add(metadata.len())
                 .saturating_add(manifest.blob_size_bytes.saturating_mul(2))
-                .saturating_add(manifest.source_size_bytes.unwrap_or_default());
+                .saturating_add(
+                    manifest
+                        .source_size_bytes
+                        .unwrap_or_default()
+                        .max(stored_chunk_bytes),
+                );
         }
     }
     estimated_bytes
@@ -53953,7 +55197,11 @@ fn build_doctor_archive_scan_context(data_dir: &Path, db_path: &Path) -> DoctorA
         }));
     }
     for manifest in &raw_mirror.manifests {
-        let compression_ok = matches!(manifest.compression_state.as_str(), "none" | "compressed");
+        let compression_ok = doctor_raw_mirror_compression_supported(
+            &manifest.compression,
+            &manifest.storage_kind,
+            manifest.source_size_bytes,
+        );
         let encryption_ok = matches!(manifest.encryption_state.as_str(), "none" | "encrypted");
         if !compression_ok || !encryption_ok {
             findings.push(doctor_archive_finding(DoctorArchiveFindingInput {
@@ -55351,12 +56599,13 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
         source_path.as_deref(),
     );
 
-    if matches!(provider.as_str(), "shelley" | "grok_bot" | "pi_durable") {
+    if crate::raw_mirror::is_sensitive_container_provider(&provider) {
         receipt.action = "disabled_sensitive_container".to_string();
         receipt.warnings.push(
             match provider.as_str() {
                 "shelley" => "Shelley stores credentials and application settings alongside conversations. Raw mirror capture and linking are disabled; index the original local database directly with CASS_SHELLEY_DB or a local source path.",
                 "grok_bot" => "Grok Bot replicas mix chat with secret and approval payloads. Raw mirror capture and linking are disabled; index the original local replica directly with CASS_GROK_BOT_DATA_ROOT.",
+                "zcode" => "ZCode databases mix conversations with local settings and runtime prompt snapshots. Raw mirror capture and linking are disabled; index the original database with ZCODE_SESSION_DB_PATH or a local source path.",
                 _ => "Pi durable stores keep system prompts, agent instructions, task checkpoints and application documents alongside conversations. Raw mirror capture and linking are disabled; index the original store directly (default <agent dir>/experimental/durable-sessions, agent dir from PI_CODING_AGENT_DIR) or a local source path.",
             }
             .to_string(),
@@ -55393,6 +56642,31 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
             "archive row source_path is relative; doctor refuses to resolve it against the current working directory".to_string(),
         );
         return receipt;
+    }
+
+    // An explicit source can have been classified under another provider.
+    // Check its physical identity before hashing, linking or recapturing it.
+    if crate::connectors::zcode::owns_path(path)
+        || std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+    {
+        match crate::raw_mirror::zcode_source_is_sensitive(path) {
+            Ok(true) => {
+                receipt.action = "disabled_sensitive_container".to_string();
+                receipt.warnings.push(
+                    "ZCode store identity forbids raw mirror capture and linking, regardless of the archived provider label.".to_string(),
+                );
+                return receipt;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                receipt.action = "source_content_unverified_db_projection_only".to_string();
+                receipt.db_projection_only = true;
+                receipt.warnings.push(format!(
+                    "raw-mirror container privacy could not be verified; source bytes were not copied or linked: {error}"
+                ));
+                return receipt;
+            }
+        }
     }
 
     let source_key = doctor_raw_mirror_backfill_source_key(
@@ -57592,9 +58866,14 @@ fn doctor_candidate_read_verified_raw_mirror_blob(
             manifest.manifest_id
         ));
     }
-    if manifest.compression_state != "none" || manifest.encryption_state != "none" {
+    if !doctor_raw_mirror_compression_supported(
+        &manifest.compression,
+        &manifest.storage_kind,
+        manifest.source_size_bytes,
+    ) || manifest.encryption_state != "none"
+    {
         return Err(format!(
-            "raw mirror manifest {} uses compression_state={} encryption_state={} and cannot be reconstructed by the v1 raw parser",
+            "raw mirror manifest {} uses unsupported compression_state={} encryption_state={} for reconstruction",
             manifest.manifest_id, manifest.compression_state, manifest.encryption_state
         ));
     }
@@ -57860,6 +59139,14 @@ impl DoctorConnectorReparse {
         if manifest.origin_kind != "local" {
             return Err(format!("its origin is {}, not local", manifest.origin_kind));
         }
+        let mut manifest_components = Path::new(&manifest.manifest_id).components();
+        if !matches!(
+            (manifest_components.next(), manifest_components.next()),
+            (Some(std::path::Component::Normal(name)), None)
+                if name == std::ffi::OsStr::new(&manifest.manifest_id)
+        ) {
+            return Err("its manifest id is not a single safe path component".to_string());
+        }
         let provider = match doctor_normalized_provider_slug(&manifest.provider).as_str() {
             // The connector registry keys Claude Code as `claude`.
             "claude_code" => "claude".to_string(),
@@ -57894,6 +59181,15 @@ impl DoctorConnectorReparse {
                 "it is outside every root the {provider} connector detects"
             ));
         };
+        // A lexical prefix alone admits paths such as root/../outside.
+        // The original source may no longer exist, so validate components
+        // instead of canonicalizing it or following its current filesystem.
+        if relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err("its source path escapes the detected connector root".to_string());
+        }
         let staged_dir = self.scratch.path().join(&manifest.manifest_id);
         let staged_root = staged_dir.join("root");
         let staged = staged_root.join(relative);
@@ -57901,7 +59197,17 @@ impl DoctorConnectorReparse {
             .parent()
             .ok_or_else(|| "its staged copy has no parent directory".to_string())?;
         std::fs::create_dir_all(parent)
-            .and_then(|()| std::fs::write(&staged, bytes))
+            .and_then(|()| {
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&staged)?;
+                file.write_all(bytes)
+            })
             .map_err(|err| format!("staging a copy for its connector failed: {err}"))?;
         let ctx = crate::connectors::ScanContext::with_roots(
             staged_dir.join("data"),
@@ -57926,6 +59232,12 @@ impl DoctorConnectorReparse {
                     canonical_root
                         .as_deref()
                         .and_then(|root| conversation.source_path.strip_prefix(root).ok())
+                })
+                .filter(|relative| {
+                    relative.components().next().is_some()
+                        && relative.components().all(|component| {
+                            matches!(component, std::path::Component::Normal(_))
+                        })
                 })
                 .map(Path::to_path_buf)
                 .ok_or_else(|| {
@@ -57974,6 +59286,175 @@ fn doctor_connector_reparse_reports_why_a_source_keeps_the_line_salvage() {
     assert!(
         outside.contains("outside every root the codex connector detects"),
         "{outside}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_connector_reparse_rejects_path_escapes_before_staging() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original_root = dir.path().join("original-codex");
+    let mut reparse = DoctorConnectorReparse::new(dir.path()).expect("scratch directory");
+    reparse.providers.insert(
+        "codex".to_string(),
+        Some((
+            Box::new(crate::connectors::codex::CodexConnector::new()),
+            vec![original_root.clone()],
+        )),
+    );
+    let mut manifest = doctor_raw_mirror_invalid_manifest_report(
+        dir.path(),
+        &dir.path().join("manifest.json"),
+        String::new(),
+    );
+    manifest.provider = "codex".to_string();
+    manifest.origin_kind = "local".to_string();
+    manifest.manifest_id = "contained-manifest".to_string();
+    manifest.original_path = original_root.join("../escaped.jsonl").display().to_string();
+
+    let error = reparse
+        .conversations(&manifest, b"private evidence")
+        .unwrap_err();
+    assert!(error.contains("source path escapes"), "{error}");
+    assert!(
+        std::fs::read_dir(reparse.scratch.path())
+            .expect("read scratch directory")
+            .next()
+            .is_none(),
+        "rejected source paths must create no staged directories or files"
+    );
+    assert!(!dir.path().join("escaped.jsonl").exists());
+
+    manifest.original_path = original_root
+        .join("sessions/rollout-contained.jsonl")
+        .display()
+        .to_string();
+    for unsafe_id in [
+        "",
+        ".",
+        "..",
+        "../escaped",
+        "nested/id",
+        "/absolute",
+        "valid/.",
+    ] {
+        manifest.manifest_id = unsafe_id.to_string();
+        let error = reparse
+            .conversations(&manifest, b"private evidence")
+            .unwrap_err();
+        assert!(error.contains("manifest id"), "{unsafe_id:?}: {error}");
+        assert!(
+            std::fs::read_dir(reparse.scratch.path())
+                .expect("read scratch directory")
+                .next()
+                .is_none(),
+            "rejected manifest ids must create no staged directories or files"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_connector_reparse_keeps_identity_and_never_overwrites_staged_sources() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original_root = dir.path().join("original-codex");
+    let relative = Path::new("sessions")
+        .join("2026/04/23")
+        .join("rollout-contained.jsonl");
+    let original = original_root.join(&relative);
+    std::fs::create_dir_all(original.parent().expect("original parent"))
+        .expect("create original parent");
+    let original_sentinel = b"original source must not be read or overwritten";
+    std::fs::write(&original, original_sentinel).expect("write original sentinel");
+    let mirrored = br#"{"type":"session_meta","timestamp":"2026-04-23T10:00:00Z","payload":{"id":"contained-session","cwd":"/synthetic/doctor-staging","cli_version":"0.42.0"}}
+{"type":"response_item","timestamp":"2026-04-23T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"verified mirrored question"}]}}
+{"type":"response_item","timestamp":"2026-04-23T10:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"verified mirrored answer"}]}}
+"#;
+    let mut reparse = DoctorConnectorReparse::new(dir.path()).expect("scratch directory");
+    reparse.providers.insert(
+        "codex".to_string(),
+        Some((
+            Box::new(crate::connectors::codex::CodexConnector::new()),
+            vec![original_root],
+        )),
+    );
+    let mut manifest = doctor_raw_mirror_invalid_manifest_report(
+        dir.path(),
+        &dir.path().join("manifest.json"),
+        String::new(),
+    );
+    manifest.provider = "codex".to_string();
+    manifest.origin_kind = "local".to_string();
+    manifest.manifest_id = "contained-manifest".to_string();
+    manifest.original_path = original.display().to_string();
+
+    let conversations = reparse
+        .conversations(&manifest, mirrored)
+        .expect("real Codex connector parses the staged mirror");
+    assert_eq!(conversations.len(), 1);
+    let conversation = &conversations[0];
+    let expected_external_id = Path::new("2026/04/23").join("rollout-contained");
+    assert_eq!(
+        conversation.external_id.as_deref().map(Path::new),
+        Some(expected_external_id.as_path())
+    );
+    assert_eq!(conversation.source_path, original);
+    assert_eq!(conversation.agent_slug, "codex");
+    assert_eq!(
+        conversation.title.as_deref(),
+        Some("verified mirrored question")
+    );
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.messages[0].role, "user");
+    assert_eq!(
+        conversation.messages[0].content,
+        "verified mirrored question"
+    );
+    assert_eq!(conversation.messages[1].role, "assistant");
+    assert_eq!(conversation.messages[1].content, "verified mirrored answer");
+    assert_eq!(
+        conversation.metadata["cass"]["origin"]["source_id"],
+        "local"
+    );
+    assert_eq!(conversation.metadata["cass"]["origin"]["kind"], "local");
+    assert_eq!(
+        std::fs::read(&original).expect("read untouched original"),
+        original_sentinel
+    );
+
+    let staged = reparse
+        .scratch
+        .path()
+        .join(&manifest.manifest_id)
+        .join("root")
+        .join(&relative);
+    assert_eq!(
+        std::fs::read(&staged).expect("read staged mirror"),
+        mirrored
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&staged)
+                .expect("staged metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let error = reparse
+        .conversations(&manifest, b"must not replace the staged mirror")
+        .unwrap_err();
+    assert!(error.contains("staging a copy"), "{error}");
+    assert_eq!(
+        std::fs::read(&staged).expect("read preserved staged mirror"),
+        mirrored
+    );
+    assert_eq!(
+        std::fs::read(&original).expect("read preserved original"),
+        original_sentinel
     );
 }
 
@@ -84737,7 +86218,7 @@ paths = ["~/.claude/projects"]
         assert_eq!(report.summary.verified_blob_count, 5);
         let manifest = report.manifests.first().expect("chunked manifest report");
         assert_eq!(manifest.status, "verified");
-        assert_eq!(manifest.storage_kind, "fixed_chunks_v1");
+        assert_eq!(manifest.storage_kind, "fixed_chunks_v2");
         assert_eq!(manifest.chunk_count, 4);
         assert_eq!(
             manifest.source_content_blake3,
@@ -84753,7 +86234,7 @@ paths = ["~/.claude/projects"]
         let payload = serde_json::to_value(&report).expect("raw mirror report JSON");
         assert_eq!(
             payload["manifests"][0]["storage_kind"].as_str(),
-            Some("fixed_chunks_v1")
+            Some("fixed_chunks_v2")
         );
         assert_eq!(payload["manifests"][0]["chunk_count"].as_u64(), Some(4));
         assert!(
@@ -84766,7 +86247,120 @@ paths = ["~/.claude/projects"]
             std::fs::read(&source_path).expect("source remains untouched"),
             source_bytes
         );
-        assert_eq!(captured.storage_kind, "fixed_chunks_v1");
+        assert_eq!(captured.storage_kind, "fixed_chunks_v2");
+    }
+
+    #[test]
+    fn gh562_doctor_reconstructs_compressed_sources_and_refuses_later_blob_corruption() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("compressed-source.jsonl");
+        let source = b"{\"type\":\"message\",\"text\":\"preserved compressed private evidence\"}\n"
+            .repeat(1024);
+        std::fs::write(&source_path, &source).expect("write compressible source");
+        let captured = crate::raw_mirror::capture_source_file_with_chunk_policy(
+            crate::raw_mirror::RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider: "codex",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source_path,
+                db_links: &[],
+            },
+            1,
+            4096,
+        )
+        .expect("capture compressed source");
+        let root = doctor_raw_mirror_root(&data_dir);
+        let manifest_path = root.join(&captured.manifest_relative_path);
+        let encoded_manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("manifest"))
+                .expect("manifest JSON");
+        let compressed_chunk = encoded_manifest["content_storage"]["chunks"]
+            .as_array()
+            .expect("chunks")
+            .iter()
+            .find(|chunk| chunk["encoding"] == "zstd")
+            .expect("fixture must exercise the real compressed reader");
+
+        let report = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        assert_eq!(report.status, "verified");
+        let manifest = report.manifests.first().expect("compressed report");
+        assert_eq!(manifest.storage_kind, "fixed_chunks_v2");
+        assert_eq!(manifest.compression_state, "per_chunk");
+        assert_eq!(
+            manifest.compression.uncompressed_size_bytes,
+            Some(source.len() as u64)
+        );
+        assert!(doctor_raw_mirror_compression_supported(
+            &manifest.compression,
+            &manifest.storage_kind,
+            manifest.source_size_bytes,
+        ));
+        assert_eq!(
+            doctor_candidate_read_verified_raw_mirror_blob(&data_dir, manifest)
+                .expect("reconstruct compressed evidence"),
+            source
+        );
+        let metadata = doctor_raw_mirror_amplification_version_from_manifest_path(
+            &data_dir,
+            &root,
+            &manifest_path,
+        )
+        .expect("metadata-only inventory admits supported compressed chunks");
+        let reported_physical_bytes: u64 = metadata.stored_blobs.iter().map(|(_, size)| size).sum();
+        assert!(reported_physical_bytes < source.len() as u64);
+        let json = serde_json::to_string(&report).expect("report JSON");
+        assert!(!json.contains("preserved compressed private evidence"));
+
+        let blob_path = root.join(
+            compressed_chunk["blob_relative_path"]
+                .as_str()
+                .expect("compressed blob path"),
+        );
+        let mut bytes = std::fs::read(&blob_path).expect("stored frame");
+        bytes[0] ^= 1;
+        std::fs::write(&blob_path, bytes).expect("corrupt physical compressed bytes");
+        assert!(
+            doctor_candidate_read_verified_raw_mirror_blob(&data_dir, manifest).is_err(),
+            "a retained verified report cannot authorize changed stored bytes"
+        );
+        let corrupted = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        assert_eq!(corrupted.status, "warn");
+        assert!(!doctor_raw_mirror_manifest_is_verified(
+            &corrupted.manifests[0]
+        ));
+        assert_eq!(
+            std::fs::read(&source_path).expect("source untouched"),
+            source
+        );
+    }
+
+    #[test]
+    fn gh562_doctor_refuses_per_chunk_envelope_on_legacy_whole_blob() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("invalid-envelope.jsonl");
+        let bytes = b"{\"text\":\"unchanged evidence\"}\n";
+        let mut manifest =
+            raw_mirror_test_manifest(&data_dir, "codex", "local", &source_path, bytes, Vec::new());
+        manifest.compression.state = "per_chunk".to_string();
+        manifest.manifest_blake3 = Some(doctor_raw_mirror_manifest_blake3(&manifest));
+        let (_, manifest_path) = write_raw_mirror_test_manifest(&data_dir, &manifest, bytes);
+        let report = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        let invalid = &report.manifests[0];
+        assert_eq!(invalid.status, "invalid_manifest");
+        assert!(!doctor_raw_mirror_manifest_is_verified(invalid));
+        assert!(doctor_candidate_read_verified_raw_mirror_blob(&data_dir, invalid).is_err());
+        assert!(
+            doctor_raw_mirror_amplification_version_from_manifest_path(
+                &data_dir,
+                &doctor_raw_mirror_root(&data_dir),
+                &manifest_path,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -84905,7 +86499,7 @@ paths = ["~/.claude/projects"]
         );
         assert_eq!(
             reclassified_receipt.raw_mirror_storage_kind.as_deref(),
-            Some("fixed_chunks_v1")
+            Some("fixed_chunks_v2")
         );
         assert_eq!(reclassified_receipt.raw_mirror_chunk_count, Some(3));
 
@@ -85092,7 +86686,7 @@ paths = ["~/.claude/projects"]
         std::fs::write(&source_path, bytes).unwrap();
         let before = std::fs::metadata(&source_path).unwrap().modified().unwrap();
         let mut cache = HashMap::new();
-        for provider in ["shelley", "grok_bot", "pi_durable"] {
+        for provider in ["shelley", "grok_bot", "pi_durable", "zcode"] {
             for origin in ["local", "ssh"] {
                 for apply in [false, true] {
                     let candidate = DoctorRawMirrorBackfillCandidate {
@@ -85122,6 +86716,7 @@ paths = ["~/.claude/projects"]
                     let variable = match provider {
                         "shelley" => "CASS_SHELLEY_DB",
                         "grok_bot" => "CASS_GROK_BOT_DATA_ROOT",
+                        "zcode" => "ZCODE_SESSION_DB_PATH",
                         _ => "PI_CODING_AGENT_DIR",
                     };
                     assert!(
@@ -85169,6 +86764,57 @@ paths = ["~/.claude/projects"]
         );
         assert_eq!(receipt.action, "would_capture_live_source");
         assert!(doctor_raw_mirror_backfill_receipt_would_mutate(&receipt));
+    }
+
+    #[test]
+    fn gh573_doctor_refuses_zcode_marker_under_another_provider_label() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("copied-history.sqlite3");
+        let connection =
+            crate::franken_sync::Connection::open(source_path.to_string_lossy().as_ref())?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             CREATE TABLE zcode_database_identity (id TEXT PRIMARY KEY);
+             CREATE TABLE local_setting (value TEXT);
+             INSERT INTO local_setting VALUES ('private-settings-must-not-be-copied');",
+        )?;
+        connection.close()?;
+        let bytes = std::fs::read(&source_path)?;
+        let modified = std::fs::metadata(&source_path)?.modified()?;
+        let mut cache = HashMap::new();
+        for provider in ["opencode", "claude_code"] {
+            for apply in [false, true] {
+                let candidate = DoctorRawMirrorBackfillCandidate {
+                    conversation_id: 17,
+                    provider: provider.into(),
+                    source_path: Some(source_path.display().to_string()),
+                    source_id: "local".into(),
+                    origin_host: None,
+                    origin_kind: Some("local".into()),
+                    started_at_ms: None,
+                    message_count: 1,
+                };
+                let receipt = doctor_raw_mirror_backfill_candidate_receipt(
+                    &data_dir,
+                    &candidate,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &mut cache,
+                    apply,
+                );
+                assert_eq!(receipt.action, "disabled_sensitive_container");
+                assert!(!doctor_raw_mirror_backfill_receipt_would_mutate(&receipt));
+                assert!(!receipt.raw_source_captured);
+                assert!(!receipt.raw_mirror_db_linked);
+                assert!(receipt.source_stat_snapshot.is_none());
+            }
+        }
+        assert!(cache.is_empty());
+        assert!(!data_dir.exists());
+        assert_eq!(std::fs::read(&source_path)?, bytes);
+        assert_eq!(std::fs::metadata(&source_path)?.modified()?, modified);
+        Ok(())
     }
 
     #[test]
@@ -89693,30 +91339,6 @@ fn run_status(
     if deferred_conversations > 0 {
         warnings.push(watch_nomem_deferral_warning(deferred_conversations));
     }
-    let source_scan_overdue = state
-        .get("index")
-        .and_then(|i| i.get("source_scan_overdue"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if source_scan_overdue {
-        let age = state
-            .get("index")
-            .and_then(|i| i.get("source_scan_age_seconds"))
-            .and_then(serde_json::Value::as_u64);
-        let threshold = state
-            .get("index")
-            .and_then(|i| i.get("source_scan_threshold_seconds"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        warnings.push(match age {
-            Some(age) => format!(
-                "source scan is overdue: the last completed scan was {age}s ago (threshold {threshold}s); run 'cass index' to discover newly changed sessions"
-            ),
-            None => format!(
-                "source scan is overdue: no completed source scan is recorded (threshold {threshold}s); run 'cass index' to discover sessions"
-            ),
-        });
-    }
 
     if let Some(warning) = &raw_mirror_warning {
         warnings.push(warning.clone());
@@ -89812,19 +91434,7 @@ fn run_status(
     } else if index_empty_with_messages {
         Some("Run 'cass index --full' to populate the empty search index".to_string())
     } else if is_stale || pending_sessions > 0 {
-        let pending_msg = if pending_sessions > 0 {
-            format!(" ({pending_sessions} sessions pending)")
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "Run 'cass index' to refresh the index{pending_msg}"
-        ))
-    } else if source_scan_overdue {
-        Some(
-            "Run 'cass index' to scan source roots for newly changed sessions; the derived index is fresh but its source-scan watermark is overdue"
-                .to_string(),
-        )
+        Some(stale_index_recommended_action(&state, pending_sessions))
     } else if quarantined_conversations > 0 || deferred_conversations > 0 {
         ingest_quarantine_recommended_action
     } else if healthy && source_scan_overdue {
@@ -90076,37 +91686,6 @@ fn run_status(
             println!("  Warning: index has 0 documents but database has messages");
             if !canonical_archive_corrupt && !ingest_quarantine_critical {
                 println!("  Run 'cass index --full' to populate the search index");
-            }
-        }
-        if state
-            .get("index")
-            .and_then(|index| index.get("source_scan_known"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            let overdue = state
-                .get("index")
-                .and_then(|index| index.get("source_scan_overdue"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let age = state
-                .get("index")
-                .and_then(|index| index.get("source_scan_age_seconds"))
-                .and_then(serde_json::Value::as_u64);
-            let threshold = state
-                .get("index")
-                .and_then(|index| index.get("source_scan_threshold_seconds"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            match (overdue, age) {
-                (true, Some(age)) => println!(
-                    "  Source scan: overdue ({age}s ago; threshold {threshold}s) - run 'cass index'"
-                ),
-                (true, None) => println!(
-                    "  Source scan: overdue (none recorded; threshold {threshold}s) - run 'cass index'"
-                ),
-                (false, Some(age)) => println!("  Source scan: {age}s ago"),
-                (false, None) => {}
             }
         }
     } else if not_initialized {
@@ -90726,14 +92305,7 @@ fn run_triage(
     } else if index_empty_with_messages {
         Some("Run 'cass index --full' to populate the empty search index".to_string())
     } else if is_stale || pending_sessions > 0 {
-        let pending_msg = if pending_sessions > 0 {
-            format!(" ({pending_sessions} sessions pending)")
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "Run 'cass index' to refresh the index{pending_msg}"
-        ))
+        Some(stale_index_recommended_action(&state, pending_sessions))
     } else {
         semantic_recommended_action(&state, not_initialized)
     };
@@ -91346,30 +92918,6 @@ fn run_health(
     if deferred_conversations > 0 {
         warnings.push(watch_nomem_deferral_warning(deferred_conversations));
     }
-    let source_scan_overdue = state
-        .get("index")
-        .and_then(|index| index.get("source_scan_overdue"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if source_scan_overdue {
-        let age = state
-            .get("index")
-            .and_then(|index| index.get("source_scan_age_seconds"))
-            .and_then(serde_json::Value::as_u64);
-        let threshold = state
-            .get("index")
-            .and_then(|index| index.get("source_scan_threshold_seconds"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        warnings.push(match age {
-            Some(age) => format!(
-                "source scan is overdue: the last completed scan was {age}s ago (threshold {threshold}s); run 'cass index' to discover newly changed sessions"
-            ),
-            None => format!(
-                "source scan is overdue: no completed source scan is recorded (threshold {threshold}s); run 'cass index' to discover sessions"
-            ),
-        });
-    }
 
     if let Some(warning) = &raw_mirror_warning {
         warnings.push(warning.clone());
@@ -91435,11 +92983,6 @@ fn run_health(
         ingest_quarantine_recommended_action
     } else if !healthy {
         Some("Run 'cass status --json' for the exact readiness gap; run 'cass index --full' only for missing or stale derived search assets.".to_string())
-    } else if source_scan_overdue {
-        Some(
-            "Run 'cass index' to scan source roots for newly changed sessions; the derived index is fresh but its source-scan watermark is overdue"
-                .to_string(),
-        )
     } else {
         semantic_recommended_action(&state, not_initialized)
     };
@@ -92296,6 +93839,16 @@ mod cli_read_db_tests {
         (temp, db_path)
     }
 
+    /// Publish a real (empty) lexical generation. Since c5ad94ce9 a
+    /// scan-ahead watermark never overwrites a stronger `missing` verdict, so
+    /// scan-ahead staleness is observable only over an existing projection.
+    fn publish_empty_lexical_generation(data_dir: &Path) {
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let mut index = crate::search::tantivy::TantivyIndex::open_or_create(&index_path)
+            .expect("create real lexical generation");
+        index.commit().expect("publish lexical generation");
+    }
+
     /// zn1xn: a full index run that leaves the canonical FTS shadow half-built
     /// records a marker that `state_meta_json` (hence `index --json`/`status`)
     /// surfaces additively; a later repair clears it and the field is omitted.
@@ -92728,6 +94281,7 @@ mod cli_read_db_tests {
     #[test]
     fn status_state_marks_scan_ahead_of_projection_stale() {
         let (temp, db_path) = seed_cli_db();
+        publish_empty_lexical_generation(temp.path());
         {
             let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
             storage
@@ -92765,6 +94319,7 @@ mod cli_read_db_tests {
     #[test]
     fn health_and_status_agree_on_scan_ahead_of_projection_stale() {
         let (temp, db_path) = seed_cli_db();
+        publish_empty_lexical_generation(temp.path());
         {
             let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
             storage
@@ -92794,6 +94349,13 @@ mod cli_read_db_tests {
                 index.get("status").and_then(|v| v.as_str()),
                 Some("stale"),
                 "{label} must report status=stale on scan-ahead-of-projection"
+            );
+            assert!(
+                index
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|reason| reason.contains("last_scan_ts is newer")),
+                "{label} must name the scan/projection gap: {index:?}"
             );
         }
 
@@ -92880,6 +94442,8 @@ mod cli_read_db_tests {
         assert_eq!(clean["index"]["status"], "ready", "{clean}");
         assert_eq!(clean["pending"]["lexical_replay"], false);
         assert_eq!(clean["pending"]["watch_active"], true);
+        // GH #578: the root list is additive, present only while pending.
+        assert!(clean["pending"].get("lexical_replay_roots").is_none());
 
         {
             let storage = FrankenStorage::open(&db_path).expect("open debt writer");
@@ -92901,6 +94465,13 @@ mod cli_read_db_tests {
             assert_eq!(state["pending"]["lexical_replay"], true, "{state}");
             assert_eq!(state["pending"]["watch_active"], true);
             assert_eq!(state["pending"]["sessions"], 0);
+            // Undecodable debt names no root, so readiness keeps the
+            // generic advice rather than recommending a guessed command.
+            assert_eq!(
+                state["pending"]["lexical_replay_roots"],
+                serde_json::json!([]),
+                "{state}"
+            );
             assert_eq!(state["index"]["status"], "stale");
             assert_eq!(state["index"]["fresh"], false);
             assert_eq!(state["index"]["partial"], true);
@@ -99804,10 +101375,11 @@ fn session_coverage_provenance(
 #[derive(Debug)]
 struct SessionSummaryRecord {
     conversation_id: i64,
-    external_id: Option<String>,
     content_hash: Option<String>,
     source_path_session_count: Option<usize>,
     agent: String,
+    external_id: Option<String>,
+    id_matches: Vec<SessionIdMatch>,
     workspace: Option<PathBuf>,
     workspace_match_distance: Option<usize>,
     title: Option<String>,
@@ -99815,6 +101387,7 @@ struct SessionSummaryRecord {
     source_id: String,
     origin_host: Option<String>,
     started_at: Option<i64>,
+    ended_at: Option<i64>,
     modified_at: Option<i64>,
     size_bytes: Option<u64>,
     message_count: i64,
@@ -99825,21 +101398,211 @@ struct SessionSummaryRecord {
 #[derive(Debug, Serialize)]
 struct SessionSummaryEntry {
     conversation_id: i64,
-    external_id: Option<String>,
     content_hash: Option<String>,
     source_path_session_count: Option<usize>,
     path: String,
     workspace: Option<String>,
     agent: String,
+    external_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    id_matches: Vec<SessionIdMatch>,
     title: Option<String>,
     source_id: String,
     origin_host: Option<String>,
     modified: Option<String>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
     size_bytes: Option<u64>,
     message_count: i64,
     human_turns: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage_provenance: Option<SessionCoverageProvenance>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionIdMatchKind {
+    ExactExternalId,
+    ExternalIdSuffix,
+    SourcePathComponent,
+    SourceFileStem,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionIdMatch {
+    requested: String,
+    normalized: String,
+    kind: SessionIdMatchKind,
+}
+
+struct SessionIdSelector {
+    requested: String,
+    exact: String,
+    token: String,
+    agent: Option<&'static str>,
+}
+
+impl SessionIdSelector {
+    fn parse(raw: &str) -> CliResult<Self> {
+        let requested = raw.trim();
+        let (token, agent, is_uri) = if requested
+            .get(..16)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("codex://threads/"))
+        {
+            (
+                requested[16..].split(['?', '#']).next().unwrap_or(""),
+                Some("codex"),
+                true,
+            )
+        } else if requested
+            .get(..15)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("conversation://"))
+        {
+            (
+                requested[15..].split(['?', '#']).next().unwrap_or(""),
+                None,
+                true,
+            )
+        } else {
+            (requested, None, false)
+        };
+        let decoded = if is_uri {
+            let mut bytes = Vec::with_capacity(token.len());
+            let mut remaining = token.as_bytes();
+            while let Some((&byte, tail)) = remaining.split_first() {
+                if byte == b'%' {
+                    let hex = |byte: &u8| char::from(*byte).to_digit(16).map(|digit| digit as u8);
+                    let decoded_byte = tail.first().and_then(hex).zip(tail.get(1).and_then(hex));
+                    let Some((high, low)) = decoded_byte else {
+                        return Err(CliError::usage(
+                            "--id URI contains an invalid percent escape",
+                            None,
+                        ));
+                    };
+                    bytes.push((high << 4) | low);
+                    remaining = &tail[2..];
+                } else {
+                    bytes.push(byte);
+                    remaining = tail;
+                }
+            }
+            String::from_utf8(bytes)
+                .map_err(|_| CliError::usage("--id URI must contain valid UTF-8", None))?
+        } else {
+            token.to_string()
+        };
+        let token = decoded.as_str();
+        let exact = token;
+        let token = token
+            .strip_prefix("ide/")
+            .or_else(|| token.strip_prefix("main/"))
+            .unwrap_or(token);
+        if token.is_empty() || token.chars().any(char::is_control) {
+            return Err(CliError {
+                code: 2,
+                kind: CliErrorKind::Usage.kind_str(),
+                message: "--id requires a nonempty session ID or supported harness URI".into(),
+                hint: Some(
+                    "Use --id <external_id>, --id codex://threads/<id>, or --id conversation://<id>."
+                        .into(),
+                ),
+                retryable: false,
+            });
+        }
+        Ok(Self {
+            requested: requested.to_string(),
+            exact: exact.to_string(),
+            token: token.to_string(),
+            agent,
+        })
+    }
+
+    fn matches(
+        &self,
+        agent: &str,
+        external_id: Option<&str>,
+        source_path: &str,
+    ) -> Option<SessionIdMatch> {
+        if self.agent.is_some_and(|expected| expected != agent) {
+            return None;
+        }
+        let token_eq = |value: &str| {
+            value == self.token
+                || (looks_like_session_uuid(&self.token)
+                    && value.eq_ignore_ascii_case(&self.token))
+        };
+        let file_stem_matches = |value: &str| {
+            let stem = value
+                .strip_suffix(".jsonl.zst")
+                .or_else(|| value.strip_suffix(".jsonl"))
+                .or_else(|| value.strip_suffix(".json"))
+                .unwrap_or(value);
+            token_eq(stem)
+                // Codex rollout and Pi filenames prefix a complete UUID with
+                // a timestamp. Only complete UUID tokens admit this suffix;
+                // opaque IDs must not become substring searches.
+                || (looks_like_session_uuid(&self.token)
+                    && stem.len() > self.token.len()
+                    && stem
+                        .get(stem.len() - self.token.len()..)
+                        .is_some_and(token_eq)
+                    && stem
+                        .as_bytes()
+                        .get(stem.len() - self.token.len() - 1)
+                        .is_some_and(|byte| matches!(byte, b'-' | b'_')))
+        };
+        let kind = if external_id.is_some_and(|id| {
+            id == self.requested
+                || id == self.exact
+                || (looks_like_session_uuid(&self.exact)
+                    && id.eq_ignore_ascii_case(&self.exact))
+        }) {
+            SessionIdMatchKind::ExactExternalId
+        } else if external_id.is_some_and(|id| {
+            token_eq(id) || id.rsplit(['/', '\\']).next().is_some_and(file_stem_matches)
+        }) {
+            SessionIdMatchKind::ExternalIdSuffix
+        } else if source_path == self.requested
+            || source_path.split(['/', '\\']).any(token_eq)
+        {
+            SessionIdMatchKind::SourcePathComponent
+        } else if source_path
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(file_stem_matches)
+        {
+            SessionIdMatchKind::SourceFileStem
+        } else {
+            return None;
+        };
+        Some(SessionIdMatch {
+            requested: self.requested.clone(),
+            normalized: self.token.clone(),
+            kind,
+        })
+    }
+}
+
+fn compare_session_summaries(
+    left: &SessionSummaryRecord,
+    right: &SessionSummaryRecord,
+) -> std::cmp::Ordering {
+    left.id_matches
+        .iter()
+        .map(|matched| matched.kind)
+        .min()
+        .cmp(&right.id_matches.iter().map(|matched| matched.kind).min())
+        .then_with(|| {
+            left.workspace_match_distance
+                .unwrap_or(usize::MAX)
+                .cmp(&right.workspace_match_distance.unwrap_or(usize::MAX))
+        })
+        .then_with(|| right.modified_at.cmp(&left.modified_at))
+        .then_with(|| right.started_at.cmp(&left.started_at))
+        .then_with(|| left.source_path.cmp(&right.source_path))
+        .then_with(|| left.source_id.cmp(&right.source_id))
+        .then_with(|| left.agent.cmp(&right.agent))
+        .then_with(|| left.external_id.cmp(&right.external_id))
 }
 
 fn normalize_session_filter_path(path: &Path) -> CliResult<PathBuf> {
@@ -99917,8 +101680,12 @@ mod path_spelling_tests {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sessions(
     selection: SessionSelection<'_>,
+    ids: &[String],
+    agents: &[String],
+    source: Option<&str>,
     limit: Option<usize>,
     since: Option<&str>,
     data_dir_override: &Option<PathBuf>,
@@ -99933,12 +101700,19 @@ fn run_sessions(
         exact,
     } = selection;
 
-    // Parse flags before opening anything, so a bad value is a usage error
-    // even where no archive exists.
-    let since_ms: Option<i64> = match since {
-        None => None,
-        Some(raw) => Some(parse_search_time_bound("--since", raw, TimeBound::Since)?),
-    };
+    // Validate selectors before opening the archive, including on first run.
+    let since_ms = since
+        .map(|raw| parse_search_time_bound("--since", raw, TimeBound::Since))
+        .transpose()?;
+    let selectors = ids
+        .iter()
+        .map(|id| SessionIdSelector::parse(id))
+        .collect::<CliResult<Vec<_>>>()?;
+    let agents = normalize_agent_filters(agents)?;
+    if let Some(source_id) = source {
+        validate_followup_source_id(source_id, "cass sessions")?;
+    }
+    let source = canonical_followup_source_id(source);
     let conn = open_franken_analytics_db(data_dir_override, db_override.as_ref())?;
     let target_workspace = match (workspace, current) {
         (Some(path), _) => Some(normalize_session_filter_path(path)?),
@@ -99948,36 +101722,31 @@ fn run_sessions(
         )?),
         (None, false) => None,
     };
-    // Default to 1 only when --current is the actual workspace source
-    // (i.e., no explicit --workspace was provided).
     let current_determined_workspace = workspace.is_none() && current;
     let effective_limit = match limit {
         Some(0) => None,
         Some(n) => Some(n),
+        // Identity lookup must expose ambiguous candidates instead of choosing
+        // one implicitly. An explicit --limit still bounds the requested page.
+        None if !selectors.is_empty() => None,
         None if current_determined_workspace => Some(1),
         None => Some(10),
     };
-
-    // cass#323: enumerate conversations WITHOUT joining messages. The old
-    // single query LEFT JOINed the full messages table and GROUP BYed over
-    // it just to compute per-session message/human-turn counts, which made
-    // `sessions --limit 5` cost a full corpus aggregation (minutes of CPU
-    // and multi-GB peaks on large indexes). Counts are now backfilled after
-    // limit truncation, so only the N returned sessions ever touch the
-    // messages table (served by the (conversation_id, idx) unique index).
     let since_filter = if since_ms.is_some() {
-        // Sessions whose recorded activity window is unknown (both
-        // timestamps NULL) are retained here and re-checked against file
-        // mtime below, so a legacy undated-but-active session is not
-        // silently dropped by --since.
-        "WHERE COALESCE(c.ended_at, c.started_at) >= ?1
-              OR (c.ended_at IS NULL AND c.started_at IS NULL)"
+        "AND (COALESCE(c.ended_at, c.started_at) >= ?2
+              OR (c.ended_at IS NULL AND c.started_at IS NULL))"
     } else {
         ""
     };
-    // LEFT JOIN + COALESCE on agents so list_sessions still reports
-    // legacy conversations with NULL agent_id.
-    let sessions_select = "SELECT c.id,
+    let query_error = |e| CliError {
+        code: 9,
+        kind: CliErrorKind::DbQuery.kind_str(),
+        message: format!("Failed to list sessions: {e}"),
+        hint: None,
+        retryable: false,
+    };
+    let mut sessions: Vec<(i64, SessionSummaryRecord)> = if let Some(exact) = exact.as_ref() {
+        let sessions_select = "SELECT c.id,
                 COALESCE(a.slug, 'unknown') AS agent_slug,
                 w.path,
                 c.title,
@@ -99992,47 +101761,38 @@ fn run_sessions(
          LEFT JOIN agents a ON c.agent_id = a.id
          LEFT JOIN workspaces w ON c.workspace_id = w.id
          LEFT JOIN sources s ON c.source_id = s.id";
-    type SessionRow = (
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-    );
-    let query_sessions = |predicate: &str, params: &[ParamValue], order: &str| {
-        let sql = format!("{sessions_select} {predicate} {order}");
-        conn.query_map_collect(&sql, params, |row: &crate::franken_sync::Row| {
-            Ok((
-                row.get_typed(0)?,
-                row.get_typed(1)?,
-                row.get_typed(2)?,
-                row.get_typed(3)?,
-                row.get_typed(4)?,
-                row.get_typed(5)?,
-                row.get_typed(6)?,
-                row.get_typed(7)?,
-                row.get_typed(8)?,
-                row.get_typed(9)?,
-                row.get_typed(10)?,
-            ))
-        })
-    };
-    let query_error = |e| CliError {
-        code: 9,
-        kind: CliErrorKind::DbQuery.kind_str(),
-        message: format!("Failed to list sessions: {e}"),
-        hint: None,
-        retryable: false,
-    };
-    let rows: Vec<SessionRow> = if let Some(exact) = exact.as_ref() {
-        // Resolve the agent once, then seek the native provenance key before
-        // reading any session metadata. This does not enumerate the archive.
+        #[allow(clippy::type_complexity)]
+        type SessionRow = (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        );
+        let query_sessions = |predicate: &str, params: &[ParamValue], order: &str| {
+            let sql = format!("{sessions_select} {predicate} {order}");
+            conn.query_map_collect(&sql, params, |row: &crate::franken_sync::Row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                    row.get_typed(4)?,
+                    row.get_typed(5)?,
+                    row.get_typed(6)?,
+                    row.get_typed(7)?,
+                    row.get_typed(8)?,
+                    row.get_typed(9)?,
+                    row.get_typed(10)?,
+                ))
+            })
+        };
         let agent_ids: Vec<i64> = conn
             .query_map_collect(
                 "SELECT id FROM agents WHERE slug = ?1 LIMIT 2",
@@ -100067,7 +101827,7 @@ fn run_sessions(
             ),
             retryable: false,
         })?;
-        let mut selected = Vec::with_capacity(exact.external_ids.len());
+        let mut selected: Vec<SessionRow> = Vec::with_capacity(exact.external_ids.len());
         for external_id in &exact.external_ids {
             let ids: Vec<i64> = conn
                 .query_map_collect(
@@ -100081,8 +101841,6 @@ fn run_sessions(
                     |row: &crate::franken_sync::Row| row.get_typed(0),
                 )
                 .map_err(query_error)?;
-            // Check globally before the optional workspace constraint: a
-            // root must not conceal two rows with one native identity.
             if ids.len() > 1 {
                 return Err(CliError {
                     code: 2,
@@ -100142,20 +101900,127 @@ fn run_sessions(
             selected.extend(rows);
         }
         selected
+            .into_iter()
+            .map(
+                |(
+                    conversation_id,
+                    agent,
+                    workspace,
+                    title,
+                    source_path,
+                    source_id,
+                    origin_host,
+                    origin_kind,
+                    started_at,
+                    ended_at,
+                    external_id,
+                )| {
+                    let source_path_buf = PathBuf::from(&source_path);
+                    let origin_host = normalized_provenance_origin_host(origin_host.as_deref());
+                    let normalized_origin_kind = normalized_provenance_origin_kind(
+                        source_id.as_str(),
+                        origin_kind.as_deref(),
+                    );
+                    let metadata =
+                        if normalized_origin_kind == crate::sources::provenance::LOCAL_SOURCE_ID {
+                            std::fs::metadata(&source_path_buf).ok()
+                        } else {
+                            None
+                        };
+                    let modified_at = metadata
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .map(|ts| chrono::DateTime::<Utc>::from(ts).timestamp_millis());
+                    (
+                        conversation_id,
+                        SessionSummaryRecord {
+                            conversation_id,
+                            content_hash: None,
+                            source_path_session_count: None,
+                            agent,
+                            external_id,
+                            id_matches: Vec::new(),
+                            workspace: workspace.map(PathBuf::from),
+                            workspace_match_distance: None,
+                            title,
+                            source_path: source_path_buf,
+                            source_id,
+                            origin_host,
+                            started_at,
+                            ended_at,
+                            modified_at,
+                            size_bytes: metadata.as_ref().map(std::fs::Metadata::len),
+                            message_count: 0,
+                            human_turns: 0,
+                            coverage_provenance: None,
+                        },
+                    )
+                },
+            )
+            .collect()
     } else {
-        let since_params: Vec<ParamValue> = since_ms.map(ParamValue::from).into_iter().collect();
-        query_sessions(
-            since_filter,
-            &since_params,
-            "ORDER BY CASE WHEN c.started_at IS NULL THEN 1 ELSE 0 END, c.started_at DESC, c.id DESC",
-        )
-        .map_err(query_error)?
-    };
-
-    let mut sessions: Vec<(i64, bool, SessionSummaryRecord)> = rows
-        .into_iter()
-        .map(
-            |(
+        // Read bounded metadata pages, never a messages join or a full archive
+        // allocation. ID matching happens before filesystem stats and message
+        // counts. With a limit, only the best N candidates survive each page.
+        let mut last_id = None;
+        let mut paged: Vec<(i64, SessionSummaryRecord)> = Vec::new();
+        loop {
+            let comparison = if last_id.is_some() { ">" } else { ">=" };
+            let query = format!(
+                "SELECT c.id,
+                        COALESCE(a.slug, 'unknown'),
+                        w.path,
+                        c.title,
+                        c.source_path,
+                        COALESCE(c.source_id, 'local'),
+                        c.origin_host,
+                        s.kind,
+                        c.started_at,
+                        c.ended_at,
+                        c.external_id
+                 FROM conversations c
+                 LEFT JOIN agents a ON c.agent_id = a.id
+                 LEFT JOIN workspaces w ON c.workspace_id = w.id
+                 LEFT JOIN sources s ON c.source_id = s.id
+                 WHERE c.id {comparison} ?1 {since_filter}
+                 ORDER BY c.id LIMIT 256"
+            );
+            let mut params = vec![ParamValue::from(last_id.unwrap_or(i64::MIN))];
+            if let Some(since_ms) = since_ms {
+                params.push(ParamValue::from(since_ms));
+            }
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+            )> = conn
+                .query_map_collect(&query, &params, |row: &crate::franken_sync::Row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                        row.get_typed(5)?,
+                        row.get_typed(6)?,
+                        row.get_typed(7)?,
+                        row.get_typed(8)?,
+                        row.get_typed(9)?,
+                        row.get_typed(10)?,
+                    ))
+                })
+                .map_err(query_error)?;
+            let full_page = rows.len() == 256;
+            for (
                 conversation_id,
                 agent,
                 workspace,
@@ -100167,25 +102032,46 @@ fn run_sessions(
                 started_at,
                 ended_at,
                 external_id,
-            )| {
-                let source_path_buf = PathBuf::from(&source_path);
+            ) in rows
+            {
+                last_id = Some(conversation_id);
+                if !agents.is_empty() && !agents.contains(&agent) {
+                    continue;
+                }
+                let id_matches: Vec<_> = selectors
+                    .iter()
+                    .filter_map(|selector| {
+                        selector.matches(&agent, external_id.as_deref(), &source_path)
+                    })
+                    .collect();
+                if !selectors.is_empty() && id_matches.is_empty() {
+                    continue;
+                }
                 let origin_host = normalized_provenance_origin_host(origin_host.as_deref());
-                // Exact selection reports the literal stored source spelling;
-                // broad listing keeps its historical normalization.
-                let source_id = if exact.is_some() {
-                    source_id
-                } else {
-                    normalized_provenance_source_id(
-                        source_id.as_str(),
-                        origin_kind.as_deref(),
-                        origin_host.as_deref(),
-                    )
-                };
+                let source_id = normalized_provenance_source_id(
+                    source_id.as_str(),
+                    origin_kind.as_deref(),
+                    origin_host.as_deref(),
+                );
+                if source
+                    .as_ref()
+                    .is_some_and(|requested| requested != &source_id)
+                {
+                    continue;
+                }
+                let workspace = workspace.map(PathBuf::from);
+                let workspace_distance = target_workspace
+                    .as_deref()
+                    .and_then(|target| workspace_match_distance(workspace.as_deref(), target));
+                if target_workspace.is_some() && workspace_distance.is_none() {
+                    continue;
+                }
+                let source_path = PathBuf::from(source_path);
                 let normalized_origin_kind =
                     normalized_provenance_origin_kind(source_id.as_str(), origin_kind.as_deref());
                 let metadata =
                     if normalized_origin_kind == crate::sources::provenance::LOCAL_SOURCE_ID {
-                        std::fs::metadata(&source_path_buf).ok()
+                        std::fs::metadata(&source_path).ok()
                     } else {
                         None
                     };
@@ -100194,43 +102080,56 @@ fn run_sessions(
                     .and_then(|m| m.modified().ok())
                     .map(|ts| chrono::DateTime::<Utc>::from(ts).timestamp_millis());
 
-                let has_recorded_timestamp = started_at.is_some() || ended_at.is_some();
-                (
+                if started_at.is_none()
+                    && ended_at.is_none()
+                    && since_ms
+                        .zip(modified_at)
+                        .is_some_and(|(since, modified)| modified < since)
+                {
+                    continue;
+                }
+                paged.push((
                     conversation_id,
-                    has_recorded_timestamp,
                     SessionSummaryRecord {
                         conversation_id,
-                        external_id,
                         content_hash: None,
                         source_path_session_count: None,
                         agent,
-                        workspace: workspace.map(PathBuf::from),
-                        workspace_match_distance: None,
+                        external_id,
+                        id_matches,
+                        workspace,
+                        workspace_match_distance: workspace_distance,
                         title,
-                        source_path: source_path_buf,
+                        source_path,
                         source_id,
                         origin_host,
                         started_at,
+                        ended_at,
                         modified_at,
                         size_bytes: metadata.as_ref().map(std::fs::Metadata::len),
                         message_count: 0,
                         human_turns: 0,
                         coverage_provenance: None,
                     },
-                )
-            },
-        )
-        .collect();
+                ));
+            }
+            if let Some(limit) = effective_limit {
+                paged.sort_by(|(_, left), (_, right)| compare_session_summaries(left, right));
+                paged.truncate(limit);
+            }
+            if !full_page {
+                break;
+            }
+        }
+        paged
+    };
+    sessions.sort_by(|(_, left), (_, right)| compare_session_summaries(left, right));
 
-    // Importers may already have a legacy path-keyed record. Report whether
-    // that path is unambiguous across this archive, before workspace/limit
-    // filtering. A date-filtered SQL result cannot establish uniqueness.
-    if exact.is_some() {
-        // Exact selection cannot establish path uniqueness from its selected
-        // subset. Query every row sharing each selected path, across all roots,
-        // agents and sources, using the archive's source-path index.
+    // Report whether each surviving session's source_path is unambiguous across
+    // the archive (preserving importer path-keyed uniqueness checks).
+    if exact.is_some() || since_ms.is_none() {
         let mut path_counts = std::collections::HashMap::new();
-        for (_, _, session) in &mut sessions {
+        for (_, session) in &mut sessions {
             let source_path = session.source_path.to_string_lossy();
             let count = if let Some(count) = path_counts.get(source_path.as_ref()) {
                 *count
@@ -100248,67 +102147,10 @@ fn run_sessions(
             };
             session.source_path_session_count = Some(count);
         }
-    } else if since_ms.is_none() {
-        let mut path_counts = std::collections::HashMap::new();
-        for (_, _, session) in &sessions {
-            *path_counts
-                .entry(session.source_path.clone()) // ubs:ignore -- Counts own path keys before the subsequent mutable session pass.
-                .or_insert(0_usize) += 1;
-        }
-        for (_, _, session) in &mut sessions {
-            session.source_path_session_count = path_counts.get(&session.source_path).copied();
-        }
     }
 
-    if let Some(since_ms) = since_ms {
-        // Rows with a recorded timestamp already satisfied the SQL window
-        // filter. Undated conversations passed it unconditionally; resolve
-        // them against file mtime where one is available. Rows with no
-        // recorded timestamps AND no statable file are kept (fail open:
-        // --since must never hide a session it cannot date).
-        sessions.retain(|(_, has_recorded_timestamp, session)| {
-            if *has_recorded_timestamp {
-                return true;
-            }
-            match session.modified_at {
-                Some(modified_at) => modified_at >= since_ms,
-                None => true,
-            }
-        });
-    }
-
-    if let Some(target) = target_workspace.as_deref() {
-        for (_, _, session) in &mut sessions {
-            session.workspace_match_distance =
-                workspace_match_distance(session.workspace.as_deref(), target);
-        }
-        sessions.retain(|(_, _, session)| session.workspace_match_distance.is_some());
-    }
-
-    sessions.sort_by(|(_, _, left), (_, _, right)| {
-        left.workspace_match_distance
-            .unwrap_or(usize::MAX)
-            .cmp(&right.workspace_match_distance.unwrap_or(usize::MAX))
-            .then_with(|| right.modified_at.cmp(&left.modified_at))
-            .then_with(|| right.started_at.cmp(&left.started_at))
-            .then_with(|| left.source_path.cmp(&right.source_path))
-    });
-
-    if exact.is_none()
-        && let Some(limit) = effective_limit
-    {
-        sessions.truncate(limit);
-    }
-
-    // Backfill message/human-turn counts for the surviving sessions only.
-    // Deliberately NOT a SQL aggregate: the frankensqlite planner executes
-    // `SELECT COUNT(..) WHERE conversation_id = ?` as a full messages-table
-    // scan even under an INDEXED BY hint (verified via live backtraces on a
-    // 26 GB index). The plain indexed row-fetch shape below is the same one
-    // the hot per-conversation message paths use (see the EXPLAIN QUERY
-    // PLAN contract test in storage::sqlite), so each lookup is an indexed
-    // range scan on messages(conversation_id, idx) and the roles are
-    // tallied in Rust — cost scales with the returned page, not the corpus.
+    // Backfill message/human-turn counts and content_hash for surviving sessions
+    // using the indexed per-conversation range scan.
     let summarize_session_messages =
         |conversation_id: i64| -> Result<(i64, i64, String), crate::franken_sync::FrankenError> {
             let mut content_hash = blake3::Hasher::new();
@@ -100338,8 +102180,6 @@ fn run_sessions(
                 content_hash.finalize().to_hex().to_string(),
             ))
         };
-    // Read coverage only for surviving sessions, with a byte ceiling before
-    // hydration. Legacy stores without metadata columns retain their output.
     let columns = doctor_table_columns(&conn, "conversations");
     let json_column = if columns.contains("metadata_json") {
         "metadata_json"
@@ -100357,9 +102197,13 @@ fn run_sessions(
                 length(CAST({bin_column} AS BLOB))
          FROM conversations WHERE id = ?1"
     );
-    let sessions: Vec<SessionSummaryRecord> = sessions
+    let timestamp = |ts: Option<i64>| {
+        ts.and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
+            .map(|dt| dt.to_rfc3339())
+    };
+    let entries: Vec<SessionSummaryEntry> = sessions
         .into_iter()
-        .map(|(conversation_id, _, mut session)| {
+        .map(|(conversation_id, mut session)| {
             let (message_count, human_turns, content_hash) =
                 summarize_session_messages(conversation_id).map_err(|e| CliError {
                     code: 9,
@@ -100394,35 +102238,30 @@ fn run_sessions(
                     },
                 )
                 .map_err(query_error)?;
-            Ok(session)
+            Ok(SessionSummaryEntry {
+                conversation_id: session.conversation_id,
+                content_hash: session.content_hash,
+                source_path_session_count: session.source_path_session_count,
+                path: session.source_path.to_string_lossy().into_owned(),
+                workspace: session
+                    .workspace
+                    .map(|path| path.to_string_lossy().into_owned()),
+                agent: session.agent,
+                external_id: session.external_id,
+                id_matches: session.id_matches,
+                title: session.title,
+                source_id: session.source_id,
+                origin_host: session.origin_host,
+                modified: timestamp(session.modified_at),
+                started_at: timestamp(session.started_at),
+                ended_at: timestamp(session.ended_at),
+                size_bytes: session.size_bytes,
+                message_count: session.message_count,
+                human_turns: session.human_turns,
+                coverage_provenance: session.coverage_provenance,
+            })
         })
         .collect::<CliResult<Vec<_>>>()?;
-
-    let entries: Vec<SessionSummaryEntry> = sessions
-        .into_iter()
-        .map(|session| SessionSummaryEntry {
-            conversation_id: session.conversation_id,
-            external_id: session.external_id,
-            content_hash: session.content_hash,
-            source_path_session_count: session.source_path_session_count,
-            path: session.source_path.to_string_lossy().into_owned(),
-            workspace: session
-                .workspace
-                .map(|path| path.to_string_lossy().into_owned()),
-            agent: session.agent,
-            title: session.title,
-            source_id: session.source_id,
-            origin_host: session.origin_host,
-            modified: session.modified_at.and_then(|ts| {
-                chrono::DateTime::<Utc>::from_timestamp_millis(ts).map(|dt| dt.to_rfc3339())
-            }),
-            size_bytes: session.size_bytes,
-            message_count: session.message_count,
-            human_turns: session.human_turns,
-            coverage_provenance: session.coverage_provenance,
-        })
-        .collect();
-
     let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
         if matches!(fmt, RobotFormat::Sessions) {
             RobotFormat::Compact
@@ -100430,26 +102269,29 @@ fn run_sessions(
             fmt
         }
     });
-
     if let Some(fmt) = structured_format {
-        let payload = serde_json::json!({ "sessions": entries });
-        return output_structured_value(payload, fmt);
+        return output_structured_value(serde_json::json!({ "sessions": entries }), fmt);
     }
 
-    if let Some(target) = target_workspace {
+    if !selectors.is_empty() {
+        println!("Matching Sessions");
+    } else if let Some(target) = target_workspace {
         println!("Sessions for {}", target.display());
     } else {
         println!("Recent Sessions");
     }
     println!("{}", "─".repeat(72));
-
     if entries.is_empty() {
         println!("  No sessions found.");
         return Ok(());
     }
-
     for (idx, session) in entries.iter().enumerate() {
-        let modified = session.modified.as_deref().unwrap_or("-");
+        let modified = session
+            .modified
+            .as_deref()
+            .or(session.ended_at.as_deref())
+            .or(session.started_at.as_deref())
+            .unwrap_or("-");
         let workspace = session.workspace.as_deref().unwrap_or("-");
         let source_label = session
             .origin_host
@@ -100463,11 +102305,13 @@ fn run_sessions(
             session.message_count,
             session.human_turns
         );
+        if let Some(external_id) = session.external_id.as_deref() {
+            println!("    id: {}", external_id);
+        }
         println!("    workspace: {}", workspace);
         println!("    source: {}", source_label);
         println!("    path: {}", session.path);
     }
-
     Ok(())
 }
 
@@ -101697,6 +103541,21 @@ pub fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
             "CASS_AIDER_DATA_ROOT",
             None,
             "Override Aider session discovery root.",
+        ),
+        env_var_capability(
+            "ZCODE_SESSION_DB_PATH",
+            None,
+            "Override the ZCode CLI/Desktop session database; takes precedence over ZCODE_SESSION_DB and storage configuration.",
+        ),
+        env_var_capability(
+            "ZCODE_SESSION_DB",
+            None,
+            "Fallback ZCode session database override when ZCODE_SESSION_DB_PATH is unset.",
+        ),
+        env_var_capability(
+            "ZCODE_STORAGE_DIR",
+            Some("~/.zcode"),
+            "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base.",
         ),
         env_var_capability(
             "CASS_OMP_DATA_ROOT",
@@ -103485,6 +105344,19 @@ fn response_schema_pending_state() -> serde_json::Value {
         "properties": {
             "sessions": { "type": "integer" },
             "lexical_replay": { "type": ["boolean", "null"] },
+            // GH #578: present only while lexical_replay=true.
+            "lexical_replay_roots": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "connector": { "type": "string" },
+                        "source_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "full_index_clears": { "type": "boolean" }
+                    }
+                }
+            },
             "watch_active": { "type": "boolean" },
             "orphaned": { "type": "boolean" }
         }
@@ -106749,6 +108621,7 @@ fn response_schema_search_meta() -> serde_json::Value {
         // Truthful refinement level + typed fallback reason (bead .5.4).
         ("refinement_level", serde_json::json!({ "type": "string" })),
         ("semantic_coverage", response_schema_semantic_coverage()),
+        ("title_search", response_schema_opaque_object()),
         (
             "semantic_fallback_reason",
             serde_json::json!({ "type": ["string", "null"] }),
@@ -106961,7 +108834,7 @@ fn response_schema_pack() -> serde_json::Value {
                     "fallback_mode": { "type": ["string", "null"] },
                     "fallback_reason": {
                         "type": ["string", "null"],
-                        "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason; pack_enrichment_unavailable means pack itself selects evidence lexically). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
+                        "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
                     },
                     "semantic_joined": { "type": "boolean" },
                     "candidate_count": { "type": "integer" },
@@ -107469,18 +109342,37 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                     "items": {
                         "type": "object",
                         "properties": {
+                            "conversation_id": { "type": "integer" },
                             "path": { "type": "string" },
                             "workspace": { "type": ["string", "null"] },
                             "agent": { "type": "string" },
+                            "external_id": { "type": ["string", "null"] },
+                            "id_matches": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "requested": { "type": "string" },
+                                        "normalized": { "type": "string" },
+                                        "kind": {
+                                            "type": "string",
+                                            "enum": ["exact_external_id", "external_id_suffix", "source_path_component", "source_file_stem"]
+                                        }
+                                    },
+                                    "required": ["requested", "normalized", "kind"]
+                                }
+                            },
                             "title": { "type": ["string", "null"] },
                             "source_id": { "type": "string" },
                             "origin_host": { "type": ["string", "null"] },
                             "modified": { "type": ["string", "null"] },
+                            "started_at": { "type": ["string", "null"] },
+                            "ended_at": { "type": ["string", "null"] },
                             "size_bytes": { "type": ["integer", "null"] },
                             "message_count": { "type": "integer" },
                             "human_turns": { "type": "integer" }
                         },
-                        "required": ["path", "agent", "source_id", "message_count", "human_turns"]
+                        "required": ["conversation_id", "path", "agent", "external_id", "source_id", "started_at", "ended_at", "message_count", "human_turns"]
                     }
                 }
             },
@@ -110184,60 +112076,87 @@ fn role_to_export_string(role: &crate::model::types::MessageRole) -> String {
 fn conversation_view_to_raw_messages(
     view: &crate::ui::data::ConversationView,
 ) -> Vec<serde_json::Value> {
+    view.messages.iter().map(archived_export_message).collect()
+}
+
+fn archived_export_message(msg: &crate::model::types::Message) -> serde_json::Value {
+    let mut json_msg = serde_json::json!({
+        "role": role_to_export_string(&msg.role),
+        "content": msg.content,
+    });
+    if let Some(ts) = msg.created_at {
+        json_msg["timestamp"] = serde_json::json!(ts);
+    }
+    if let Some(author) = &msg.author {
+        json_msg["author"] = serde_json::json!(author);
+    }
+    json_msg
+}
+
+/// Prefer Pi-family source events for rendered exports. The archive's
+/// searchable text does not preserve the boundary of a tool argument.
+fn conversation_view_to_rendered_raw_messages(
+    view: &crate::ui::data::ConversationView,
+    include_tools: bool,
+) -> Vec<serde_json::Value> {
+    // The export selector receives the original archive rows alongside this
+    // projection, so keep them aligned by position here.
+    if !matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp") {
+        return conversation_view_to_raw_messages(view);
+    }
     view.messages
         .iter()
-        .map(|msg| {
-            let mut json_msg = serde_json::json!({
-                "role": role_to_export_string(&msg.role),
-                "content": msg.content,
-            });
-            if let Some(ts) = msg.created_at {
-                json_msg["timestamp"] = serde_json::json!(ts);
-            }
-            if let Some(author) = &msg.author {
-                json_msg["author"] = serde_json::json!(author);
-            }
-            json_msg
-        })
+        .map(|message| pi_archived_export_message(message, &view.convo.agent_slug, include_tools))
         .collect()
 }
 
-/// Rehydrate Pi-family source events for HTML export when the canonical
-/// archive still has their per-message envelope. The normalized message text
-/// is deliberately flattened for search, so it cannot retain full tool
-/// arguments, correlation ids, or result status on its own.
-fn conversation_view_to_html_raw_messages(
-    view: &crate::ui::data::ConversationView,
-) -> Vec<serde_json::Value> {
-    let mut messages = conversation_view_to_raw_messages(view);
-    if !matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp") {
-        return messages;
-    }
-
-    for (raw_message, archived_message) in messages.iter_mut().zip(&view.messages) {
-        let Some(source_line) = crate::storage::sqlite::message_extra_to_source_jsonl_line(
-            &archived_message.extra_json,
-        ) else {
-            continue;
-        };
-        let Ok(source_event) = serde_json::from_str::<serde_json::Value>(&source_line) else {
-            tracing::warn!(
+fn pi_archived_export_message(
+    archived_message: &crate::model::types::Message,
+    agent_slug: &str,
+    include_tools: bool,
+) -> serde_json::Value {
+    let mut raw_message = archived_export_message(archived_message);
+    if let Some(source_line) =
+        crate::storage::sqlite::message_extra_to_source_jsonl_line(&archived_message.extra_json)
+    {
+        match serde_json::from_str::<serde_json::Value>(&source_line) {
+            Ok(event) => {
+                if event.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                    && let Some(body) = event.get("message").filter(|body| body.is_object())
+                {
+                    if include_tools {
+                        return event;
+                    }
+                    let role = body
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .map(normalized_export_role);
+                    if role == raw_message.get("role").and_then(serde_json::Value::as_str)
+                        && let Some(content) = body.get("content").filter(|content| {
+                            content.is_array() || export_text_block(content).is_some()
+                        })
+                    {
+                        // Keep the canonical row's role, author and timestamp.
+                        raw_message["content"] = content.clone();
+                        return raw_message;
+                    }
+                }
+            }
+            Err(_) => tracing::warn!(
                 message_idx = archived_message.idx,
-                agent = %view.convo.agent_slug,
-                "pi-family HTML export could not decode the archived source event"
-            );
-            continue;
-        };
-        if source_event.get("type").and_then(serde_json::Value::as_str) == Some("message")
-            && source_event
-                .get("message")
-                .is_some_and(serde_json::Value::is_object)
-        {
-            *raw_message = source_event;
+                agent = %agent_slug,
+                "Could not decode Pi-family export source event"
+            ),
         }
     }
-
-    messages
+    if !include_tools && archived_message.role == crate::model::types::MessageRole::Agent {
+        let content = &archived_message.content;
+        let visible = without_flattened_tool_suffix(content);
+        if visible.len() != content.len() {
+            raw_message["content"] = serde_json::Value::String(visible.to_owned());
+        }
+    }
+    raw_message
 }
 
 fn canonical_followup_source_id(source_id: Option<&str>) -> Option<String> {
@@ -110401,44 +112320,64 @@ fn try_load_indexed_conversation_from_db_with_source(
     db_path: &Path,
     source_id: Option<&str>,
     conversation_id: Option<i64>,
-) -> Option<crate::ui::data::ConversationView> {
-    if !db_path.exists() {
-        return None;
-    }
-    // `cass view` is an inspection surface. Archive fallback must therefore use
-    // the read-only connection lane and must never run migrations or schema
-    // repair merely because an incident-summary pointer was followed.
-    let storage = crate::storage::sqlite::FrankenStorage::open_readonly(db_path).ok()?;
-    let source_path = source_path.to_string_lossy();
-    let source_id = canonical_followup_source_id(source_id);
-    if let Some(conversation_id) = conversation_id {
-        let view =
-            crate::ui::data::load_conversation_by_id_uncached(&storage, conversation_id).ok()??;
-        if view.convo.source_path.to_string_lossy() != source_path {
-            return None;
+) -> CliResult<Option<crate::ui::data::ConversationView>> {
+    let load = || -> anyhow::Result<Option<crate::ui::data::ConversationView>> {
+        if !db_path.try_exists()? {
+            return Ok(None);
         }
-        if source_id
-            .as_deref()
-            .is_some_and(|expected| view.convo.source_id != expected)
-        {
-            return None;
+        // Follow-up commands are inspection surfaces. Archive fallback must
+        // never run migrations or repair merely because a pointer was followed.
+        let storage = crate::storage::sqlite::FrankenStorage::open_readonly(db_path)?;
+        let source_path = source_path.to_string_lossy();
+        let source_id = canonical_followup_source_id(source_id);
+        if let Some(conversation_id) = conversation_id {
+            let Some(view) =
+                crate::ui::data::load_conversation_by_id_uncached(&storage, conversation_id)?
+            else {
+                return Ok(None);
+            };
+            if view.convo.source_path.to_string_lossy() != source_path {
+                return Ok(None);
+            }
+            if source_id
+                .as_deref()
+                .is_some_and(|expected| view.convo.source_id != expected)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(view));
         }
-        return Some(view);
-    }
-    if let Some(source_id) = source_id.as_deref() {
-        return crate::ui::data::load_conversation_for_source(&storage, source_id, &source_path)
-            .ok()?;
-    }
-    if let Some(local_view) = crate::ui::data::load_conversation_for_source(
-        &storage,
-        crate::sources::provenance::LOCAL_SOURCE_ID,
-        &source_path,
-    )
-    .ok()?
-    {
-        return Some(local_view);
-    }
-    crate::ui::data::load_conversation(&storage, &source_path).ok()?
+        if let Some(source_id) = source_id.as_deref() {
+            return crate::ui::data::load_conversation_for_source(&storage, source_id, &source_path);
+        }
+        if let Some(local_view) = crate::ui::data::load_conversation_for_source(
+            &storage,
+            crate::sources::provenance::LOCAL_SOURCE_ID,
+            &source_path,
+        )? {
+            return Ok(Some(local_view));
+        }
+        crate::ui::data::load_conversation(&storage, &source_path)
+    };
+    load().map_err(|error| {
+        let retryable = crate::storage::sqlite::retryable_franken_anyhow(&error);
+        CliError {
+            code: if retryable { 7 } else { 5 },
+            kind: if retryable {
+                // CliErrorKind has no lock variant; exit code 7 is reported
+                // as "lock-busy" everywhere else.
+                "lock-busy"
+            } else {
+                CliErrorKind::Storage.kind_str()
+            },
+            message: format!(
+                "Failed to read indexed session from {}: {error:#}",
+                db_path.display()
+            ),
+            hint: Some("Run 'cass doctor --json' to inspect the canonical archive.".to_string()),
+            retryable,
+        }
+    })
 }
 
 fn serialize_indexed_view_lines(
@@ -110663,20 +112602,9 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
     Ok((messages, session_start, session_end, skipped))
 }
 
-/// Report damaged lines and recovery on stderr; stdout remains data-only.
-/// Physical line coordinates are retained even when one line yielded several
-/// recovered records. No claim is made about connector-ingest coverage.
-fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &JsonlParseDiagnostics) {
-    if skipped.malformed_lines == 0 {
-        return;
-    }
-    let recovered = skipped.recovered_records;
-    let discarded = skipped.discarded_bytes;
-    for line in skipped
-        .details
-        .iter()
-        .take(MAX_REPORTED_SKIPPED_JSONL_LINES)
-    {
+/// Log the bounded sample of damaged physical lines for CLI and TUI exports.
+fn trace_skipped_jsonl_lines(path: &Path, skipped: &JsonlParseDiagnostics) {
+    for line in &skipped.details {
         tracing::warn!(
             source_path = %path.display(),
             line_no = line.line_number,
@@ -110685,12 +112613,23 @@ fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &JsonlParseD
             discarded_bytes = line.discarded_bytes,
             recovery_limited = line.recovery_limited,
             total_malformed_lines = skipped.malformed_lines,
-            total_recovered_records = recovered,
-            total_discarded_bytes = discarded,
+            total_recovered_records = skipped.recovered_records,
+            total_discarded_bytes = skipped.discarded_bytes,
             omitted_line_diagnostics = skipped.malformed_lines.saturating_sub(MAX_REPORTED_SKIPPED_JSONL_LINES),
             "session JSONL line failed to parse; retained complete records and skipped malformed bytes (GH #427 / GH #553)"
         );
     }
+}
+
+/// Report damaged lines and recovery on stderr while stdout stays data-only.
+/// Physical coordinates remain available when one line yields several records.
+fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &JsonlParseDiagnostics) {
+    if skipped.malformed_lines == 0 {
+        return;
+    }
+    trace_skipped_jsonl_lines(path, skipped);
+    let recovered = skipped.recovered_records;
+    let discarded = skipped.discarded_bytes;
     if recovered == 0 {
         eprintln!(
             "warning: skipped {} malformed JSONL record(s) in {}; rendered the remaining {} record(s)",
@@ -110970,7 +112909,8 @@ mod gh427_tolerant_jsonl_tests {
             Some(&output),
             false,
             true,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false,
             false,
         )
         .expect("export must retain tool results before Pi control records");
@@ -110999,7 +112939,8 @@ mod gh427_tolerant_jsonl_tests {
             Some(&json_output),
             false,
             true,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false,
             false,
         )
         .expect("JSON export must retain the recovered complete tool result");
@@ -111023,7 +112964,8 @@ mod gh427_tolerant_jsonl_tests {
             Some(&text_output),
             false,
             true,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false,
             false,
         )
         .unwrap();
@@ -111294,6 +113236,8 @@ fn try_load_indexed_conversation_from_db(
     db_path: &Path,
 ) -> Option<crate::ui::data::ConversationView> {
     try_load_indexed_conversation_from_db_with_source(source_path, db_path, None, None)
+        .ok()
+        .flatten()
 }
 
 struct ResolvedViewLine {
@@ -111331,7 +113275,9 @@ fn resolve_view(
         db_path,
         source_id,
         conversation_id,
-    );
+    )
+    .ok()
+    .flatten();
     let allow_direct_file =
         conversation_id.is_none() && (followup_source_is_local(source_id) || source_id.is_none());
     let prefer_direct_file = conversation_id.is_none() && prefers_direct_view_file(path, source_id);
@@ -111772,7 +113718,9 @@ fn run_view(
         &db_path,
         source_id,
         conversation_id,
-    );
+    )
+    .ok()
+    .flatten();
     let allow_direct_file =
         conversation_id.is_none() && (followup_source_is_local(source_id) || source_id.is_none());
 
@@ -113285,8 +115233,16 @@ impl IndexStallWatchdog {
         // the early return above); belt-and-suspenders so an off-by-one phase
         // never resurrects the exit(70) that killed the build pre-publish (cass
         // #315).
+        // GH #581: background catch-up performs semantic work without the
+        // CLI's `--semantic` flag. Completed semantic counters do not mean a
+        // lexical finalize wedge. Keep this exemption phase-local so the
+        // same background run's later metadata/WAL work remains bounded.
+        let semantic_phase = (indexer::INDEX_PHASE_SEMANTIC_INITIALIZE
+            ..=indexer::INDEX_PHASE_SEMANTIC_FINALIZE)
+            .contains(&phase_code);
         let finalize_wedge = !self.is_watch
             && !self.semantic_build
+            && !semantic_phase
             && total > 0
             && current >= total
             && index_progress.rebuild_pipeline_is_quiescent();
@@ -114816,6 +116772,172 @@ mod stall_diagnostics_tests {
         Ok(())
     }
 
+    /// GH #581: background maintenance does not set the explicit --semantic
+    /// flag. Completed lexical counters must not turn a semantic phase into
+    /// an abortable finalize wedge.
+    #[test]
+    fn gh581_background_semantic_completed_phases_remain_report_only() -> anyhow::Result<()> {
+        use super::{IndexStallAbortPolicy, IndexStallWatchdog};
+        use crate::indexer::{
+            INDEX_PHASE_SEMANTIC_FINALIZE, INDEX_PHASE_SEMANTIC_INITIALIZE, IndexingProgress,
+        };
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new()?;
+        for phase in INDEX_PHASE_SEMANTIC_INITIALIZE..=INDEX_PHASE_SEMANTIC_FINALIZE {
+            let mut watchdog = IndexStallWatchdog::with_abort_policy(
+                tmp.path().to_path_buf(),
+                Duration::from_millis(50),
+                IndexStallAbortPolicy::AbortLexicalPhases,
+            )
+            .semantic_aware(false);
+            watchdog.abort_all_phases = false;
+            watchdog.threshold = Some(Duration::from_millis(1));
+            watchdog.abort_threshold = Some(Duration::from_millis(2));
+            watchdog.last_phase = phase;
+            watchdog.last_current = 100;
+            watchdog.last_progress_advance = Instant::now() - Duration::from_millis(100);
+
+            let progress = IndexingProgress::default();
+            progress.set_phase_progress(phase, 100, 100);
+            assert!(progress.rebuild_pipeline_is_quiescent());
+            let report = watchdog
+                .observe(&progress, 100)
+                .ok_or_else(|| anyhow::anyhow!("background semantic phase {phase} did not report"))?;
+            assert_eq!(report["event"], serde_json::json!("stall_detected"));
+            assert_eq!(
+                report["phase"],
+                serde_json::json!(IndexingProgress::phase_label_for(phase))
+            );
+            assert_ne!(report["abort_process"], serde_json::json!(true));
+            assert!(
+                watchdog.observe(&progress, 200).is_none(),
+                "completed background semantic phase {phase} must remain report-only"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh581_background_semantic_completed_phases_honor_all_phases_abort() -> anyhow::Result<()> {
+        use super::{IndexStallAbortPolicy, IndexStallWatchdog};
+        use crate::indexer::{
+            INDEX_PHASE_SEMANTIC_FINALIZE, INDEX_PHASE_SEMANTIC_INITIALIZE, IndexingProgress,
+        };
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new()?;
+        for phase in INDEX_PHASE_SEMANTIC_INITIALIZE..=INDEX_PHASE_SEMANTIC_FINALIZE {
+            let mut watchdog = IndexStallWatchdog::with_abort_policy(
+                tmp.path().to_path_buf(),
+                Duration::from_millis(50),
+                IndexStallAbortPolicy::AbortLexicalPhases,
+            )
+            .semantic_aware(false);
+            watchdog.abort_all_phases = true;
+            watchdog.threshold = Some(Duration::from_millis(1));
+            watchdog.abort_threshold = Some(Duration::from_millis(2));
+            watchdog.last_phase = phase;
+            watchdog.last_current = 100;
+            watchdog.last_progress_advance = Instant::now() - Duration::from_millis(100);
+
+            let progress = IndexingProgress::default();
+            progress.set_phase_progress(phase, 100, 100);
+            let report = watchdog
+                .observe(&progress, 100)
+                .ok_or_else(|| anyhow::anyhow!("background semantic phase {phase} did not report"))?;
+            assert_eq!(report["event"], serde_json::json!("stall_detected"));
+            let abort = watchdog
+                .observe(&progress, 200)
+                .ok_or_else(|| anyhow::anyhow!("all-phases override did not abort phase {phase}"))?;
+            assert_eq!(abort["event"], serde_json::json!("stall_aborting"));
+            assert_eq!(abort["abort_process"], serde_json::json!(true));
+            assert_eq!(abort["exit_code"], serde_json::json!(70));
+        }
+        Ok(())
+    }
+
+    /// A background semantic exemption belongs to the active phase. Once
+    /// ordinary indexing/finalization resumes, its original bounded stall
+    /// policy must apply again, including the longer WAL-checkpoint grace.
+    #[test]
+    fn gh581_background_semantic_completion_restores_lexical_abort_bounds() -> anyhow::Result<()> {
+        use super::{IndexStallAbortPolicy, IndexStallWatchdog};
+        use crate::indexer::{
+            INDEX_PHASE_LEXICAL_INDEXING, INDEX_PHASE_PREPARING, INDEX_PHASE_SEMANTIC_EMBEDDING,
+            IndexingProgress,
+        };
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new()?;
+        for (restored_phase, finalizing) in [
+            (INDEX_PHASE_LEXICAL_INDEXING, false),
+            (INDEX_PHASE_PREPARING, false),
+            (INDEX_PHASE_PREPARING, true),
+        ] {
+            let mut watchdog = IndexStallWatchdog::with_abort_policy(
+                tmp.path().to_path_buf(),
+                Duration::from_millis(50),
+                IndexStallAbortPolicy::AbortLexicalPhases,
+            )
+            .semantic_aware(false);
+            watchdog.abort_all_phases = false;
+            // Host IO must not introduce the unrelated pre-index IO grace.
+            watchdog.io_probe = || None;
+            watchdog.threshold = Some(Duration::from_millis(1));
+            watchdog.abort_threshold = Some(Duration::from_millis(2));
+            watchdog.finalize_abort_threshold = Some(Duration::from_secs(10));
+            watchdog.last_phase = INDEX_PHASE_SEMANTIC_EMBEDDING;
+            watchdog.last_current = 100;
+            watchdog.last_progress_advance = Instant::now() - Duration::from_millis(100);
+
+            let progress = IndexingProgress::default();
+            progress.set_phase_progress(INDEX_PHASE_SEMANTIC_EMBEDDING, 100, 100);
+            let semantic_report = watchdog
+                .observe(&progress, 100)
+                .ok_or_else(|| anyhow::anyhow!("background semantic stall did not report"))?;
+            assert_eq!(semantic_report["event"], serde_json::json!("stall_detected"));
+            assert!(watchdog.observe(&progress, 200).is_none());
+
+            // The scope restores the lexical counters and phase before final
+            // metadata writes and storage close. Observing that transition
+            // must start a fresh deadline, not inherit the semantic stall.
+            progress.finalizing.store(finalizing, Ordering::Relaxed);
+            progress.set_phase_progress(restored_phase, 100, 100);
+            assert!(
+                watchdog.observe(&progress, 250).is_none(),
+                "restoring phase {restored_phase} must reset the stall deadline"
+            );
+            watchdog.last_progress_advance = Instant::now() - Duration::from_millis(100);
+            let report = watchdog
+                .observe(&progress, 300)
+                .ok_or_else(|| anyhow::anyhow!("restored phase {restored_phase} did not report"))?;
+            assert_eq!(report["event"], serde_json::json!("stall_detected"));
+            assert_eq!(
+                report["phase"],
+                serde_json::json!(IndexingProgress::phase_label_for(restored_phase))
+            );
+            assert_eq!(report["finalizing"], serde_json::json!(finalizing));
+
+            if finalizing {
+                assert!(
+                    watchdog.observe(&progress, 400).is_none(),
+                    "storage finalization must retain its longer bounded grace"
+                );
+                watchdog.last_progress_advance = Instant::now() - Duration::from_secs(11);
+            }
+
+            let abort = watchdog
+                .observe(&progress, 11_000)
+                .ok_or_else(|| anyhow::anyhow!("restored phase {restored_phase} did not abort"))?;
+            assert_eq!(abort["event"], serde_json::json!("stall_aborting"));
+            assert_eq!(abort["abort_process"], serde_json::json!(true));
+            assert_eq!(abort["exit_code"], serde_json::json!(70));
+        }
+        Ok(())
+    }
+
     #[test]
     fn issue_342_watchdog_reports_semantic_embedding_stall_without_aborting() -> anyhow::Result<()>
     {
@@ -115541,6 +117663,9 @@ fn run_index_with_data(
     });
     let structured_output = structured_format.is_some();
     let capture_output = captured_result.is_some();
+    // Internal callers need completion diagnostics in human mode too. Keep
+    // presentation tied to the requested format; capture alone prints no JSON.
+    let result_format = structured_format.or(capture_output.then_some(RobotFormat::Compact));
     let mut emit_result = |payload: serde_json::Value, format: RobotFormat| {
         if let Some(result) = captured_result.as_deref_mut() {
             *result = Some(payload);
@@ -115583,7 +117708,7 @@ fn run_index_with_data(
                 // A syntactically valid scalar or array is not an index result.
                 // Treat damaged cache entries as misses in every output mode.
                 if let Some(val) = cached_index_payload(&result_json, key) {
-                    if let Some(fmt) = structured_format {
+                    if let Some(fmt) = result_format {
                         emit_result(val, fmt)?;
                     } else {
                         eprintln!(
@@ -115693,7 +117818,7 @@ fn run_index_with_data(
 
     if let Some(active_index) = active_index_run_details(&data_dir, &db_path) {
         let err = active_index.to_cli_error();
-        if let Some(fmt) = structured_format {
+        if let Some(fmt) = result_format {
             let mut payload = cli_error_json_payload(&err, 0);
             payload["active_index"] = active_index.to_json();
             if emit_progress_events {
@@ -115708,7 +117833,9 @@ fn run_index_with_data(
                 emit_event(event);
             }
             emit_result(payload, fmt)?;
-            return Err(CliError::already_reported_from(&err));
+            if !capture_output {
+                return Err(CliError::already_reported_from(&err));
+            }
         }
         return Err(err);
     }
@@ -116257,7 +118384,7 @@ fn run_index_with_data(
             err.code,
             err.message
         );
-        if let Some(fmt) = structured_format {
+        if let Some(fmt) = result_format {
             let mut payload = cli_error_json_payload(err, elapsed_ms);
             if let Ok(stats) = index_progress.stats.lock()
                 && index_result::annotate_partial_scan(
@@ -116288,7 +118415,7 @@ fn run_index_with_data(
             }
             emit_result(payload, fmt)?;
         }
-    } else if structured_format.is_some() || idempotency_key.is_some() {
+    } else if result_format.is_some() || idempotency_key.is_some() {
         // Derive result counts from the indexer's own progress tracking rather
         // than reopening the live DB after the lexical checkpoint has already
         // been written (CASS #192). A post-checkpoint reopen through
@@ -116377,7 +118504,7 @@ fn run_index_with_data(
             emit_event(event);
         }
 
-        if let Some(fmt) = structured_format {
+        if let Some(fmt) = result_format {
             emit_result(payload, fmt)?;
         }
     }
@@ -116385,7 +118512,7 @@ fn run_index_with_data(
     // gh359: `res.is_ok()` — the plain completion line used to print even
     // after the error arm above had already reported a failed run, so a
     // failing `cass index` ended its stderr with "index completed".
-    if show_plain && res.is_ok() {
+    if show_plain && res.is_ok() && !capture_output {
         // gh359: "index completed" after a run that deferred the
         // authoritative lexical repair (and therefore made nothing new
         // searchable) was the worst possible signal for a large archive.
@@ -116414,7 +118541,9 @@ fn run_index_with_data(
     }
 
     match res {
-        Err(err) if structured_format.is_some() => Err(CliError::already_reported_from(&err)),
+        Err(err) if structured_format.is_some() && !capture_output => {
+            Err(CliError::already_reported_from(&err))
+        }
         other => other,
     }
 }
@@ -116897,18 +119026,34 @@ fn detect_opencode_session(path: &Path) -> bool {
 /// The actual file at that path does not exist -- the session lives inside
 /// the `.db` file.
 fn detect_opencode_sqlite_session(path: &Path) -> bool {
-    // Walk ancestors looking for a component that ends in ".db"
-    if let Some(parent) = path.parent() {
-        let parent_name = parent
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        if parent_name.ends_with(".db") && parent.is_file() {
-            // The parent is a real .db file and the child is the session id
-            return true;
-        }
+    let Some(parent) = path.parent().filter(|parent| parent.is_file()) else {
+        return false;
+    };
+    // Hermes, Goose, Devin and other providers also use database/session
+    // handles. A .db suffix cannot establish OpenCode identity: accepting it
+    // here also bypasses the canonical lookup that knows the correct provider.
+    if parent
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("opencode.db"))
+    {
+        return true;
     }
-    false
+
+    // Keep direct exports for an explicitly configured OpenCode database with
+    // a custom filename. Merely living under an arbitrary .db file is not
+    // enough; every other virtual handle resolves through its archive row.
+    dotenvy::var("OPENCODE_SQLITE_DB")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .is_some_and(|configured| {
+            configured == parent
+                || configured
+                    .canonicalize()
+                    .ok()
+                    .zip(parent.canonicalize().ok())
+                    .is_some_and(|(configured, parent)| configured == parent)
+        })
 }
 
 fn path_exists_or_virtual_opencode_sqlite_session(path: &Path, allow_direct_file: bool) -> bool {
@@ -116922,6 +119067,7 @@ fn path_exists_or_virtual_opencode_sqlite_session(path: &Path, allow_direct_file
 #[allow(clippy::type_complexity)]
 fn load_opencode_sqlite_session_for_export(
     path: &Path,
+    messages_only: bool,
 ) -> anyhow::Result<(
     Option<String>,
     Option<i64>,
@@ -116948,11 +119094,22 @@ fn load_opencode_sqlite_session_for_export(
 
     // The connector also discovers default stores and skips unreadable ones.
     // An export must not substitute a same-ID session from another database.
+    // The explicit override may name the requested file through a different
+    // path spelling, so accept aliases only when both resolve to the same file.
+    let canonical_db_path = db_path.canonicalize().ok();
     let conv = convs
         .into_iter()
         .find(|conversation| {
             conversation.external_id.as_deref() == Some(session_id.as_ref())
-                && conversation.source_path.parent() == Some(db_path)
+                && (conversation.source_path.parent() == Some(db_path)
+                    || canonical_db_path.as_ref().is_some_and(|expected| {
+                        conversation
+                            .source_path
+                            .parent()
+                            .and_then(|parent| parent.canonicalize().ok())
+                            .as_ref()
+                            == Some(expected)
+                    }))
         })
         .with_context(|| {
             format!(
@@ -116974,6 +119131,9 @@ fn load_opencode_sqlite_session_for_export(
         if let Some(author) = &msg.author {
             msg_json["model"] = serde_json::Value::from(author.clone());
         }
+        if messages_only && let Some(id) = msg.extra.get("message_id") {
+            msg_json["id"] = id.clone();
+        }
         messages.push(msg_json);
     }
 
@@ -116985,6 +119145,7 @@ fn load_opencode_sqlite_session_for_export(
 #[allow(clippy::type_complexity)]
 fn load_opencode_session_for_export(
     session_path: &Path,
+    messages_only: bool,
 ) -> anyhow::Result<(
     Option<String>,
     Option<i64>,
@@ -117223,12 +119384,35 @@ fn load_opencode_session_for_export(
             message_ts_max = Some(message_ts_max.map_or(ts, |current| current.max(ts)));
         }
 
+        // Retain part boundaries for the prose-only view. Flattening first
+        // would make tool output indistinguishable from a normal reply and
+        // could discard prose that follows a tool or reasoning block.
+        let export_content = if messages_only {
+            serde_json::Value::Array(
+                parts
+                    .iter()
+                    .map(|part| {
+                        if part.part_type.as_deref() == Some("text") {
+                            serde_json::json!({"type": "text", "text": part.text})
+                        } else {
+                            serde_json::json!({"type": part.part_type})
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            serde_json::Value::String(assembled_content)
+        };
+
         // Build JSON value matching expected format for formatters
         let mut msg_json = serde_json::json!({
             "role": role,
-            "content": assembled_content,
+            "content": export_content,
             "model": msg_info.model_id,
         });
+        if messages_only {
+            msg_json["id"] = serde_json::Value::from(msg_info.id);
+        }
         if let Some(ts) = timestamp {
             msg_json["timestamp"] = serde_json::Value::from(ts);
         }
@@ -118265,12 +120449,14 @@ fn run_export(
     output: Option<&Path>,
     clipboard: bool,
     include_tools: bool,
-    include_skills: bool,
+    injections: crate::export::ExportInjections,
     include_secrets: bool,
+    messages_only: bool,
 ) -> CliResult<()> {
     use std::fs::File;
     use std::io::Write;
 
+    let include_tools = include_tools && !messages_only;
     if let Some(source_id) = source_id {
         validate_followup_source_id(source_id, "cass export")?;
     }
@@ -118282,7 +120468,7 @@ fn run_export(
     let mut indexed_view = if should_defer_indexed_lookup_for_direct_export(path, source_id) {
         None
     } else {
-        try_load_indexed_conversation_from_db_with_source(path, &db_path, source_id, None)
+        try_load_indexed_conversation_from_db_with_source(path, &db_path, source_id, None)?
     };
 
     if source_id.is_none()
@@ -118299,6 +120485,8 @@ fn run_export(
     }
 
     let mut messages: Vec<serde_json::Value>;
+    let mut archived_messages = None;
+    let mut flattened_direct_content = false;
     let indexed_title = indexed_view
         .as_ref()
         .and_then(|view| view.convo.title.clone());
@@ -118306,6 +120494,13 @@ fn run_export(
     let session_start: Option<i64>;
     let mut _session_end: Option<i64>;
     let prefer_direct_file = prefers_direct_jsonl_file(path, source_id);
+    let project_archive = |view: &crate::ui::data::ConversationView| {
+        if include_tools || (format == ConvExportFormat::Json && !messages_only) {
+            conversation_view_to_raw_messages(view)
+        } else {
+            conversation_view_to_rendered_raw_messages(view, false)
+        }
+    };
 
     if prefer_direct_file {
         match parse_followup_jsonl_messages(path) {
@@ -118318,13 +120513,14 @@ fn run_export(
                 if indexed_view.is_none() {
                     indexed_view = try_load_indexed_conversation_from_db_with_source(
                         path, &db_path, source_id, None,
-                    );
+                    )?;
                 }
                 if let Some(view) = indexed_view.as_ref() {
                     session_title = view.convo.title.clone();
                     session_start = view.convo.started_at;
                     _session_end = view.convo.ended_at;
-                    messages = conversation_view_to_raw_messages(view);
+                    messages = project_archive(view);
+                    archived_messages = Some(view.messages.as_slice());
                 } else {
                     return Err(err);
                 }
@@ -118334,15 +120530,17 @@ fn run_export(
         session_title = view.convo.title.clone();
         session_start = view.convo.started_at;
         _session_end = view.convo.ended_at;
-        messages = conversation_view_to_raw_messages(view);
+        messages = project_archive(view);
+        archived_messages = Some(view.messages.as_slice());
     } else if allow_direct_file && detect_opencode_sqlite_session(path) {
         // OpenCode SQLite-backed session: path is db_path/session_id (#149)
-        match load_opencode_sqlite_session_for_export(path) {
+        match load_opencode_sqlite_session_for_export(path, messages_only) {
             Ok((title, start, end, msgs)) => {
                 session_title = title;
                 session_start = start;
                 _session_end = end;
                 messages = msgs;
+                flattened_direct_content = true;
             }
             Err(e) => {
                 return Err(CliError {
@@ -118357,7 +120555,7 @@ fn run_export(
             }
         }
     } else if allow_direct_file && detect_opencode_session(path) {
-        match load_opencode_session_for_export(path) {
+        match load_opencode_session_for_export(path, messages_only) {
             Ok((title, start, end, msgs)) => {
                 session_title = title;
                 session_start = start;
@@ -118421,15 +120619,57 @@ fn run_export(
         });
     }
 
+    let archived_title_context = indexed_view
+        .as_ref()
+        .map(|view| view.messages.as_slice())
+        .unwrap_or_default();
+    if messages_only
+        || session_title.as_deref().is_some_and(|title| {
+            injections.excludes_title(title, &messages, archived_title_context)
+                || (!include_tools
+                    && format != ConvExportFormat::Json
+                    && archived_messages.is_some()
+                    && indexed_view.as_ref().is_some_and(|view| {
+                        crate::export::archived_title_has_hidden_pi_tools(title, view, &messages)
+                    }))
+        })
+    {
+        session_title = None;
+    }
+    let input_records = messages.len();
+    let mut messages: Vec<_> =
+        crate::export::select_export_records(&mut messages, archived_messages, injections)
+            .filter_map(|(index, record)| {
+                if messages_only {
+                    if flattened_direct_content {
+                        crate::export::messages_only_flattened_record(index, record)
+                    } else {
+                        crate::export::messages_only_record(
+                            index,
+                            record,
+                            archived_messages.and_then(|messages| messages.get(index)),
+                        )
+                    }
+                } else {
+                    Some(std::mem::take(record))
+                }
+            })
+            .collect();
+    let projection = messages_only.then(|| {
+        serde_json::json!({
+            "mode": "messages-only",
+            "canonical_history_preserved": true,
+            "input_records": input_records,
+            "retained_messages": messages.len(),
+            "omitted_records": input_records.saturating_sub(messages.len()),
+        })
+    });
+
     let mut privacy = crate::export::ExportPrivacy::new(include_secrets);
     privacy.redact_messages(&mut messages);
     privacy.redact_optional_text(&mut session_title);
 
-    if !include_skills {
-        messages.retain(|msg| !crate::export::message_is_skill_injection(msg));
-    }
-
-    if messages.is_empty() {
+    if messages.is_empty() && !messages_only {
         return Err(CliError {
             code: 9,
             kind: CliErrorKind::EmptySession.kind_str(),
@@ -118449,7 +120689,7 @@ fn run_export(
         for msg in &messages {
             let role = extract_role(msg);
             if role == "user" {
-                let content = extract_text_content(msg);
+                let content = export_rendered_text(msg, include_tools);
                 if !content.is_empty() {
                     let first_line = content.lines().next().unwrap_or("Untitled Session");
                     session_title = Some(smart_truncate(first_line, 80));
@@ -118460,12 +120700,25 @@ fn run_export(
     }
 
     privacy.announce();
+    if let Some(projection) = &projection {
+        eprintln!("note: export projection: {projection}");
+    }
     let formatted = match format {
         ConvExportFormat::Markdown => {
             format_as_markdown(&messages, &session_title, session_start, include_tools)
         }
         ConvExportFormat::Text => format_as_text(&messages, include_tools),
-        ConvExportFormat::Json => serde_json::to_string_pretty(&messages).unwrap_or_default(),
+        ConvExportFormat::Json => {
+            if let Some(projection) = projection {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "projection": projection,
+                    "messages": messages,
+                }))
+                .unwrap_or_default()
+            } else {
+                serde_json::to_string_pretty(&messages).unwrap_or_default()
+            }
+        }
         ConvExportFormat::Html => {
             format_as_html(&messages, &session_title, session_start, include_tools)
         }
@@ -118777,13 +121030,14 @@ fn run_export_html(
     include_tools: bool,
     show_timestamps: bool,
     enable_cdns: bool,
-    include_skills: bool,
+    injections: crate::export::ExportInjections,
     include_secrets: bool,
     theme: &str,
     dry_run: bool,
     explain: bool,
     open: bool,
     output_format: Option<RobotFormat>,
+    messages_only: bool,
 ) -> CliResult<()> {
     use chrono::TimeZone;
     use html_export::{
@@ -118792,6 +121046,7 @@ fn run_export_html(
     };
     use std::io;
 
+    let include_tools = include_tools && !messages_only;
     if let Some(source_id) = source_id {
         validate_followup_source_id(source_id, "cass export-html")?;
     }
@@ -118823,6 +121078,7 @@ fn run_export_html(
         None
     } else {
         try_load_indexed_conversation_from_db_with_source(session_path, &db_path, source_id, None)
+            .inspect_err(emit_structured_error)?
     };
 
     // --- Validate session exists ---
@@ -118936,6 +121192,8 @@ fn run_export_html(
 
     // --- Load session messages ---
     let mut raw_messages: Vec<serde_json::Value>;
+    let mut archived_messages = None;
+    let mut flattened_direct_content = false;
     let indexed_title = indexed_view
         .as_ref()
         .and_then(|view| view.convo.title.clone());
@@ -118970,7 +121228,8 @@ fn run_export_html(
                         &db_path,
                         source_id,
                         None,
-                    );
+                    )
+                    .inspect_err(emit_structured_error)?;
                 }
                 if let Some(view) = indexed_view.as_ref() {
                     session_title = view.convo.title.clone();
@@ -118982,7 +121241,8 @@ fn run_export_html(
                         .workspace
                         .as_ref()
                         .map(|p| p.display().to_string());
-                    raw_messages = conversation_view_to_html_raw_messages(view);
+                    raw_messages = conversation_view_to_rendered_raw_messages(view, include_tools);
+                    archived_messages = Some(view.messages.as_slice());
                 } else {
                     emit_structured_error(&err);
                     return Err(err);
@@ -118999,7 +121259,8 @@ fn run_export_html(
             .workspace
             .as_ref()
             .map(|p| p.display().to_string());
-        raw_messages = conversation_view_to_html_raw_messages(view);
+        raw_messages = conversation_view_to_rendered_raw_messages(view, include_tools);
+        archived_messages = Some(view.messages.as_slice());
     } else {
         // Detect agent from path
         let path_str = session_path.to_string_lossy();
@@ -119023,12 +121284,13 @@ fn run_export_html(
 
         if allow_direct_file && detect_opencode_sqlite_session(session_path) {
             // OpenCode SQLite-backed session: path is db_path/session_id (#149)
-            match load_opencode_sqlite_session_for_export(session_path) {
+            match load_opencode_sqlite_session_for_export(session_path, messages_only) {
                 Ok((title, start, end, msgs)) => {
                     session_title = title;
                     session_start = start;
                     session_end = end;
                     raw_messages = msgs;
+                    flattened_direct_content = true;
                     agent_name = Some("opencode".to_string());
                 }
                 Err(e) => {
@@ -119047,7 +121309,7 @@ fn run_export_html(
                 }
             }
         } else if allow_direct_file && detect_opencode_session(session_path) {
-            match load_opencode_session_for_export(session_path) {
+            match load_opencode_session_for_export(session_path, messages_only) {
                 Ok((title, start, end, msgs)) => {
                     session_title = title;
                     session_start = start;
@@ -119106,20 +121368,74 @@ fn run_export_html(
         return Err(err);
     }
 
+    let archived_title_context = indexed_view
+        .as_ref()
+        .map(|view| view.messages.as_slice())
+        .unwrap_or_default();
+    if messages_only
+        || session_title.as_deref().is_some_and(|title| {
+            injections.excludes_title(title, &raw_messages, archived_title_context)
+                || (!include_tools
+                    && archived_messages.is_some()
+                    && indexed_view.as_ref().is_some_and(|view| {
+                        crate::export::archived_title_has_hidden_pi_tools(
+                            title,
+                            view,
+                            &raw_messages,
+                        )
+                    }))
+        })
+    {
+        session_title = None;
+    }
+
     let mut privacy = crate::export::ExportPrivacy::new(include_secrets);
-    privacy.redact_messages(&mut raw_messages);
     privacy.redact_optional_text(&mut session_title);
     privacy.redact_optional_text(&mut workspace);
     privacy.redact_optional_text(&mut agent_name);
 
-    let pi_family_export = matches!(agent_name.as_deref(), Some("pi_agent" | "omp"));
+    let input_records = raw_messages.len();
+    let selected_records: Vec<_> =
+        crate::export::select_export_records(&mut raw_messages, archived_messages, injections)
+            .filter_map(|(index, message)| {
+                if messages_only {
+                    *message = if flattened_direct_content {
+                        crate::export::messages_only_flattened_record(index, message)
+                    } else {
+                        crate::export::messages_only_record(
+                            index,
+                            message,
+                            archived_messages.and_then(|messages| messages.get(index)),
+                        )
+                    }?;
+                }
+                privacy.redact_message(message);
+                Some((index, &*message))
+            })
+            .collect();
+    let projection = messages_only.then(|| {
+        serde_json::json!({
+            "mode": "messages-only",
+            "canonical_history_preserved": true,
+            "input_records": input_records,
+            "retained_messages": selected_records.len(),
+            "omitted_records": input_records.saturating_sub(selected_records.len()),
+        })
+    });
+    let messages: Vec<Message> =
+        crate::export::html_messages_from_raw(selected_records.iter().copied(), include_tools);
 
-    let messages: Vec<Message> = crate::export::html_messages_from_raw(
-        raw_messages.iter().enumerate(),
-        include_tools,
-        include_skills,
-        pi_family_export,
-    );
+    if selected_records.is_empty() && !messages_only {
+        let err = CliError {
+            code: 9,
+            kind: CliErrorKind::EmptySession.kind_str(),
+            message: "No messages remain for HTML export with the selected options".to_string(),
+            hint: None,
+            retryable: false,
+        };
+        emit_structured_error(&err);
+        return Err(err);
+    }
 
     // Derive the title from retained narrative so an omitted skill or tool
     // result cannot reappear in the document title or generated filename.
@@ -119135,34 +121451,22 @@ fn run_export_html(
 
     // Count message types from RAW messages for accuracy.
     // Must distinguish human-typed prompts from tool results, which both have role "user".
-    // Tool results have content as an array containing {"type": "tool_result", ...} blocks.
-    // Also exclude skill injections from counts when !include_skills, since those messages
-    // are dropped from the rendered output and shouldn't inflate the prompt count.
+    // Tool results can appear as a single block or inside a content array.
+    // Use the same selection as the renderer so omitted records don't inflate the counts.
     let mut human_turns = 0usize;
     let mut assistant_msgs = 0usize;
     let mut tool_use_count = 0usize;
-    for msg in &raw_messages {
+    for (_, msg) in selected_records {
         let role = extract_role(msg);
-
-        // Skip messages that would be dropped by skill filtering
-        if !include_skills && crate::export::message_is_skill_injection(msg) {
-            continue;
-        }
 
         match role.as_str() {
             "user" => {
                 // Check if this is a tool result return or a human-typed message.
-                // Tool results have content as an array with tool_result type blocks.
-                let is_tool_result = msg
-                    .get("message")
-                    .or(Some(msg))
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|arr| {
-                        arr.iter().any(|item| {
-                            item.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-                        })
-                    });
+                let is_tool_result = export_content_blocks(msg).is_some_and(|blocks| {
+                    blocks.iter().any(|item| {
+                        item.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                    })
+                });
                 if !is_tool_result {
                     human_turns += 1;
                 }
@@ -119170,12 +121474,7 @@ fn run_export_html(
             "assistant" => {
                 assistant_msgs += 1;
                 // Count tool_use blocks within assistant messages
-                if let Some(content) = msg
-                    .get("message")
-                    .or(Some(msg))
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                {
+                if let Some(content) = export_content_blocks(msg) {
                     tool_use_count += content
                         .iter()
                         .filter(|item| {
@@ -119265,7 +121564,7 @@ fn run_export_html(
 
     // --- Explain mode ---
     if explain {
-        let plan = serde_json::json!({
+        let mut plan = serde_json::json!({
             "plan": {
                 "session_path": session_path.display().to_string(),
                 "agent": agent_name,
@@ -119283,6 +121582,9 @@ fn run_export_html(
             "warnings": [],
             "privacy": privacy.metadata()
         });
+        if let Some(projection) = &projection {
+            plan["projection"] = projection.clone();
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string())
@@ -119292,7 +121594,7 @@ fn run_export_html(
 
     // --- Dry run mode ---
     if dry_run {
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "dry_run": true,
             "valid": true,
             "session_path": session_path.display().to_string(),
@@ -119302,6 +121604,9 @@ fn run_export_html(
             "estimated_size_bytes": estimated_size,
             "privacy": privacy.metadata()
         });
+        if let Some(projection) = &projection {
+            result["projection"] = projection.clone();
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
@@ -119325,6 +121630,9 @@ fn run_export_html(
     };
 
     privacy.announce();
+    if let Some(projection) = &projection {
+        eprintln!("note: export projection: {projection}");
+    }
 
     // --- Export ---
     let exporter = HtmlExporter::with_options(export_options);
@@ -119435,7 +121743,7 @@ fn run_export_html(
     });
 
     if let Some(_fmt) = structured_format {
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "success": true,
             "privacy": privacy.metadata(),
             "exported": {
@@ -119450,6 +121758,9 @@ fn run_export_html(
                 "title": session_title
             }
         });
+        if let Some(projection) = projection {
+            result["projection"] = projection;
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
@@ -119482,10 +121793,23 @@ fn stringify_tool_value(value: &serde_json::Value) -> String {
     }
 }
 
+fn export_content_blocks(msg: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    let content = msg
+        .get("message")
+        .and_then(|inner| inner.get("content"))
+        .or_else(|| msg.get("content"))
+        .or_else(|| msg.get("payload").and_then(|inner| inner.get("content")))?;
+    match content {
+        serde_json::Value::Array(blocks) => Some(blocks),
+        serde_json::Value::Object(_) => Some(std::slice::from_ref(content)),
+        _ => None,
+    }
+}
+
 /// Extract all tool call/result blocks from a message for HTML export.
 ///
 /// Supports multiple formats:
-/// 1. Claude/Anthropic format: `content` array with `type: "tool_use"` or `type: "tool_result"` blocks
+/// 1. Claude/Anthropic format: `content` with `type: "tool_use"` or `type: "tool_result"` blocks
 /// 2. Cursor/generic format: `type: "tool"` at top level with `message.tool_name`, `message.tool_input`, `message.tool_output`
 /// 3. Pi-family format: camelCase `toolCall` blocks and `toolResult` messages
 fn extract_tool_calls(msg: &serde_json::Value) -> Vec<html_export::ToolCall> {
@@ -119561,15 +121885,9 @@ fn extract_tool_calls(msg: &serde_json::Value) -> Vec<html_export::ToolCall> {
         }];
     }
 
-    // Format 1: Claude/Anthropic format - content array with tool_use/tool_result blocks
-    let content = msg
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .or_else(|| msg.get("content"));
-
     let mut tool_calls = Vec::new();
-    if let Some(arr) = content.and_then(|c| c.as_array()) {
-        for block in arr {
+    if let Some(blocks) = export_content_blocks(msg) {
+        for block in blocks {
             if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
                 match block_type {
                     "tool_use" | "toolCall" => {
@@ -120037,6 +122355,70 @@ mod opencode_export_tests {
     use tempfile::TempDir;
 
     #[test]
+    fn messages_only_opencode_export_preserves_prose_after_non_text_parts() {
+        let temp = TempDir::new().expect("tempdir");
+        let storage = temp.path().join("storage");
+        let session_dir = storage.join("session/project-1");
+        let message_dir = storage.join("message/session-1");
+        let part_dir = storage.join("part/m1");
+        for directory in [&session_dir, &message_dir, &part_dir] {
+            fs::create_dir_all(directory).expect("create OpenCode storage");
+        }
+        let session_path = session_dir.join("session-1.json");
+        fs::write(&session_path, json!({"id": "session-1"}).to_string()).expect("write session");
+        fs::write(
+            message_dir.join("m1.json"),
+            json!({"id": "m1", "role": "assistant"}).to_string(),
+        )
+        .expect("write message");
+        let mut sources = Vec::new();
+        for (index, mut part) in [
+            json!({"type": "text", "text": "Before"}),
+            json!({"type": "tool", "state": {"output": "TOOL_PRIVATE"}}),
+            json!({"type": "reasoning", "text": "REASONING_PRIVATE"}),
+            json!({"type": "patch", "text": "PATCH_PRIVATE"}),
+            json!({"type": "text", "text": "After"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            part["messageID"] = json!("m1");
+            part["index"] = json!(index);
+            let path = part_dir.join(format!("part-{index}.json"));
+            let bytes = part.to_string().into_bytes();
+            fs::write(&path, &bytes).expect("write part");
+            sources.push((path, bytes));
+        }
+
+        let (_, _, _, ordinary) =
+            load_opencode_session_for_export(&session_path, false).expect("ordinary export");
+        assert!(
+            ordinary[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("TOOL_PRIVATE")
+        );
+        assert!(ordinary[0]["content"].as_str().unwrap().contains("After"));
+
+        let (_, _, _, structured) =
+            load_opencode_session_for_export(&session_path, true).expect("prose export");
+        let projected = crate::export::messages_only_record(0, &structured[0], None)
+            .expect("assistant prose retained");
+        assert_eq!(projected["content"], "Before\nAfter");
+        assert_eq!(projected["id"], "m1");
+        assert_eq!(projected["source_index"], 0);
+        assert!(projected.get("message_index").is_none());
+        assert!(projected.get("content_projection").is_none());
+        let output = projected.to_string();
+        for omitted in ["TOOL_PRIVATE", "REASONING_PRIVATE", "PATCH_PRIVATE"] {
+            assert!(!output.contains(omitted));
+        }
+        for (path, original) in sources {
+            assert_eq!(fs::read(path).expect("source remains readable"), original);
+        }
+    }
+
+    #[test]
     fn load_opencode_export_ignores_missing_message_timestamps() {
         let temp = TempDir::new().expect("tempdir");
         let storage = temp.path().join("storage");
@@ -120107,7 +122489,7 @@ mod opencode_export_tests {
         .expect("write part m2");
 
         let (_title, start, end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         // Bounds should come from the real timestamp, never from a synthetic 0 value.
         assert_eq!(start, Some(1_733_000_000_000));
@@ -120176,7 +122558,7 @@ mod opencode_export_tests {
         }
 
         let (_title, _start, _end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         let contents: Vec<_> = messages
             .iter()
@@ -120240,7 +122622,7 @@ mod opencode_export_tests {
         }
 
         let (_title, _start, _end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         assert_eq!(messages.len(), 1);
         assert_eq!(
@@ -120305,7 +122687,7 @@ mod opencode_export_tests {
         }
 
         let (_title, _start, _end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         assert_eq!(messages.len(), 1);
         assert_eq!(
@@ -120454,18 +122836,19 @@ mod export_timestamp_tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn export_html_reports_file_read_errors_instead_of_truncating() {
-        let temp = TempDir::new().expect("temp dir");
-        let session_path = temp.path().join("broken-session.jsonl");
-        fs::write(
-            &session_path,
-            b"{\"role\":\"user\",\"content\":\"hello\"}\n\xff\n",
-        )
-        .expect("write invalid session");
+        let temp = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .expect("temp dir");
+        let session_path = temp.path().join("unreadable-session.jsonl");
+        // On Unix, opening the directory succeeds and reading from it fails.
+        fs::create_dir(&session_path).expect("create directory with a JSONL suffix");
 
         let err = run_export_html(
             &session_path,
-            None,
+            Some(temp.path().join("absent.db")),
             None,
             Some(temp.path()),
             Some("out.html"),
@@ -120474,15 +122857,16 @@ mod export_timestamp_tests {
             true,
             true,
             false,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             None,
+            false,
         )
-        .expect_err("invalid utf-8 should fail explicitly");
+        .expect_err("reader failure should fail explicitly");
 
         assert_eq!(err.kind, "file-read");
         assert!(
@@ -120490,6 +122874,49 @@ mod export_timestamp_tests {
             "unexpected error: {}",
             err.message
         );
+        assert!(!temp.path().join("out.html").exists());
+        assert!(session_path.is_dir());
+    }
+
+    #[test]
+    fn export_html_keeps_valid_records_around_invalid_utf8() {
+        let temp = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .expect("temp dir");
+        let session_path = temp.path().join("partially-damaged.jsonl");
+        let bytes = b"{\"role\":\"user\",\"content\":\"before-corruption\"}\n\
+            \xff{\"role\":\"user\",\"content\":\"corrupt-record-canary\"}\n\
+            {\"role\":\"assistant\",\"content\":\"after-corruption\"}\n";
+        fs::write(&session_path, bytes).expect("write damaged session fixture");
+
+        run_export_html(
+            &session_path,
+            Some(temp.path().join("absent.db")),
+            None,
+            Some(temp.path()),
+            Some("out.html"),
+            false,
+            false,
+            true,
+            true,
+            false,
+            Default::default(),
+            false,
+            "system",
+            false,
+            false,
+            false,
+            None,
+            false,
+        )
+        .expect("intact records should still export");
+
+        let html = fs::read_to_string(temp.path().join("out.html")).expect("read exported HTML");
+        assert!(html.contains("before-corruption"));
+        assert!(html.contains("after-corruption"));
+        assert!(!html.contains("corrupt-record-canary"));
+        assert_eq!(fs::read(&session_path).expect("read fixture"), bytes);
     }
 
     #[test]
@@ -120522,13 +122949,14 @@ mod export_timestamp_tests {
             true,
             true,
             false,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             None,
+            false,
         )
         .expect("export should choose a fresh filename instead of following symlink");
 
@@ -120644,13 +123072,14 @@ mod export_timestamp_tests {
             true,
             true,
             false,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             None,
+            false,
         )
         .expect_err("invalid virtual sqlite session should fail after path acceptance");
 
@@ -121539,6 +123968,20 @@ mod indexed_conversation_fallback_tests {
             Path::new("/missing/indexed/session.jsonl"),
             Some("work-laptop")
         ));
+
+        for database in ["state.db", "sessions.db", "db.sqlite", "not-opencode.db"] {
+            let db_path = tmp.path().join(database);
+            std::fs::write(&db_path, b"provider-owned database").expect("write provider db");
+            let session_path = db_path.join("local-session");
+            assert!(
+                !detect_opencode_sqlite_session(&session_path),
+                "a database suffix cannot establish OpenCode identity: {database}"
+            );
+            assert!(
+                !should_defer_indexed_lookup_for_direct_export(&session_path, None),
+                "provider-owned virtual paths must resolve their indexed conversation"
+            );
+        }
     }
 
     #[test]
@@ -121882,8 +124325,9 @@ mod indexed_conversation_fallback_tests {
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
             false, // include_secrets
+            false, // messages_only
         )
         .expect("run export");
 
@@ -121953,8 +124397,9 @@ mod indexed_conversation_fallback_tests {
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
             false, // include_secrets
+            false, // messages_only
         )
         .expect("export should prefer the local JSONL file over stale indexed content");
 
@@ -122034,13 +124479,14 @@ mod indexed_conversation_fallback_tests {
             false,
             true,
             true,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should prefer the local JSONL file over stale indexed content");
 
@@ -122085,13 +124531,14 @@ mod indexed_conversation_fallback_tests {
             false,
             true,
             true,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect(
             "html export should infer metadata from the local session path when no index exists",
@@ -122136,13 +124583,14 @@ mod indexed_conversation_fallback_tests {
             false,
             true,
             true,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should infer copilot metadata from the local session path");
 
@@ -122510,8 +124958,9 @@ This is not JSONL.
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
             false, // include_secrets
+            false, // messages_only
         )
         .expect("export should fall back to indexed content when the local JSONL is invalid");
 
@@ -122581,8 +125030,9 @@ This should stay behind the indexed export.
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
             false, // include_secrets
+            false, // messages_only
         )
         .expect("export should prefer indexed content for local markdown-backed sessions");
 
@@ -122653,13 +125103,14 @@ This should stay behind the indexed export.
             false,
             true,
             true,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should fall back to indexed content when the local JSONL is invalid");
 
@@ -122734,13 +125185,14 @@ This should stay behind the indexed html export.
             false,
             true,
             true,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should prefer indexed content for local markdown-backed sessions");
 
@@ -123052,13 +125504,14 @@ This should stay behind the indexed html export.
             false,
             true,
             true,
-            false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("export arbitrary-path OMP HTML without tools");
 
@@ -123108,6 +125561,12 @@ This should stay behind the indexed html export.
                     "__cass_historical_raw_json__": "{not-valid-json"
                 }),
             ),
+            (
+                "wrong-role",
+                serde_json::json!({
+                    "type": "message", "message": {"role": "user", "content": "WRONG_ROLE_ENVELOPE"}
+                }),
+            ),
         ];
         let mut exports = Vec::new();
         for (case, unavailable_envelope) in cases {
@@ -123148,7 +125607,7 @@ This should stay behind the indexed html export.
                                 author: None,
                                 created_at: Some(1_787_572_802_000),
                                 content: format!(
-                                    "[Thinking] {case}-thinking-sentinel\n{assistant_sentinel}\n[Tool: inspect_workspace] path={argument_sentinel}"
+                                    "[Thinking] {case}-thinking-sentinel\n{assistant_sentinel}\n[Tool: inspect_workspace] path={argument_sentinel}\n{case}-tool-continuation"
                                 ),
                                 extra_json: unavailable_envelope.clone(),
                                 snippets: Vec::new(),
@@ -123193,37 +125652,67 @@ This should stay behind the indexed html export.
                 false,
                 true,
                 true,
-                false,
+                Default::default(),
                 false,
                 "system",
                 false,
                 false,
                 false,
                 Some(RobotFormat::Json),
+                false,
             )
             .expect("export indexed OMP HTML without tools");
 
-            let html = std::fs::read_to_string(output_dir.join(&filename))
-                .expect("read indexed OMP export");
-            for retained in [
-                format!("{case}-user-sentinel"),
-                format!("{case}-thinking-sentinel"),
-                assistant_sentinel,
+            let mut outputs = vec![(
+                std::fs::read_to_string(output_dir.join(&filename))
+                    .expect("read indexed OMP export"),
+                false,
+            )];
+            for format in [
+                ConvExportFormat::Markdown,
+                ConvExportFormat::Text,
+                ConvExportFormat::Html,
+                ConvExportFormat::Json,
             ] {
-                assert!(
-                    html.contains(&retained),
-                    "{case} envelope fallback should retain {retained}"
-                );
+                for include_tools in [false, true] {
+                    let output = output_dir.join(format!("{case}-{format:?}-{include_tools}"));
+                    run_export(
+                        &indexed_path,
+                        Some(db_path.clone()),
+                        None,
+                        format,
+                        Some(&output),
+                        false,
+                        include_tools,
+                        Default::default(),
+                        false,
+                        false,
+                    )
+                    .expect("export indexed OMP transcript");
+                    outputs.push((
+                        std::fs::read_to_string(output).expect("read indexed OMP transcript"),
+                        include_tools || format == ConvExportFormat::Json,
+                    ));
+                }
             }
-            for omitted in [
-                "inspect_workspace".to_string(),
-                argument_sentinel,
-                result_sentinel,
-            ] {
-                assert!(
-                    !html.contains(&omitted),
-                    "{case} envelope fallback must omit {omitted}"
-                );
+            for (rendered, keep_tools) in outputs {
+                for retained in [
+                    format!("{case}-user-sentinel"),
+                    format!("{case}-thinking-sentinel"),
+                    assistant_sentinel.clone(),
+                ] {
+                    assert!(rendered.contains(&retained), "{case}: missing {retained}");
+                }
+                let continuation_sentinel = format!("{case}-tool-continuation");
+                for detail in [
+                    "inspect_workspace",
+                    argument_sentinel.as_str(),
+                    result_sentinel.as_str(),
+                    continuation_sentinel.as_str(),
+                ] {
+                    assert_eq!(rendered.contains(detail), keep_tools, "{case}: {detail}");
+                }
+                assert!(!rendered.contains("WRONG_ROLE_ENVELOPE"));
             }
         }
     }
@@ -123246,14 +125735,15 @@ This should stay behind the indexed html export.
             "message": {
                 "role": "assistant",
                 "content": [
-                    { "type": "thinking", "thinking": "OMPTHINKINGSENTINEL" },
-                    { "type": "text", "text": "OMPASSISTANTSENTINEL" },
                     {
                         "type": "toolCall",
                         "id": "ompcall42",
                         "name": "inspect_workspace",
-                        "arguments": { "file_path": "OMPARGUMENTSENTINEL" }
-                    }
+                        "arguments": { "file_path": "OMPARGUMENTSENTINEL\nOMPCONTINUATIONSENTINEL" }
+                    },
+                    { "type": "thinking", "thinking": "OMPTHINKINGSENTINEL" },
+                    { "type": "text", "text": "OMPASSISTANTSENTINEL" },
+                    { "type": "text", "text": "[Tool: literal discussion] OMPLITERALNARRATIVE" }
                 ]
             }
         });
@@ -123313,7 +125803,7 @@ This should stay behind the indexed html export.
                     agent_slug: "omp".to_string(),
                     workspace: Some(PathBuf::from("/workspace/cass")),
                     external_id: Some("omp-indexed".to_string()),
-                    title: Some("OMPUSERSENTINEL".to_string()),
+                    title: Some("[Tool: inspect_workspace] file_path=OMPARGUMENTSENTINEL".into()),
                     source_path: indexed_path.clone(),
                     started_at: Some(1_787_572_800_000),
                     ended_at: Some(1_787_572_803_000),
@@ -123323,21 +125813,21 @@ This should stay behind the indexed html export.
                         Message {
                             id: None,
                             idx: 0,
-                            role: MessageRole::User,
+                            role: MessageRole::Agent,
                             author: None,
                             created_at: Some(1_787_572_801_000),
-                            content: "OMPUSERSENTINEL".to_string(),
-                            extra_json: user_event,
+                            content: "[Tool: inspect_workspace] file_path=OMPARGUMENTSENTINEL\nOMPCONTINUATIONSENTINEL\n[Thinking] OMPTHINKINGSENTINEL\nOMPASSISTANTSENTINEL\n[Tool: literal discussion] OMPLITERALNARRATIVE".to_string(),
+                            extra_json: assistant_event,
                             snippets: Vec::new(),
                         },
                         Message {
                             id: None,
                             idx: 1,
-                            role: MessageRole::Agent,
+                            role: MessageRole::User,
                             author: None,
                             created_at: Some(1_787_572_802_000),
-                            content: "[Thinking] OMPTHINKINGSENTINEL\nOMPASSISTANTSENTINEL\n[Tool: inspect_workspace] file_path=OMPARGUMENTSENTINEL".to_string(),
-                            extra_json: assistant_event,
+                            content: "OMPUSERSENTINEL".to_string(),
+                            extra_json: user_event,
                             snippets: Vec::new(),
                         },
                         Message {
@@ -123370,13 +125860,14 @@ This should stay behind the indexed html export.
                 include_tools,
                 true,
                 true,
-                false,
+                Default::default(),
                 false,
                 "system",
                 false,
                 false,
                 false,
                 Some(RobotFormat::Json),
+                false,
             )
             .expect("export OMP HTML");
             std::fs::read_to_string(output_dir.join(filename)).expect("read OMP HTML")
@@ -123394,7 +125885,9 @@ This should stay behind the indexed html export.
                 "OMPASSISTANTSENTINEL",
                 "inspect_workspace",
                 "OMPARGUMENTSENTINEL",
+                "OMPCONTINUATIONSENTINEL",
                 "OMPRESULTSENTINEL",
+                "OMPLITERALNARRATIVE",
             ] {
                 assert!(
                     html.contains(sentinel),
@@ -123403,24 +125896,48 @@ This should stay behind the indexed html export.
             }
         }
 
-        for html in [&direct_without_tools, &indexed_without_tools] {
+        let mut tool_free = vec![direct_without_tools, indexed_without_tools];
+        for format in [
+            ConvExportFormat::Markdown,
+            ConvExportFormat::Text,
+            ConvExportFormat::Html,
+        ] {
+            let output = output_dir.join(format!("indexed-{format:?}"));
+            run_export(
+                &indexed_path,
+                Some(db_path.clone()),
+                None,
+                format,
+                Some(&output),
+                false,
+                false,
+                Default::default(),
+                false,
+                false,
+            )
+            .expect("export OMP transcript without tools");
+            tool_free.push(std::fs::read_to_string(output).expect("read OMP transcript"));
+        }
+        for rendered in tool_free {
             for sentinel in [
                 "OMPUSERSENTINEL",
                 "OMPTHINKINGSENTINEL",
                 "OMPASSISTANTSENTINEL",
+                "OMPLITERALNARRATIVE",
             ] {
                 assert!(
-                    html.contains(sentinel),
+                    rendered.contains(sentinel),
                     "tool-free export should retain conversational content {sentinel}"
                 );
             }
             for omitted in [
                 "inspect_workspace",
                 "OMPARGUMENTSENTINEL",
+                "OMPCONTINUATIONSENTINEL",
                 "OMPRESULTSENTINEL",
             ] {
                 assert!(
-                    !html.contains(omitted),
+                    !rendered.contains(omitted),
                     "tool-free export must omit {omitted}"
                 );
             }
@@ -124302,7 +126819,8 @@ fn format_as_markdown(
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) {
+        ) || (!include_tools && role == "tool")
+        {
             continue;
         }
         match role.as_str() {
@@ -124311,49 +126829,37 @@ fn format_as_markdown(
             _ => md.push_str(&format!("## {}\n\n", role)),
         }
 
-        let content = extract_text_content(msg);
+        let content = export_rendered_text(msg, include_tools);
         if !content.is_empty() {
             md.push_str(&content);
             md.push_str("\n\n");
         }
 
-        // Also handle tool blocks if include_tools is set
-        if include_tools {
-            let content_val = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| msg.get("content"));
-            if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                for block in arr {
-                    if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
-                        match block_type {
-                            "tool_use" => {
-                                let name =
-                                    block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                                md.push_str(&format!("**Tool: {}**\n", name));
-                                if let Some(input) = block.get("input") {
-                                    md.push_str("```json\n");
-                                    md.push_str(
-                                        &serde_json::to_string_pretty(input).unwrap_or_default(),
-                                    );
-                                    md.push_str("\n```\n\n");
-                                }
-                            }
-                            "tool_result" => {
-                                md.push_str("**Tool Result:**\n");
-                                if let Some(c) = block.get("content").and_then(|c| c.as_str()) {
-                                    let preview: String = c.chars().take(500).collect();
-                                    md.push_str("```\n");
-                                    md.push_str(&preview);
-                                    if c.len() > 500 {
-                                        md.push_str("\n... (truncated)");
-                                    }
-                                    md.push_str("\n```\n\n");
-                                }
-                            }
-                            _ => {}
+        if include_tools && let Some(blocks) = export_content_blocks(msg) {
+            for block in blocks {
+                match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("tool_use") => {
+                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                        md.push_str(&format!("**Tool: {}**\n", name));
+                        if let Some(input) = block.get("input") {
+                            md.push_str("```json\n");
+                            md.push_str(&serde_json::to_string_pretty(input).unwrap_or_default());
+                            md.push_str("\n```\n\n");
                         }
                     }
+                    Some("tool_result") => {
+                        md.push_str("**Tool Result:**\n");
+                        if let Some(c) = block.get("content").and_then(|c| c.as_str()) {
+                            let preview: String = c.chars().take(500).collect();
+                            md.push_str("```\n");
+                            md.push_str(&preview);
+                            if c.len() > 500 {
+                                md.push_str("\n... (truncated)");
+                            }
+                            md.push_str("\n```\n\n");
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -124370,39 +126876,30 @@ fn format_as_text(messages: &[serde_json::Value], include_tools: bool) -> String
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) {
+        ) || (!include_tools && role == "tool")
+        {
             continue;
         }
         text.push_str(&format!("=== {} ===\n\n", role.to_uppercase()));
 
-        let content = extract_text_content(msg);
+        let content = export_rendered_text(msg, include_tools);
         if !content.is_empty() {
             text.push_str(&content);
             text.push_str("\n\n");
         }
 
-        // Also handle tool blocks if include_tools is set
-        if include_tools {
-            // Check nested message.content for tool blocks
-            let content_val = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| msg.get("content"));
-            if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                for block in arr {
-                    if let Some(block_type) = block.get("type").and_then(|t| t.as_str())
-                        && block_type == "tool_use"
-                    {
-                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                        text.push_str(&format!("[Tool: {}]\n", name));
-                    } else if block.get("type").and_then(serde_json::Value::as_str)
-                        == Some("tool_result")
-                        && let Some(output) = block.get("content")
-                    {
-                        text.push_str("[Tool Result]\n");
-                        text.push_str(&stringify_tool_value(output));
-                        text.push_str("\n\n");
-                    }
+        if include_tools && let Some(blocks) = export_content_blocks(msg) {
+            for block in blocks {
+                let kind = block.get("type").and_then(serde_json::Value::as_str);
+                if kind == Some("tool_use") {
+                    let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                    text.push_str(&format!("[Tool: {}]\n", name));
+                } else if kind == Some("tool_result")
+                    && let Some(output) = block.get("content")
+                {
+                    text.push_str("[Tool Result]\n");
+                    text.push_str(&stringify_tool_value(output));
+                    text.push_str("\n\n");
                 }
             }
         }
@@ -124465,7 +126962,8 @@ fn format_as_html(
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) {
+        ) || (!include_tools && role == "tool")
+        {
             continue;
         }
         let role_class = if role == "user" { "user" } else { "assistant" };
@@ -124482,8 +126980,7 @@ fn format_as_html(
         <div class="content">"#
         ));
 
-        // Use extract_text_content for consistent content extraction
-        let content = extract_text_content(msg);
+        let content = export_rendered_text(msg, include_tools);
         // Strip "[Tool: X]" markers when we're showing tool badges
         let content = if include_tools {
             strip_tool_marker(&content)
@@ -124492,63 +126989,55 @@ fn format_as_html(
         };
         html.push_str(&html_escape(&content));
 
-        // Also handle tool use blocks if requested
-        if include_tools {
-            // Check for tool_use in nested message.content array
-            let content_val = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| msg.get("content"));
-            if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                let mut tool_badges = Vec::new();
-                for block in arr {
-                    if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
-                        && let Some(output) = block.get("content")
-                    {
-                        html.push_str(
-                            "<div class=\"tool-result\"><strong>Tool Result:</strong><pre>",
-                        );
-                        html.push_str(&html_escape(&stringify_tool_value(output)));
-                        html.push_str("</pre></div>");
-                    }
-                    if let Some("tool_use") = block.get("type").and_then(|t| t.as_str()) {
-                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                        let icon = match name.to_lowercase().as_str() {
-                            "bash" | "shell" => "💻",
-                            "read" | "read_file" => "📖",
-                            "write" | "write_file" => "📝",
-                            "edit" => "✏️",
-                            "glob" | "find" => "🔍",
-                            "grep" | "search" => "🔎",
-                            "webfetch" | "fetch" | "http" => "🌐",
-                            "websearch" => "🔍",
-                            "task" => "🚀",
-                            _ => "🔧",
-                        };
-                        // Get input preview (truncated)
-                        let input_preview = block
-                            .get("input")
-                            .map(|v| {
-                                let s = serde_json::to_string_pretty(v).unwrap_or_default();
-                                if s.len() > 400 {
-                                    format!("{}…", &s[..s.floor_char_boundary(400)])
-                                } else {
-                                    s
-                                }
-                            })
-                            .unwrap_or_default();
+        if include_tools && let Some(blocks) = export_content_blocks(msg) {
+            let mut tool_badges = Vec::new();
+            for block in blocks {
+                let kind = block.get("type").and_then(serde_json::Value::as_str);
+                if kind == Some("tool_result")
+                    && let Some(output) = block.get("content")
+                {
+                    html.push_str("<div class=\"tool-result\"><strong>Tool Result:</strong><pre>");
+                    html.push_str(&html_escape(&stringify_tool_value(output)));
+                    html.push_str("</pre></div>");
+                }
+                if kind == Some("tool_use") {
+                    let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                    let icon = match name.to_lowercase().as_str() {
+                        "bash" | "shell" => "💻",
+                        "read" | "read_file" => "📖",
+                        "write" | "write_file" => "📝",
+                        "edit" => "✏️",
+                        "glob" | "find" => "🔍",
+                        "grep" | "search" => "🔎",
+                        "webfetch" | "fetch" | "http" => "🌐",
+                        "websearch" => "🔍",
+                        "task" => "🚀",
+                        _ => "🔧",
+                    };
+                    // Get input preview (truncated)
+                    let input_preview = block
+                        .get("input")
+                        .map(|v| {
+                            let s = serde_json::to_string_pretty(v).unwrap_or_default();
+                            if s.len() > 400 {
+                                format!("{}…", &s[..s.floor_char_boundary(400)])
+                            } else {
+                                s
+                            }
+                        })
+                        .unwrap_or_default();
 
-                        let popover_content = if !input_preview.is_empty() {
-                            format!(
-                                r#"<div class="tool-popover-section"><span class="tool-popover-label">Input</span><pre>{}</pre></div>"#,
-                                html_escape(&input_preview)
-                            )
-                        } else {
-                            String::new()
-                        };
+                    let popover_content = if !input_preview.is_empty() {
+                        format!(
+                            r#"<div class="tool-popover-section"><span class="tool-popover-label">Input</span><pre>{}</pre></div>"#,
+                            html_escape(&input_preview)
+                        )
+                    } else {
+                        String::new()
+                    };
 
-                        tool_badges.push(format!(
-                            r#"<span class="tool-badge" tabindex="0">
+                    tool_badges.push(format!(
+                        r#"<span class="tool-badge" tabindex="0">
                                 <span>{icon}</span>
                                 <span class="tool-badge-name">{name}</span>
                                 <div class="tool-popover">
@@ -124556,19 +127045,18 @@ fn format_as_html(
                                     {popover}
                                 </div>
                             </span>"#,
-                            icon = icon,
-                            name = html_escape(name),
-                            popover = popover_content,
-                        ));
-                    }
+                        icon = icon,
+                        name = html_escape(name),
+                        popover = popover_content,
+                    ));
                 }
-                if !tool_badges.is_empty() {
-                    html.push_str(r#"<div class="tool-badges">"#);
-                    for badge in tool_badges {
-                        html.push_str(&badge);
-                    }
-                    html.push_str("</div>");
+            }
+            if !tool_badges.is_empty() {
+                html.push_str(r#"<div class="tool-badges">"#);
+                for badge in tool_badges {
+                    html.push_str(&badge);
                 }
+                html.push_str("</div>");
             }
         }
 
@@ -124612,7 +127100,9 @@ fn run_expand(
 
     let db_path = db_override.unwrap_or_else(default_db_path);
     let indexed_view =
-        try_load_indexed_conversation_from_db_with_source(path, &db_path, source_id, None);
+        try_load_indexed_conversation_from_db_with_source(path, &db_path, source_id, None)
+            .ok()
+            .flatten();
     let allow_direct_file = followup_source_is_local(source_id) || source_id.is_none();
 
     let prefer_direct_file = prefers_direct_jsonl_file(path, source_id);
@@ -124825,6 +127315,19 @@ fn flatten_pi_family_text_content(content: &serde_json::Value) -> Option<String>
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+fn export_text_block(item: &serde_json::Value) -> Option<&str> {
+    if let Some(text) = item.as_str() {
+        return Some(text);
+    }
+
+    match item.get("type").and_then(serde_json::Value::as_str) {
+        None | Some("text" | "input_text" | "output_text") => {
+            item.get("text").and_then(serde_json::Value::as_str)
+        }
+        _ => None,
+    }
+}
+
 fn extract_text_content_without_tool_blocks(msg: &serde_json::Value) -> String {
     fn flatten_without_tool_blocks(content: &serde_json::Value) -> Option<String> {
         if let Some(s) = content.as_str() {
@@ -124835,37 +127338,20 @@ fn extract_text_content_without_tool_blocks(msg: &serde_json::Value) -> String {
             return Some(text);
         }
 
-        let arr = content.as_array()?;
+        let Some(arr) = content.as_array() else {
+            return export_text_block(content)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+        };
         let mut result = String::new();
         for item in arr {
-            let item_type = item.get("type").and_then(|v| v.as_str());
-            if matches!(item_type, Some("tool_use" | "tool_result" | "toolCall")) {
-                continue;
-            }
-
-            let part = if let Some(text) = item.as_str() {
-                Some(text.to_string())
-            } else if matches!(
-                item_type,
-                None | Some("text" | "input_text" | "output_text")
-            ) {
-                item.get("text")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            } else {
-                None
-            };
-
-            let Some(part) = part else {
+            let Some(part) = export_text_block(item).filter(|text| !text.is_empty()) else {
                 continue;
             };
-            if part.is_empty() {
-                continue;
-            }
             if !result.is_empty() {
                 result.push('\n');
             }
-            result.push_str(&part);
+            result.push_str(part);
         }
 
         (!result.is_empty()).then_some(result)
@@ -124891,13 +127377,23 @@ fn extract_text_content_without_tool_blocks(msg: &serde_json::Value) -> String {
     String::new()
 }
 
+fn export_rendered_text(msg: &serde_json::Value, include_tools: bool) -> String {
+    if include_tools {
+        extract_text_content(msg)
+    } else {
+        extract_text_content_without_tool_blocks(msg)
+    }
+}
+
 fn extract_text_content(msg: &serde_json::Value) -> String {
     // Use the well-tested flatten_content helper from connectors module
-    // It handles: direct strings, {"type": "text"}, {"type": "input_text"},
-    // blocks with "text" but no "type", and tool_use blocks
+    // It handles strings and arrays with text or tool_use blocks.
     fn try_flatten(content: &serde_json::Value) -> Option<String> {
         if let Some(result) = flatten_pi_family_text_content(content) {
             return Some(result);
+        }
+        if let Some(text) = export_text_block(content) {
+            return (!text.is_empty()).then(|| text.to_string());
         }
         let result = crate::connectors::flatten_content(content);
         if result.is_empty() {
@@ -124968,21 +127464,19 @@ fn extract_role(msg: &serde_json::Value) -> String {
     "unknown".to_string()
 }
 
-/// Remove lossy tool-call lines from normalized Pi-family assistant text.
-///
-/// This is only used when the canonical source envelope is unavailable and
-/// the caller explicitly disabled tools. FAD emits each flattened invocation
-/// on its own line as `[Tool: name] arguments`; without the envelope there is
-/// no structured representation left to filter.
-fn strip_flattened_tool_call_lines(content: &str) -> String {
+/// The Pi-family archive fallback can identify the start of the first
+/// flattened call. An argument may contain newlines, so the suffix needs the
+/// original envelope to distinguish tool continuation from later narrative.
+fn without_flattened_tool_suffix(content: &str) -> &str {
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[Tool:") && trimmed.contains(']') {
+            return content[..offset].trim_end_matches(['\r', '\n']);
+        }
+        offset += line.len();
+    }
     content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !(trimmed.starts_with("[Tool:") && trimmed.contains(']'))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Strip redundant "[Tool: X]" markers from content when tool call is shown separately.
@@ -125481,10 +127975,25 @@ fn run_timeline(
 
 /// Handle sources subcommands (P5.x)
 fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
+    let data_dir_override = match &cmd {
+        SourcesCommand::Sync { data_dir, .. }
+        | SourcesCommand::Reingest { data_dir, .. }
+        | SourcesCommand::Setup { data_dir, .. }
+        | SourcesCommand::ArtifactManifest { data_dir, .. } => data_dir.clone(),
+        _ => None,
+    };
+    // Source configuration remains global, but every mirror, status, lock and
+    // nested index must use the same archive selection as the index command.
+    let data_dir = resolve_data_dir(&data_dir_override, cli.db.as_ref());
+    let db_path = cli
+        .db
+        .clone()
+        .unwrap_or_else(|| data_dir.join("agent_search.db"));
+
     match cmd {
         SourcesCommand::List { verbose, json } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_sources_list(verbose, structured_format)
+            run_sources_list(verbose, structured_format, &data_dir)
         }
         SourcesCommand::Add {
             url,
@@ -125505,7 +128014,9 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             let structured_format = resolve_subcommand_structured_format(cli, json);
             run_sources_schedule(&name, schedule, structured_format)
         }
-        SourcesCommand::Remove { name, purge, yes } => run_sources_remove(&name, purge, yes),
+        SourcesCommand::Remove { name, purge, yes } => {
+            run_sources_remove(&name, purge, yes, &data_dir)
+        }
         SourcesCommand::Doctor {
             source,
             json,
@@ -125518,6 +128029,8 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
                 structured_format,
                 budget_ms,
                 per_host_budget_ms,
+                &db_path,
+                &data_dir,
             )
         }
         SourcesCommand::Sync {
@@ -125526,25 +128039,35 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             // together with `--source`.
             all: _,
             no_index,
+            data_dir: _,
             verbose,
             dry_run,
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_sources_sync(source, no_index, verbose, dry_run, structured_format)
+            run_sources_sync(
+                source,
+                no_index,
+                verbose,
+                dry_run,
+                structured_format,
+                &db_path,
+                &data_dir,
+            )
         }
         SourcesCommand::Reingest {
             from_mirror: _,
             source,
             full,
+            data_dir: _,
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_sources_reingest(source, full, structured_format)
+            run_sources_reingest(source, full, structured_format, &db_path, &data_dir)
         }
         SourcesCommand::ArtifactManifest {
             index_path,
-            data_dir,
+            data_dir: _,
             write,
             verify_existing,
             expected_manifest,
@@ -125553,7 +128076,7 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             let structured_format = resolve_subcommand_structured_format(cli, json);
             run_sources_artifact_manifest(
                 index_path,
-                data_dir,
+                Some(data_dir),
                 write,
                 verify_existing,
                 expected_manifest,
@@ -125579,6 +128102,7 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             skip_install,
             skip_index,
             skip_sync,
+            data_dir: _,
             timeout,
             resume,
             verbose,
@@ -125586,19 +128110,23 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
             let is_robot = structured_format.is_some();
-            run_sources_setup(sources::setup::SetupOptions {
-                dry_run,
-                non_interactive: non_interactive || is_robot,
-                hosts,
-                tailscale,
-                skip_install,
-                skip_index,
-                skip_sync,
-                timeout,
-                resume,
-                verbose,
-                json: is_robot,
-            })
+            run_sources_setup(
+                sources::setup::SetupOptions {
+                    dry_run,
+                    non_interactive: non_interactive || is_robot,
+                    hosts,
+                    tailscale,
+                    skip_install,
+                    skip_index,
+                    skip_sync,
+                    timeout,
+                    resume,
+                    verbose,
+                    json: is_robot,
+                },
+                &db_path,
+                &data_dir,
+            )
         }
     }
 }
@@ -125845,7 +128373,11 @@ fn run_sources_artifact_manifest(
 }
 
 /// List configured sources (P5.3)
-fn run_sources_list(verbose: bool, output_format: Option<RobotFormat>) -> CliResult<()> {
+fn run_sources_list(
+    verbose: bool,
+    output_format: Option<RobotFormat>,
+    data_dir: &Path,
+) -> CliResult<()> {
     use crate::sources::config::SourcesConfig;
     use crate::sources::sync::{SyncStatus, current_unix_ms};
 
@@ -125871,8 +128403,7 @@ fn run_sources_list(verbose: bool, output_format: Option<RobotFormat>) -> CliRes
         }
     });
     let disabled_agents = config.configured_disabled_agents();
-    let data_dir = default_data_dir();
-    let sync_status = SyncStatus::load(&data_dir).unwrap_or_default();
+    let sync_status = SyncStatus::load(data_dir).unwrap_or_default();
     let now_ms = current_unix_ms();
 
     if let Some(fmt) = structured_format {
@@ -126365,7 +128896,12 @@ fn test_ssh_connectivity(host: &str) -> CliResult<()> {
 }
 
 /// Remove a configured source (P5.7)
-fn run_sources_remove(name: &str, purge: bool, skip_confirm: bool) -> CliResult<()> {
+fn run_sources_remove(
+    name: &str,
+    purge: bool,
+    skip_confirm: bool,
+    data_dir: &Path,
+) -> CliResult<()> {
     use crate::sources::SyncStatus;
     use crate::sources::config::SourcesConfig;
     use colored::Colorize;
@@ -126422,6 +128958,24 @@ fn run_sources_remove(name: &str, purge: bool, skip_confirm: bool) -> CliResult<
         }
     }
 
+    // A later remove/re-add must not reuse this source's completion receipt,
+    // including when its mirror remains on disk. Invalidate before mutation.
+    let mut index_journal = crate::sources::sync::SyncIndexJournal::acquire(data_dir)
+        .map_err(sources_sync_journal_error)?;
+    index_journal
+        .invalidate_sources([stored_source_name.as_str()])
+        .map_err(sources_sync_journal_error)?;
+
+    // Re-read after admission; the confirmation prompt may have outlived
+    // another source configuration update.
+    config = SourcesConfig::load().map_err(|e| CliError {
+        code: 9,
+        kind: CliErrorKind::Config.kind_str(),
+        message: format!("Failed to reload sources config: {e}"),
+        hint: None,
+        retryable: false,
+    })?;
+
     // Remove from config
     config.remove_source(&stored_source_name);
     config.save().map_err(|e| CliError {
@@ -126434,11 +128988,10 @@ fn run_sources_remove(name: &str, purge: bool, skip_confirm: bool) -> CliResult<
 
     println!("Removed '{}' from configuration.", stored_source_name);
 
-    let data_dir = default_data_dir();
-    match SyncStatus::load(&data_dir) {
+    match SyncStatus::load(data_dir) {
         Ok(mut sync_status) => {
             if sync_status.retain_sources(config.sources.iter().map(|source| source.name.as_str()))
-                && let Err(error) = sync_status.save(&data_dir)
+                && let Err(error) = sync_status.save(data_dir)
             {
                 eprintln!(
                     "{} Failed to save pruned sync status: {}",
@@ -126843,6 +129396,8 @@ fn run_sources_doctor(
     output_format: Option<RobotFormat>,
     total_budget_override_ms: Option<u64>,
     per_host_budget_override_ms: Option<u64>,
+    db_path: &Path,
+    data_dir: &Path,
 ) -> CliResult<()> {
     use crate::sources::config::{SourcesConfig, source_names_equal, source_path_entry_error};
     use colored::Colorize;
@@ -126973,7 +129528,7 @@ fn run_sources_doctor(
         }
 
         // Check 4: Local storage writable
-        let storage_check = check_local_storage(&source.name);
+        let storage_check = check_local_storage(&source.name, data_dir);
         checks.push(storage_check);
 
         // Compute summary
@@ -127092,7 +129647,7 @@ fn run_sources_doctor(
                             });
                     }
                 }
-                let evidence = gather_source_sync_evidence(source, &checks);
+                let evidence = gather_source_sync_evidence(source, &checks, db_path, data_dir);
                 crate::source_doctor_health::apply_sync_evidence(&mut observation, &evidence);
             } else {
                 // Local source: the running binary is the current version.
@@ -127502,8 +130057,7 @@ fn check_remote_path(host: &str, path: &str, timeout: Duration) -> DiagnosticChe
 }
 
 /// Conservatively assess local storage from metadata without mutating it.
-fn check_local_storage(source_name: &str) -> DiagnosticCheck {
-    let data_dir = default_data_dir();
+fn check_local_storage(source_name: &str, data_dir: &Path) -> DiagnosticCheck {
     let source_dir = data_dir.join("remotes").join(source_name);
     check_local_storage_path(&source_dir)
 }
@@ -127744,8 +130298,8 @@ fn platform_from_uname(uname_s: &str) -> crate::fleet_doctor_schema::Platform {
 }
 
 /// Archive DB last-modified time in epoch milliseconds, when the DB exists.
-fn archive_db_mtime_ms(data_dir: &std::path::Path) -> Option<i64> {
-    let modified = std::fs::metadata(data_dir.join("agent_search.db"))
+fn archive_db_mtime_ms(db_path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(db_path)
         .ok()?
         .modified()
         .ok()?;
@@ -127760,6 +130314,8 @@ fn archive_db_mtime_ms(data_dir: &std::path::Path) -> Option<i64> {
 fn gather_source_sync_evidence(
     source: &crate::sources::config::SourceDefinition,
     checks: &[DiagnosticCheck],
+    db_path: &Path,
+    data_dir: &Path,
 ) -> crate::source_doctor_health::SourceSyncEvidence {
     let remote_path_missing = checks
         .iter()
@@ -127768,13 +130324,12 @@ fn gather_source_sync_evidence(
         .iter()
         .any(|c| c.name.starts_with("Remote Path") && c.message.contains("exists but is empty"));
 
-    let data_dir = default_data_dir();
     let mirror_dir = data_dir.join("remotes").join(&source.name).join("mirror");
     let local_mirror_nonempty = std::fs::read_dir(&mirror_dir)
         .map(|mut entries| entries.any(|entry| entry.is_ok()))
         .unwrap_or(false);
 
-    let sync_status = crate::sources::SyncStatus::load(&data_dir).ok();
+    let sync_status = crate::sources::SyncStatus::load(data_dir).ok();
     let info = sync_status.as_ref().and_then(|s| s.get(&source.name));
     let has_sync_record = info.is_some();
     let last_sync_incomplete = info.is_some_and(|i| {
@@ -127785,7 +130340,7 @@ fn gather_source_sync_evidence(
     });
     let index_behind_sync = match (
         info.and_then(|i| i.last_sync),
-        archive_db_mtime_ms(&data_dir),
+        archive_db_mtime_ms(db_path),
     ) {
         (Some(sync_ms), Some(db_ms)) => sync_ms > db_ms,
         _ => false,
@@ -127801,29 +130356,193 @@ fn gather_source_sync_evidence(
     }
 }
 
+fn sources_sync_journal_error(error: std::io::Error) -> CliError {
+    let busy = error.kind() == std::io::ErrorKind::WouldBlock;
+    CliError {
+        code: if busy { 7 } else { 9 },
+        kind: if busy {
+            CliErrorKind::IndexBusy.kind_str()
+        } else {
+            CliErrorKind::Io.kind_str()
+        },
+        message: format!("Cannot acquire or persist source sync indexing state: {error}"),
+        hint: Some(if busy {
+            "Another source sync is transferring or indexing this data directory; retry after it finishes"
+                .into()
+        } else {
+            "Check data-directory permissions and sync_index_pending.json before retrying; preserve pending indexing work"
+                .into()
+        }),
+        retryable: true,
+    }
+}
+
+fn sources_sync_retry_pending<'a>(
+    pending_sources: &[String],
+    successful_sources: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    successful_sources
+        .into_iter()
+        .any(|source| pending_sources.iter().any(|pending| pending == source))
+}
+
 fn sources_sync_will_reindex(
     no_index: bool,
     dry_run: bool,
     total_files: u64,
     total_bytes: u64,
+    pending_index: bool,
 ) -> bool {
-    !no_index && !dry_run && (total_files > 0 || total_bytes > 0)
+    !no_index && !dry_run && (total_files > 0 || total_bytes > 0 || pending_index)
+}
+
+/// A successful command can still defer source or lexical work. Missing or
+/// unrecognized diagnostics cannot certify that durable sync debt is finished.
+fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
+    let Some(payload) = payload else {
+        return false;
+    };
+    let Some(stats) = payload.get("indexing_stats").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    payload.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && payload
+            .get("lexical_update_deferred")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && payload
+            .get("quarantined_conversations")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0)
+        && stats.get("scan_had_errors").and_then(serde_json::Value::as_bool) == Some(false)
+        && stats
+            .get("incomplete_remote_sources")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && stats
+            .get("lexical_update_deferred")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && stats
+            .get("quarantined_conversations")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0)
+        && stats
+            .get("deferred_active_sources")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0)
+        && stats
+            .get("connectors")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|connectors| {
+                connectors.iter().all(|connector| {
+                    connector.as_object().is_some_and(|connector| {
+                        connector.get("error").is_none_or(serde_json::Value::is_null)
+                    })
+                })
+            })
 }
 
 #[cfg(test)]
 mod sources_sync_reindex_tests {
-    use super::sources_sync_will_reindex;
+    use super::{
+        sources_sync_indexing_complete, sources_sync_retry_pending, sources_sync_will_reindex,
+    };
+    use serde_json::{Value, json};
 
     #[test]
-    fn transferred_files_or_payload_bytes_require_indexing_unless_disabled() {
-        for (files, bytes) in [(252, 73_703_557), (1, 0), (0, 16)] {
-            assert!(sources_sync_will_reindex(false, false, files, bytes));
-            assert!(!sources_sync_will_reindex(true, false, files, bytes));
-            assert!(!sources_sync_will_reindex(false, true, files, bytes));
-            assert!(!sources_sync_will_reindex(true, true, files, bytes));
+    fn transferred_files_or_retry_debt_require_indexing_unless_disabled() {
+        for (files, bytes, pending) in [
+            (252, 73_703_557, false),
+            (1, 0, false),
+            (0, 16, false),
+            (0, 0, true),
+        ] {
+            assert!(sources_sync_will_reindex(false, false, files, bytes, pending));
+            assert!(!sources_sync_will_reindex(true, false, files, bytes, pending));
+            assert!(!sources_sync_will_reindex(false, true, files, bytes, pending));
+            assert!(!sources_sync_will_reindex(true, true, files, bytes, pending));
         }
         for (no_index, dry_run) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(!sources_sync_will_reindex(no_index, dry_run, 0, 0));
+            assert!(!sources_sync_will_reindex(no_index, dry_run, 0, 0, false));
+        }
+    }
+
+    #[test]
+    fn failed_only_pending_sources_do_not_trigger_indexing() {
+        let pending = vec!["failed-host".to_string()];
+        assert!(!sources_sync_retry_pending(&pending, std::iter::empty()));
+        assert!(!sources_sync_retry_pending(&pending, ["healthy-host"]));
+        assert!(sources_sync_retry_pending(&pending, ["failed-host"]));
+        assert!(!sources_sync_will_reindex(
+            false,
+            false,
+            0,
+            0,
+            sources_sync_retry_pending(&pending, ["healthy-host"]),
+        ));
+        assert!(sources_sync_will_reindex(
+            false,
+            false,
+            1,
+            0,
+            sources_sync_retry_pending(&pending, std::iter::empty()),
+        ));
+    }
+
+    fn complete_index_result() -> Value {
+        json!({
+            "success": true,
+            "lexical_update_deferred": false,
+            "quarantined_conversations": 0,
+            "indexing_stats": {
+                "scan_had_errors": false,
+                "incomplete_remote_sources": false,
+                "lexical_update_deferred": false,
+                "quarantined_conversations": 0,
+                "deferred_active_sources": 0,
+                "connectors": [{"name": "claude_code"}],
+            },
+        })
+    }
+
+    #[test]
+    fn durable_debt_requires_explicit_complete_diagnostics() {
+        assert!(sources_sync_indexing_complete(Some(&complete_index_result())));
+        assert!(!sources_sync_indexing_complete(None));
+        assert!(!sources_sync_indexing_complete(Some(&json!({"success": true}))));
+
+        for (pointer, incomplete) in [
+            ("/success", json!(false)),
+            ("/lexical_update_deferred", json!(true)),
+            ("/quarantined_conversations", json!(1)),
+            ("/indexing_stats/scan_had_errors", json!(true)),
+            ("/indexing_stats/incomplete_remote_sources", json!(true)),
+            ("/indexing_stats/lexical_update_deferred", json!(true)),
+            ("/indexing_stats/quarantined_conversations", json!(1)),
+            ("/indexing_stats/deferred_active_sources", json!(1)),
+            ("/indexing_stats/connectors", json!([{"error": "scan failed"}])),
+            ("/indexing_stats/connectors", json!([null])),
+        ] {
+            let mut result = complete_index_result();
+            *result.pointer_mut(pointer).expect("diagnostic field") = incomplete;
+            assert!(!sources_sync_indexing_complete(Some(&result)), "{pointer}");
+
+            *result.pointer_mut(pointer).expect("diagnostic field") = Value::Null;
+            assert!(!sources_sync_indexing_complete(Some(&result)), "{pointer}");
+        }
+
+        for field in [
+            "scan_had_errors",
+            "incomplete_remote_sources",
+            "lexical_update_deferred",
+            "quarantined_conversations",
+            "deferred_active_sources",
+            "connectors",
+        ] {
+            let mut result = complete_index_result();
+            result["indexing_stats"].as_object_mut().unwrap().remove(field);
+            assert!(!sources_sync_indexing_complete(Some(&result)), "{field}");
         }
     }
 }
@@ -127835,11 +130554,26 @@ fn run_sources_sync(
     verbose: bool,
     dry_run: bool,
     output_format: Option<RobotFormat>,
+    db_path: &Path,
+    data_dir: &Path,
 ) -> CliResult<()> {
     use crate::sources::config::{SourcesConfig, source_names_equal, source_path_entry_error};
-    use crate::sources::sync::{SyncEngine, SyncReport, SyncStatus, current_unix_ms};
+    use crate::sources::sync::{
+        SyncEngine, SyncIndexJournal, SyncReport, SyncStatus, current_unix_ms,
+    };
     use colored::Colorize;
 
+    // One lease spans transport and index completion. The ordinary indexer
+    // never acquires this lease, so sync -> index-run is the only lock order.
+    // Dry runs do not create or change the journal or its lease file.
+    let mut index_journal = if dry_run {
+        None
+    } else {
+        Some(SyncIndexJournal::acquire(data_dir).map_err(sources_sync_journal_error)?)
+    };
+
+    // Load source selection only after admission; lifecycle changes use the
+    // same lease and must not leave this invocation with an older snapshot.
     let config = SourcesConfig::load().map_err(|e| CliError {
         code: 9,
         kind: CliErrorKind::Config.kind_str(),
@@ -127847,6 +130581,7 @@ fn run_sources_sync(
         hint: Some("Run 'cass sources add' to configure a source".into()),
         retryable: false,
     })?;
+    let ingest_contract = crate::indexer::remote_sync_index_contract_for_archive(db_path);
 
     // Filter to remote sources only
     let remote_sources: Vec<_> = config.remote_sources().collect();
@@ -127910,15 +130645,11 @@ fn run_sources_sync(
         return Ok(());
     }
 
-    // Use the same data dir as the rest of the app (DB, Tantivy index, remotes mirror).
-    // Override with `CASS_DATA_DIR` or command-specific `--data-dir` flags elsewhere.
-    let data_dir = default_data_dir();
-
     // Create sync engine
-    let engine = SyncEngine::new(&data_dir);
+    let engine = SyncEngine::new(data_dir);
 
     // Load existing sync status
-    let mut status = SyncStatus::load(&data_dir).unwrap_or_default();
+    let mut status = SyncStatus::load(data_dir).unwrap_or_default();
     let now_ms = current_unix_ms();
 
     let is_robot = output_format.is_some() || robot_format_from_env().is_some();
@@ -127936,6 +130667,7 @@ fn run_sources_sync(
     let mut attempted_sources = 0usize;
     let mut sources_with_failures = 0usize;
     let mut sources_fully_failed = 0usize;
+    let mut successful_sources = Vec::new();
 
     for source in &sources_to_sync {
         let sync_decision = status.decision_for_source_at(source, now_ms, true);
@@ -128008,7 +130740,15 @@ fn run_sources_sync(
             continue;
         }
 
-        // Perform actual sync
+        // Write ahead: even a process exit after transfer but before the
+        // indexer starts must leave a retry when the next rsync transfers zero.
+        let needs_index = if let Some(journal) = index_journal.as_mut() {
+            journal
+                .mark_pending(source, ingest_contract.as_deref())
+                .map_err(sources_sync_journal_error)?
+        } else {
+            false
+        };
         attempted_sources += 1;
         let report = match engine.sync_source(source) {
             Ok(r) => {
@@ -128075,6 +130815,21 @@ fn run_sources_sync(
 
         // Update status
         status.update(&source.name, &report);
+        if report.all_succeeded {
+            successful_sources.push(*source);
+            // Only a previously completed source can skip a no-change index.
+            // Earlier debt and legacy mirrors without a completion receipt
+            // still require indexing when this reports zero files and bytes.
+            if !needs_index
+                && report.total_files() == 0
+                && report.total_bytes() == 0
+                && let Some(journal) = index_journal.as_mut()
+            {
+                journal
+                    .clear_sources([*source], ingest_contract.as_deref())
+                    .map_err(sources_sync_journal_error)?;
+            }
+        }
 
         // Print results
         let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
@@ -128156,7 +130911,7 @@ fn run_sources_sync(
                 .iter()
                 .map(|source| source.name.as_str()),
         );
-        if let Err(e) = status.save(&data_dir) {
+        if let Err(e) = status.save(data_dir) {
             tracing::warn!("Failed to save sync status: {}", e);
         }
     }
@@ -128194,19 +130949,35 @@ fn run_sources_sync(
         );
     }
 
-    // Capture nested indexing so structured sync emits one final document,
-    // including failure, rather than a premature success plus a second JSON.
-    // Empty files count as changes too; payload bytes remain useful evidence if
-    // a client's file-count statistic is unavailable. Reuse this exact decision
-    // in the JSON summary so the advertised action matches the executed branch.
-    let will_reindex = sources_sync_will_reindex(no_index, dry_run, total_files, total_bytes);
+    // Capture completion diagnostics in every output mode. Transfer counts
+    // describe this invocation only; durable debt also covers earlier crashes,
+    // failed indexing and intentional --no-index transfers.
+    let pending_sources = index_journal.as_ref().map_or_else(Vec::new, |journal| {
+        journal.pending_sources(sources_to_sync.iter().map(|source| source.name.as_str()))
+    });
+    // Failed transport alone must not launch an unrelated index or replace
+    // its source error with an index-lock error. Positive partial transfers
+    // retain the existing indexing behavior; old debt retries after a source
+    // has successfully completed its transport.
+    let retry_pending = sources_sync_retry_pending(
+        &pending_sources,
+        successful_sources.iter().map(|source| source.name.as_str()),
+    );
+    let will_reindex = sources_sync_will_reindex(
+        no_index,
+        dry_run,
+        total_files,
+        total_bytes,
+        retry_pending,
+    );
     let mut indexing_result = None;
     let indexing = if will_reindex {
         if !is_robot {
             println!(
-                "{} {} new files...",
+                "{} synced sessions ({} transferred files, {} pending sources)...",
                 "Re-indexing".cyan().bold(),
-                total_files
+                total_files,
+                pending_sources.len()
             );
         }
 
@@ -128220,16 +130991,16 @@ fn run_sources_sync(
         };
 
         run_index_with_data(
-            None,           // db_override (uses data_dir default)
-            false,          // full
-            false,          // force_rebuild
-            false,          // watch
-            None,           // watch_once
-            30,             // watch_interval (default)
-            Some(data_dir), // data_dir
-            false,          // semantic
-            false,          // build_hnsw
-            None,           // embedder follows semantic policy
+            Some(db_path.to_path_buf()), // selected canonical archive
+            false,                       // full
+            false,                       // force_rebuild
+            false,                       // watch
+            None,                        // watch_once
+            30,                          // watch_interval (default)
+            Some(data_dir.to_path_buf()), // selected mirrors, assets and locks
+            false,                       // semantic
+            false,                       // build_hnsw
+            None,                        // embedder follows semantic policy
             progress,
             output_format,
             None,  // idempotency_key
@@ -128237,16 +131008,61 @@ fn run_sources_sync(
             false, // no_progress_events
             false, // robot_trace_ingest
             false, // background
-            is_robot.then_some(&mut indexing_result),
+            Some(&mut indexing_result),
             None,
         )
     } else {
         Ok(())
     };
 
+    if will_reindex
+        && indexing.is_ok()
+        && sources_sync_indexing_complete(indexing_result.as_ref())
+        && let Some(journal) = index_journal.as_mut()
+    {
+        // A complete scan cannot certify a failed transfer or policy/source
+        // changes made while it ran. Unknown contracts cannot grant reuse.
+        let current_contract = crate::indexer::remote_sync_index_contract_for_archive(db_path);
+        if current_contract == ingest_contract
+            && let Ok(current_config) = SourcesConfig::load()
+        {
+            let unchanged_sources = successful_sources.iter().copied().filter(|source| {
+                current_config.find_source(&source.name).is_some_and(|current| {
+                    serde_json::to_vec(source)
+                        .ok()
+                        .zip(serde_json::to_vec(current).ok())
+                        .is_some_and(|(before, after)| before == after)
+                })
+            });
+            journal
+                .clear_sources(unchanged_sources, ingest_contract.as_deref())
+                .map_err(sources_sync_journal_error)?;
+        }
+    }
+    let pending_sources = index_journal.as_ref().map_or_else(Vec::new, |journal| {
+        journal.pending_sources(sources_to_sync.iter().map(|source| source.name.as_str()))
+    });
+    let index_pending = will_reindex && indexing.is_ok() && !pending_sources.is_empty();
+    if !is_robot && will_reindex && indexing.is_ok() {
+        if index_pending {
+            eprintln!(
+                "Indexing is still pending for {}; a later 'cass sources sync' will retry even if no files transfer.",
+                pending_sources.join(", ")
+            );
+        } else {
+            eprintln!("Synced sessions indexed.");
+        }
+    }
+
     if let Some(format) = structured_format {
         let mut payload = serde_json::json!({
-            "status": if indexing.is_err() { "index_failed" } else { overall_status },
+            "status": if indexing.is_err() {
+                "index_failed"
+            } else if index_pending && overall_status == "complete" {
+                "index_pending"
+            } else {
+                overall_status
+            },
             "dry_run": dry_run,
             "sources": all_reports,
             "sources_attempted": attempted_sources,
@@ -128255,6 +131071,7 @@ fn run_sources_sync(
             "total_files": total_files,
             "total_bytes": total_bytes,
             "will_reindex": will_reindex,
+            "pending_index_sources": pending_sources,
         });
         if let Some(result) = indexing_result {
             payload["indexing"] = result;
@@ -128318,6 +131135,8 @@ fn run_sources_reingest(
     source_filter: Option<Vec<String>>,
     full: bool,
     output_format: Option<RobotFormat>,
+    db_path: &Path,
+    data_dir: &Path,
 ) -> CliResult<()> {
     use crate::sources::config::{SourcesConfig, source_names_equal};
     use colored::Colorize;
@@ -128399,13 +131218,12 @@ fn run_sources_reingest(
             remote_sources.clone()
         };
 
-    let data_dir = default_data_dir();
     // Surface the mirror roots that will actually be scanned so the operator
     // can confirm the mirror is present without opening a database before
     // the indexer acquires its writer lock. Compare source identities, not
     // platform-specific substrings of rendered filesystem paths.
     let selected_names: Vec<String> = selected.iter().map(|s| s.name.clone()).collect();
-    let roots: Vec<_> = crate::indexer::build_scan_roots(None, &data_dir)
+    let roots: Vec<_> = crate::indexer::build_scan_roots(None, data_dir)
         .into_iter()
         .filter(|root| {
             root.origin.kind.is_remote() && selected_names.contains(&root.origin.source_id)
@@ -128450,16 +131268,16 @@ fn run_sources_reingest(
 
     let mut indexing_result = None;
     let indexing = run_index_with_data(
-        None,                   // db_override (uses data_dir default)
-        full,                   // full rebuild if requested
-        false,                  // force_rebuild
-        false,                  // watch
-        None,                   // watch_once
-        30,                     // watch_interval (default)
-        Some(data_dir.clone()), // data_dir (existing mirror root is discovered here)
-        false,                  // semantic
-        false,                  // build_hnsw
-        None,                   // embedder follows semantic policy
+        Some(db_path.to_path_buf()),  // selected canonical archive
+        full,                        // full rebuild if requested
+        false,                       // force_rebuild
+        false,                       // watch
+        None,                        // watch_once
+        30,                          // watch_interval (default)
+        Some(data_dir.to_path_buf()), // selected existing mirror roots
+        false,                       // semantic
+        false,                       // build_hnsw
+        None,                        // embedder follows semantic policy
         progress,
         output_format,
         None,  // idempotency_key
@@ -128685,8 +131503,20 @@ fn run_sources_discover(
 }
 
 /// Run the interactive sources setup wizard
-fn run_sources_setup(opts: sources::setup::SetupOptions) -> CliResult<()> {
+fn run_sources_setup(
+    opts: sources::setup::SetupOptions,
+    db_path: &Path,
+    data_dir: &Path,
+) -> CliResult<()> {
     use sources::setup::{SetupError, run_setup};
+
+    // Keep the selected DB explicit even when its name is agent_search.db:
+    // a retry may inherit a CASS_DB_PATH that the original --db overrode.
+    let sync_command = format!(
+        "cass --db {} sources sync --data-dir {}",
+        shell_quote_arg(&db_path.display().to_string()),
+        shell_quote_arg(&data_dir.display().to_string()),
+    );
 
     match run_setup(&opts) {
         Ok(result) => {
@@ -128706,7 +131536,7 @@ fn run_sources_setup(opts: sources::setup::SetupOptions) -> CliResult<()> {
                         "sync": if result.sync_pending {
                             serde_json::json!({
                                 "status": "pending",
-                                "command": "cass sources sync --json",
+                                "command": format!("{sync_command} --json"),
                             })
                         } else {
                             serde_json::json!({ "status": "skipped" })
@@ -128719,15 +131549,23 @@ fn run_sources_setup(opts: sources::setup::SetupOptions) -> CliResult<()> {
                 // WS-G.1: setup used to print "Phase 7: Syncing" and mark the
                 // sync complete without running it. Run it, and record it
                 // only once it has actually happened.
-                run_sources_sync(None, false, opts.verbose, false, None).map_err(|err| {
+                run_sources_sync(
+                    None,
+                    false,
+                    opts.verbose,
+                    false,
+                    None,
+                    db_path,
+                    data_dir,
+                )
+                .map_err(|err| {
                     CliError {
                         code: err.code,
                         kind: err.kind,
                         message: format!("Setup finished, but the final sync failed: {}", err.message),
-                        hint: Some(
-                            "Setup state is saved; re-run 'cass sources sync' (or 'cass sources setup --resume') once the remotes are reachable"
-                                .into(),
-                        ),
+                        hint: Some(format!(
+                            "Setup state is saved; retry `{sync_command}` once the remotes are reachable, or repeat setup with the same archive flags and --resume"
+                        )),
                         retryable: true,
                     }
                 })?;
@@ -128849,7 +131687,14 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_models_build_hnsw(tier.as_deref(), check, force, data_dir, structured_format)
+            run_models_build_hnsw(
+                tier.as_deref(),
+                check,
+                force,
+                data_dir,
+                cli.db.clone(),
+                structured_format,
+            )
         }
         ModelsCommand::Remove {
             model,
@@ -130560,23 +133405,25 @@ fn run_models_build_hnsw(
     check: bool,
     force: bool,
     data_dir_override: Option<PathBuf>,
+    db_override: Option<PathBuf>,
     output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     use crate::search::ann_index::{
-        HnswAcceleratorState, hnsw_index_path, inspect_hnsw_accelerator, maintain_hnsw_accelerator,
+        HnswAcceleratorState, hnsw_maintenance_path, inspect_hnsw_accelerator,
+        maintain_hnsw_accelerator,
     };
     use crate::search::semantic_manifest::{HnswRecord, SemanticManifest, TierKind};
     use crate::search::vector_index::VectorIndex as FsVectorIndex;
     use colored::Colorize;
 
-    let data_dir = data_dir_override.unwrap_or_else(default_data_dir);
+    let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
+    let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
     // Keep the selected vector/manifest generation stable through native
     // admission and manifest publication. The lock does not open the archive;
     // --check remains a strictly read-only inspection.
     let _maintenance_guard = if check {
         None
     } else {
-        let db_path = data_dir.join("agent_search.db");
         Some(
             crate::indexer::acquire_search_asset_mutation_lock(
                 &data_dir,
@@ -130697,12 +133544,16 @@ fn run_models_build_hnsw(
         });
     }
     let vector_count = fs_index.record_count();
-    let ann_path = hnsw_index_path(&data_dir, &record.embedder_id);
-    let relative_ann_path = ann_path
-        .strip_prefix(&data_dir)
-        .unwrap_or(ann_path.as_path())
-        .to_string_lossy()
-        .to_string();
+    let selected_ann = hnsw_maintenance_path(&data_dir, &db_path, &manifest, tier, &record)
+        .map_err(|error| CliError {
+            code: 5,
+            kind: CliErrorKind::Storage.kind_str(),
+            message: format!("Cannot select HNSW accelerator for maintenance: {error:#}"),
+            hint: Some("Correct the semantic manifest's accelerator path before retrying".into()),
+            retryable: false,
+        })?;
+    let ann_path = selected_ann.path;
+    let relative_ann_path = selected_ann.relative_path;
     let manifest_records_current = manifest.hnsw.as_ref().is_some_and(|hnsw| {
         hnsw.ready
             && hnsw.base_tier.as_str().cmp(tier.as_str()).is_eq()
@@ -130975,17 +133826,26 @@ fn run_models_backfill(
                     previous.get("last_offset") != report.get("last_offset")
                         || previous.get("conversations_processed")
                             != report.get("conversations_processed")
+                        || previous.pointer("/titles/bootstrap_after")
+                            != report.pointer("/titles/bootstrap_after")
+                        || previous.pointer("/titles/journal_cursor")
+                            != report.pointer("/titles/journal_cursor")
+                        || previous.pointer("/titles/title_mutation_seq")
+                            != report.pointer("/titles/title_mutation_seq")
                 });
                 // Paused/disabled scheduler reports have no admitted batch.
                 if report.get("conversations_processed").is_some() {
                     completed += 1;
                     last_completed_batch = Some(report.clone());
                 }
-                let continue_backfill = report.get("checkpoint_saved")
+                let body_pending = report.get("checkpoint_saved")
                     == Some(&serde_json::Value::Bool(true))
                     && report.get("published") != Some(&serde_json::Value::Bool(true))
-                    && report.get("unchanged") != Some(&serde_json::Value::Bool(true))
-                    && made_progress;
+                    && report.get("unchanged") != Some(&serde_json::Value::Bool(true));
+                let titles_pending = report.pointer("/titles/complete")
+                    == Some(&serde_json::Value::Bool(false))
+                    && report.pointer("/titles/published") == Some(&serde_json::Value::Bool(true));
+                let continue_backfill = (body_pending || titles_pending) && made_progress;
                 last_report = Some(report);
                 // Still honor a signal delivered during the final batch.
                 if !continue_backfill && exit_code().is_none() {
@@ -131068,6 +133928,14 @@ fn run_models_backfill(
                 }
             }
         }
+        if let Some(titles) = batch.get("titles") {
+            if let Some(indexed) = titles.get("indexed_titles") {
+                println!("  Indexed titles: {indexed}");
+            }
+            if let Some(complete) = titles.get("complete") {
+                println!("  Title coverage complete: {complete}");
+            }
+        }
         if let Some(next_step) = report.get("next_step").and_then(serde_json::Value::as_str) {
             println!("  {next_step}");
         }
@@ -131139,6 +134007,17 @@ fn run_models_backfill_batch(
             TierKind::Quality => resolve_semantic_index_embedder(None),
         });
     let external = crate::search::embedder_registry::selects_external(Some(&embedder_type));
+    let title_config = title_search_config_from_env()?;
+    if title_config.enabled && external {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "Title indexing requires the same native or hash embedder as body search"
+                .into(),
+            hint: Some("Use a local embedder or disable CASS_SEMANTIC_TITLES".into()),
+            retryable: false,
+        });
+    }
     if external && tier != TierKind::Quality {
         return Err(CliError {
             code: 2,
@@ -131307,6 +134186,22 @@ fn run_models_backfill_batch(
         hint: Some("Run 'cass health --json' to inspect the archive database".into()),
         retryable: true,
     })?;
+    let title_scope_ready = if title_config.enabled {
+        let setup = if scheduled_manifest.is_some() {
+            crate::indexer::semantic::title_scope_index_ready(&storage)
+        } else {
+            crate::indexer::semantic::prepare_title_scope_index(&storage).map(|_| true)
+        };
+        setup.map_err(|error| CliError {
+            code: 5,
+            kind: CliErrorKind::SemanticBackfill.kind_str(),
+            message: format!("Title indexing setup failed: {error:#}"),
+            hint: Some("Run explicit semantic indexing with CASS_SEMANTIC_TITLES=1".into()),
+            retryable: true,
+        })?
+    } else {
+        false
+    };
     // A corrupt external ledger is not permission to discard durable progress.
     let mut manifest = if let Some(manifest) = scheduled_manifest {
         Ok(manifest)
@@ -131509,6 +134404,30 @@ fn run_models_backfill_batch(
         })?;
     }
 
+    // Titles share this admitted model and cancellation lifetime. Their own
+    // cursor advances by the same bounded conversation budget, even when the
+    // body generation was already complete before titles were enabled.
+    let title_outcome = if title_scope_ready {
+        Some(
+            crate::indexer::semantic::maintain_title_index(
+                indexer,
+                &storage,
+                &data_dir,
+                effective_batch_conversations
+                    .min(crate::indexer::semantic::TITLE_MAX_BATCH_CONVERSATIONS),
+            )
+            .map_err(|error| CliError {
+                code: 5,
+                kind: CliErrorKind::SemanticBackfill.kind_str(),
+                message: format!("Title backfill failed: {error:#}"),
+                hint: Some("Rerun the same command to resume the durable title cursor".into()),
+                retryable: true,
+            })?,
+        )
+    } else {
+        None
+    };
+
     let progress_pct = outcome.progress_pct();
     let status = if outcome.unchanged {
         "unchanged"
@@ -131519,7 +134438,14 @@ fn run_models_backfill_batch(
     } else {
         "idle"
     };
-    let next_step = if outcome.published {
+    let next_step = if title_config.enabled && !title_scope_ready {
+        "run foreground semantic indexing with CASS_SEMANTIC_TITLES=1 to prepare title retrieval"
+    } else if title_outcome
+        .as_ref()
+        .is_some_and(|titles| !titles.complete)
+    {
+        "rerun the same command to continue the resumable title backfill"
+    } else if outcome.published {
         "semantic tier is ready"
     } else if outcome.checkpoint_saved {
         "rerun the same command to continue the resumable backfill"
@@ -131532,7 +134458,7 @@ fn run_models_backfill_batch(
         "quality_tier_processed": manifest.backlog.quality_tier_processed,
         "computed_at_ms": manifest.backlog.computed_at_ms,
     });
-    Ok(serde_json::json!({
+    let mut report = serde_json::json!({
         "status": status,
         "next_step": next_step,
         "tier": outcome.tier.as_str(),
@@ -131553,7 +134479,17 @@ fn run_models_backfill_batch(
         "index_path": outcome.index_path.display().to_string(),
         "manifest_path": outcome.manifest_path.display().to_string(),
         "backlog": backlog,
-    }))
+    });
+    if let Some(titles) = title_outcome {
+        report["titles"] = serde_json::json!(titles);
+    } else if title_config.enabled {
+        report["titles"] = serde_json::json!({
+            "complete": false,
+            "published": false,
+            "status": "needs_setup",
+        });
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -131799,7 +134735,7 @@ fn run_agents_command(action: AgentsAction, cli: &Cli) -> CliResult<()> {
             agent,
             keep_indexed_data,
         } => run_agents_exclude(&agent, keep_indexed_data, cli),
-        AgentsAction::Include { agent } => run_agents_include(&agent),
+        AgentsAction::Include { agent } => run_agents_include(&agent, cli),
     }
 }
 
@@ -132028,6 +134964,8 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
     apply_exclusion(&mut SourcesConfig::default())?;
     let db_path = cli.db.clone().unwrap_or_else(default_db_path);
     let data_dir = archive_data_dir_for_agents_command(cli);
+    let mut index_journal = crate::sources::sync::SyncIndexJournal::acquire(&data_dir)
+        .map_err(sources_sync_journal_error)?;
     // An already-running indexer/watch keeps its selected connectors. Saving
     // new configuration cannot revoke that writer's in-flight batches. Own
     // both the data-dir and archive leases before saving a purging exclusion,
@@ -132036,6 +134974,11 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
     let mutation_guard = (!keep_indexed_data)
         .then(|| acquire_agent_exclusion_mutation_lock(&data_dir, &db_path))
         .transpose()?;
+    // Exclude then include can restore the same config after canonical rows
+    // were purged. Invalidate before either the config or archive changes.
+    index_journal
+        .invalidate_all_completed()
+        .map_err(sources_sync_journal_error)?;
     let mut config = SourcesConfig::load().map_err(|e| CliError {
         code: 9,
         kind: CliErrorKind::Config.kind_str(),
@@ -132107,9 +135050,12 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
     Ok(())
 }
 
-fn run_agents_include(agent: &str) -> CliResult<()> {
+fn run_agents_include(agent: &str, cli: &Cli) -> CliResult<()> {
     use crate::sources::config::SourcesConfig;
 
+    let data_dir = archive_data_dir_for_agents_command(cli);
+    let mut index_journal = crate::sources::sync::SyncIndexJournal::acquire(&data_dir)
+        .map_err(sources_sync_journal_error)?;
     let mut config = SourcesConfig::load().map_err(|e| CliError {
         code: 9,
         kind: CliErrorKind::Config.kind_str(),
@@ -132128,6 +135074,9 @@ fn run_agents_include(agent: &str) -> CliResult<()> {
             retryable: false,
         })?;
 
+    index_journal
+        .invalidate_all_completed()
+        .map_err(sources_sync_journal_error)?;
     config.save().map_err(|e| CliError {
         code: 11,
         kind: CliErrorKind::Config.kind_str(),
@@ -133144,7 +136093,7 @@ mod subcommand_robot_output_tests {
             // #266: `cass sources reingest` re-ingests an already-synced mirror
             // without re-running rsync. The `--from-mirror` spelling is accepted
             // by clap as a hidden alias-free no-op understanding; the canonical
-            // flags are --source/--full/--json.
+            // flags are --source/--full/--data-dir/--json.
             let cli = Cli::try_parse_from([
                 "cass",
                 "sources",
@@ -133153,6 +136102,8 @@ mod subcommand_robot_output_tests {
                 "--source",
                 "laptop",
                 "--full",
+                "--data-dir",
+                "/tmp/cass-mirrors",
                 "--json",
             ])
             .expect("parse sources reingest");
@@ -133160,6 +136111,7 @@ mod subcommand_robot_output_tests {
                 from_mirror,
                 source,
                 full,
+                data_dir,
                 json,
             })) = cli.command.as_ref()
             else {
@@ -133168,6 +136120,7 @@ mod subcommand_robot_output_tests {
             assert!(*from_mirror);
             assert_eq!(source.as_deref(), Some(["laptop".to_string()].as_slice()));
             assert!(*full);
+            assert_eq!(data_dir.as_deref(), Some(Path::new("/tmp/cass-mirrors")));
             assert!(*json);
         });
     }

@@ -1552,6 +1552,10 @@ fn batch_forget_unions_exact_and_overlapping_selectors_once_across_all_surfaces(
     assert_eq!(applied["conversations_deleted"], 2);
     assert_eq!(applied["messages_matched"], 4);
     assert_eq!(applied["derived_rebuilt"], true);
+    assert_eq!(applied["delete_batches_committed"], 1);
+    assert_eq!(applied["max_delete_batch_conversations"], 2);
+    assert_eq!(applied["fallback_fts"]["status"], "rebuilt");
+    assert_eq!(applied["rebuild_profile"]["name"], "bounded");
     assert_archive_counts(&archive, 1, 2)?;
     for (surface, args) in SURFACES {
         for (path, marker) in sources {
@@ -1712,6 +1716,186 @@ fn an_invalid_later_batch_selector_cannot_partially_forget() -> TestResult {
         archive.forget_selected(&["--source-path", &with_space], false)?["conversations_matched"],
         0
     );
+    Ok(())
+}
+
+#[test]
+fn forget_retires_oversized_fts_and_retries_without_recreating_it() -> TestResult {
+    use coding_agent_search::franken_sync::compat::RowExt;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
+    let (archive, forgotten) = indexed_archive(&[])?;
+    let database = archive.data_dir.join("agent_search.db");
+    let source = forgotten.to_str().ok_or("non-utf8 fixture path")?;
+    // Seed a real populated shadow, then lower the production viability
+    // threshold only in the child. The unpatched forget recreates this shadow
+    // regardless of that threshold, reproducing #565 without a 65 GiB fixture.
+    let storage = FrankenStorage::open(&database)?;
+    storage.rebuild_fts()?;
+    assert_eq!(
+        storage
+            .raw()
+            .query("SELECT COUNT(*) FROM fts_messages_docsize")?[0]
+            .get_typed::<i64>(0)?,
+        4,
+        "negative control: the optional shadow must contain the complete fixture"
+    );
+    storage.close_without_checkpoint()?;
+    let fts_snapshot = || -> TestResult<BTreeMap<String, Vec<String>>> {
+        let storage = FrankenStorage::open_readonly(&database)?;
+        let mut snapshot = BTreeMap::new();
+        for table in [
+            "fts_messages_data",
+            "fts_messages_docsize",
+            "fts_messages_idx",
+            "fts_messages_config",
+        ] {
+            let mut rows: Vec<_> = storage
+                .raw()
+                .query(&format!("SELECT * FROM {table}"))?
+                .into_iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect();
+            rows.sort();
+            snapshot.insert(table.to_string(), rows);
+        }
+        storage.close_without_checkpoint()?;
+        Ok(snapshot)
+    };
+    let before = fts_snapshot()?;
+    for (label, args) in [
+        (
+            "bounded forget preview must not retire FTS",
+            vec!["forget", "--source-path", source, "--json"],
+        ),
+        (
+            "bounded no-match apply must not retire FTS",
+            vec![
+                "forget",
+                "--source-path",
+                "/absent/never-indexed.jsonl",
+                "--apply",
+                "--json",
+            ],
+        ),
+    ] {
+        let mut command = archive.cmd();
+        command.env("CASS_FTS_SHADOW_MAX_MESSAGES", "1");
+        let output = archive.run_step(label, command, &args)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["derived_rebuilt"], false);
+        assert!(report["fallback_fts"].is_null());
+        assert!(report["rebuild_profile"].is_null());
+        assert_eq!(fts_snapshot()?, before, "{label}");
+    }
+
+    let mut failing = archive.cmd();
+    failing
+        .env("CASS_FTS_SHADOW_MAX_MESSAGES", "1")
+        .env("CASS_TEST_FORGET_LEXICAL_REBUILD_FAILURE", "1");
+    let args = ["forget", "--source-path", source, "--apply", "--json"];
+    let output = archive.run_step(
+        "bounded forget interrupted before lexical publication",
+        failing,
+        &args,
+    )?;
+    assert_eq!(output.status.code(), Some(5));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let error: Value =
+        serde_json::from_str(stderr.lines().last().ok_or("missing error envelope")?)?;
+    assert_eq!(error["error"]["kind"], "lexical-rebuild");
+    for phase in [
+        "fallback-fts-preflight",
+        "canonical-delete",
+        "fallback-fts",
+        "analytics",
+        "daily-stats",
+        "token-daily-stats",
+        "lexical-index",
+    ] {
+        assert!(
+            stderr.contains(&format!("forget: {phase}")),
+            "missing phase {phase}: {stderr}"
+        );
+    }
+    let storage = FrankenStorage::open_readonly(&database)?;
+    assert_eq!(storage.total_conversation_count()?, 1);
+    assert!(storage.forget_derived_rebuild_pending()?);
+    assert!(storage.raw().query("SELECT name FROM sqlite_master WHERE name = 'fts_messages' OR name LIKE 'fts_messages_%'")?.is_empty());
+    assert_eq!(
+        storage
+            .raw()
+            .query("SELECT value FROM meta WHERE key = 'fts_shadow_not_viable'")?
+            .len(),
+        1
+    );
+    storage.close_without_checkpoint()?;
+
+    // A zero-match retry must finish the derived repair with the same bound.
+    let mut retry = archive.cmd();
+    retry.env("CASS_FTS_SHADOW_MAX_MESSAGES", "1");
+    let output = archive.run_step(
+        "finish bounded forget after all matches were deleted",
+        retry,
+        &args,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["conversations_deleted"], 0);
+    assert_eq!(report["derived_rebuilt"], true);
+    assert_eq!(report["fallback_fts"]["status"], "retired");
+    assert_eq!(report["fallback_fts"]["corpus_messages"], 2);
+    assert_eq!(report["fallback_fts"]["bound_messages"], 1);
+    assert_eq!(report["rebuild_profile"]["name"], "bounded");
+    let storage = FrankenStorage::open_readonly(&database)?;
+    assert!(!storage.forget_derived_rebuild_pending()?);
+    assert!(
+        storage
+            .raw()
+            .query("SELECT name FROM sqlite_master WHERE name = 'fts_messages'")?
+            .is_empty()
+    );
+    storage.close_without_checkpoint()?;
+    assert_archive_counts(&archive, 1, 2)?;
+    assert!(archive.search_hit_paths(FORGOTTEN_MARKER)?.is_empty());
+    assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
+    assert!(forgotten.is_file(), "source transcripts are retained");
+    Ok(())
+}
+
+#[test]
+fn forget_retry_upgrades_a_legacy_sql_only_repair_marker() -> TestResult {
+    use coding_agent_search::search::privacy;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
+    let (archive, _) = indexed_archive(&[])?;
+    let database = archive.data_dir.join("agent_search.db");
+    let storage = FrankenStorage::open(&database)?;
+    storage.raw().execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('forget_derived_rebuild_pending', '1')",
+    )?;
+    storage.close_without_checkpoint()?;
+    assert!(!privacy::state_path_for_database(&database).exists());
+    let report =
+        archive.forget_selected(&["--source-path", "/absent/legacy-forget.jsonl"], true)?;
+    assert_eq!(report["conversations_deleted"], 0);
+    assert_eq!(report["derived_rebuilt"], true);
+    assert_eq!(report["rebuild_profile"]["name"], "bounded");
+    let storage = FrankenStorage::open_readonly(&database)?;
+    assert!(!storage.forget_derived_rebuild_pending()?);
+    storage.close_without_checkpoint()?;
+    assert!(!privacy::repair_pending(&database)?);
+    assert_archive_counts(&archive, 2, 4)?;
+    assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
     Ok(())
 }
 
@@ -1959,6 +2143,9 @@ fn assert_forget_clears_every_search_surface(
 
 #[test]
 fn a_failed_lexical_purge_is_a_typed_error_and_the_next_index_completes_it() -> TestResult {
+    use coding_agent_search::franken_sync::compat::RowExt;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
     let (archive, forgotten) = indexed_archive(&[])?;
     let forgotten_str = forgotten.to_str().ok_or("non-utf8 fixture path")?;
 
@@ -1995,12 +2182,46 @@ fn a_failed_lexical_purge_is_a_typed_error_and_the_next_index_completes_it() -> 
         return Err("the canonical rows must stay deleted after a failed purge".into());
     }
 
-    // 2l1b0.79: a plain incremental `cass index` finishes the purge. Its
-    // preflight sees fewer canonical conversations than the lexical
-    // checkpoint was certified against and rebuilds from the canonical rows.
-    // Before, it never revisited the deleted rows' documents and status
-    // stayed stale with the forgotten text searchable.
+    // Simulate interruption during a bounded derived reset, as well as the
+    // stale lexical generation. Ordinary incremental indexing defers these
+    // tables, so reader admission must depend on the complete forget repair.
+    let database = archive.data_dir.join("agent_search.db");
+    let storage = FrankenStorage::open(&database)?;
+    assert!(storage.forget_derived_rebuild_pending()?);
+    let mut derived_counts = BTreeMap::new();
+    for table in [
+        "message_metrics",
+        "token_usage",
+        "daily_stats",
+        "token_daily_stats",
+    ] {
+        let count = storage
+            .raw()
+            .query(&format!("SELECT COUNT(*) FROM {table}"))?[0]
+            .get_typed::<i64>(0)?;
+        derived_counts.insert(table, count);
+        storage.raw().execute(&format!("DELETE FROM {table}"))?;
+    }
+    assert!(derived_counts["message_metrics"] > 0);
+    assert!(derived_counts["daily_stats"] > 0);
+    storage.close_without_checkpoint()?;
+
+    // A plain incremental index repairs already committed deletions before
+    // its ordinary startup paths, including the durable reader fence.
     archive.index(&[])?;
+    let repaired = FrankenStorage::open_readonly(&database)?;
+    assert!(!repaired.forget_derived_rebuild_pending()?);
+    for (table, count) in derived_counts {
+        assert_eq!(
+            repaired
+                .raw()
+                .query(&format!("SELECT COUNT(*) FROM {table}"))?[0]
+                .get_typed::<i64>(0)?,
+            count,
+            "index recovery must completely rebuild {table}"
+        );
+    }
+    repaired.close_without_checkpoint()?;
     let after = archive.search_hit_paths(FORGOTTEN_MARKER)?;
     if !after.is_empty() {
         return Err(format!("the next index left the forgotten text searchable: {after:?}").into());
@@ -2022,6 +2243,10 @@ fn a_failed_lexical_purge_is_a_typed_error_and_the_next_index_completes_it() -> 
 
 #[test]
 fn a_failed_lexical_purge_is_repaired_by_retrying_the_same_forget() -> TestResult {
+    use coding_agent_search::search::privacy::PrivacyError;
+    use coding_agent_search::search::query::{
+        FieldMask, SearchClient, SearchClientOptions, SearchFilters,
+    };
     use coding_agent_search::storage::sqlite::FrankenStorage;
 
     let (archive, forgotten) = indexed_archive(&[])?;
@@ -2054,6 +2279,58 @@ fn a_failed_lexical_purge_is_repaired_by_retrying_the_same_forget() -> TestResul
     );
     assert!(!archive.search_hit_paths(SIBLING_MARKER)?.is_empty());
     assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
+
+    let index_path = coding_agent_search::search::tantivy::index_dir(&archive.data_dir)?;
+    let database = archive.data_dir.join("agent_search.db");
+    let mut readers = Vec::new();
+    for reload in [false, true] {
+        for with_database in [false, true] {
+            let client = SearchClient::open_with_options(
+                &index_path,
+                with_database.then_some(database.as_path()),
+                SearchClientOptions {
+                    enable_reload: reload,
+                    enable_warm: false,
+                    strict_read_only: true,
+                },
+            )?
+            .ok_or("negative control: no lexical reader")?;
+            for _ in 0..2 {
+                let hits = client.search(
+                    FORGOTTEN_MARKER,
+                    SearchFilters::default(),
+                    1,
+                    0,
+                    FieldMask::FULL,
+                )?;
+                assert_eq!(hits.len(), 1);
+                assert!(hits[0].content.contains(FORGOTTEN_MARKER));
+            }
+            assert!(
+                client.cache_stats().cache_hits > 0,
+                "cache control must run"
+            );
+            let kept = client
+                .search(
+                    KEPT_MARKER,
+                    SearchFilters::default(),
+                    10,
+                    0,
+                    FieldMask::FULL,
+                )?
+                .into_iter()
+                .map(|hit| {
+                    (
+                        hit.source_path,
+                        hit.conversation_id,
+                        hit.line_number,
+                        hit.content,
+                    )
+                })
+                .collect::<Vec<_>>();
+            readers.push((reload, with_database, client, kept));
+        }
+    }
 
     // A fresh process must retry the derived rebuild even after the first
     // attempt deleted every canonical match. Keeping the failpoint enabled
@@ -2095,6 +2372,39 @@ fn a_failed_lexical_purge_is_repaired_by_retrying_the_same_forget() -> TestResul
             storage.forget_derived_rebuild_pending()?,
             "a failed batch must remain repairable"
         );
+        for (reload, with_database, client, _) in &readers {
+            let outcomes = [
+                client.search(
+                    FORGOTTEN_MARKER,
+                    SearchFilters::default(),
+                    1,
+                    0,
+                    FieldMask::FULL,
+                ),
+                client.search("", SearchFilters::default(), 0, 0, FieldMask::FULL),
+                client
+                    .search_with_fallback(
+                        "absentprivacycanary",
+                        SearchFilters::default(),
+                        0,
+                        0,
+                        3,
+                        FieldMask::FULL,
+                    )
+                    .map(|result| result.hits),
+                client.browse_by_date(SearchFilters::default(), 0, 0, true, FieldMask::FULL),
+            ];
+            for outcome in outcomes {
+                let error = outcome.expect_err("pending forget must fence every lexical read");
+                assert!(
+                    matches!(
+                        error.downcast_ref::<PrivacyError>(),
+                        Some(PrivacyError::RepairPending { .. })
+                    ),
+                    "reload={reload} with_database={with_database}: {error:#}"
+                );
+            }
+        }
     }
 
     let repaired = archive.forget_selected(&selectors, true)?;
@@ -2117,12 +2427,381 @@ fn a_failed_lexical_purge_is_repaired_by_retrying_the_same_forget() -> TestResul
     assert!(archive.search_hit_paths(SIBLING_MARKER)?.is_empty());
     assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
 
+    for (reload, with_database, client, kept_before) in &readers {
+        let outcome = client.search(
+            FORGOTTEN_MARKER,
+            SearchFilters::default(),
+            1,
+            0,
+            FieldMask::FULL,
+        );
+        if *reload {
+            assert!(
+                outcome?.is_empty(),
+                "reopening must retire cached forgotten text"
+            );
+            let kept = client
+                .search(
+                    KEPT_MARKER,
+                    SearchFilters::default(),
+                    10,
+                    0,
+                    FieldMask::FULL,
+                )?
+                .into_iter()
+                .map(|hit| {
+                    (
+                        hit.source_path,
+                        hit.conversation_id,
+                        hit.line_number,
+                        hit.content,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                kept, *kept_before,
+                "retained message identity must survive repair"
+            );
+        } else {
+            let error = outcome.expect_err("repair must not renew a pinned reader's old epoch");
+            assert!(
+                matches!(
+                    error.downcast_ref::<PrivacyError>(),
+                    Some(PrivacyError::SnapshotInvalidated { .. })
+                ),
+                "with_database={with_database}: {error:#}"
+            );
+        }
+    }
+
     archive.index(&["--full"])?;
     assert!(archive.search_hit_paths(FORGOTTEN_MARKER)?.is_empty());
     assert!(archive.search_hit_paths(SIBLING_MARKER)?.is_empty());
     assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
     assert_eq!(fs::read(&forgotten)?, original);
     assert_eq!(fs::read(&second)?, second_original);
+    Ok(())
+}
+
+#[test]
+fn gh565_forget_retries_with_retired_fallback_and_publishes_lexical_index() -> TestResult {
+    use coding_agent_search::franken_sync::compat::RowExt;
+    use coding_agent_search::search::privacy;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
+    // Leave a real native WAL generation with SHM from its predecessor. Only
+    // the derived SHM is replaced after its owner closes; the database inode,
+    // current WAL and engine certificate companions remain in place. This
+    // deliberately stale-index fixture does not claim to reproduce a kill.
+    #[cfg(unix)]
+    fn stale_wal_index(database: &Path) -> TestResult {
+        use coding_agent_search::franken_sync::Connection;
+
+        let sidecar = |suffix: &str| {
+            let mut name = database.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let writer = Connection::open_existing_schema_only(
+            database.to_str().ok_or("non-utf8 database path")?,
+        )?;
+        writer.execute("PRAGMA journal_mode=WAL")?;
+        writer.execute("PRAGMA wal_autocheckpoint=0")?;
+        writer.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('gh565_wal_fixture','old')",
+        )?;
+        let old = fs::read(sidecar("-shm"))?;
+        let checkpoint = writer.query("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert_eq!(checkpoint[0].get_typed::<i64>(0)?, 0);
+        writer.execute("UPDATE meta SET value='new' WHERE key='gh565_wal_fixture'")?;
+        let current = fs::read(sidecar("-shm"))?;
+        assert!(old.len() >= 40 && current.len() >= 40);
+        assert_ne!(
+            &old[32..40],
+            &current[32..40],
+            "fixture needs two WAL generations"
+        );
+        writer.close_without_checkpoint()?;
+        assert!(fs::metadata(sidecar("-wal"))?.len() > 32);
+        fs::write(sidecar("-shm"), old)?;
+        Ok(())
+    }
+
+    let home = TempDir::new()?;
+    let data_dir = home.path().join("cass-data");
+    fs::create_dir_all(&data_dir)?;
+    let codex_home = home.path().join(".codex");
+    let forgotten = write_codex_rollout(&codex_home, FORGOTTEN_SESSION, FORGOTTEN_MARKER)?;
+    write_codex_rollout(&codex_home, "keep-b", KEPT_MARKER)?;
+    let archive = Archive { home, data_dir };
+    let mut seed = archive.cmd();
+    seed.env_remove("CASS_DEFER_ANALYTICS_UPDATES")
+        .env("CASS_INLINE_ANALYTICS_UPDATES", "1");
+    let seeded = archive.run_step(
+        "seed forget recovery archive with complete token ledger",
+        seed,
+        &["index", "--full", "--json", "--no-progress-events"],
+    )?;
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let forgotten_str = forgotten.to_str().ok_or("non-utf8 fixture path")?;
+    let original_source = fs::read(&forgotten)?;
+    let path = archive.data_dir.join("agent_search.db");
+    assert!(!archive.search_hit_paths(FORGOTTEN_MARKER)?.is_empty());
+    assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
+
+    let storage = FrankenStorage::open(&path)?;
+    storage.rebuild_fts()?;
+    assert_eq!(
+        storage
+            .raw()
+            .query("SELECT COUNT(*) FROM fts_messages_docsize")?[0]
+            .get_typed::<i64>(0)?,
+        4,
+        "negative control: retirement must start with a populated FTS shadow"
+    );
+    let kept_id = storage
+        .raw()
+        .query("SELECT id FROM conversations WHERE external_id = 'keep-b'")?[0]
+        .get_typed::<i64>(0)?;
+    let retained_rows = |storage: &FrankenStorage| -> TestResult<BTreeMap<String, Vec<String>>> {
+        let mut snapshot = BTreeMap::new();
+        for (table, key) in [
+            ("conversations", "id"),
+            ("messages", "conversation_id"),
+            ("token_usage", "conversation_id"),
+        ] {
+            let mut rows: Vec<_> = storage
+                .raw()
+                .query(&format!("SELECT * FROM {table} WHERE {key} = {kept_id}"))?
+                .into_iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect();
+            rows.sort();
+            snapshot.insert(table.to_string(), rows);
+        }
+        Ok(snapshot)
+    };
+    let kept_before = retained_rows(&storage)?;
+    assert_eq!(kept_before["conversations"].len(), 1);
+    assert_eq!(kept_before["messages"].len(), 2);
+    assert_eq!(kept_before["token_usage"].len(), 2);
+    storage.close_without_checkpoint()?;
+
+    let bundle = || -> TestResult<BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>> {
+        let mut snapshot = BTreeMap::new();
+        for suffix in ["", "-wal", "-shm"] {
+            let file = archive.data_dir.join(format!("agent_search.db{suffix}"));
+            match fs::read(&file) {
+                Ok(bytes) => {
+                    let modified = fs::metadata(&file)?.modified()?;
+                    snapshot.insert(file, (bytes, modified));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(snapshot)
+    };
+    #[cfg(unix)]
+    let install_stale_index = |label: &str| -> TestResult {
+        use coding_agent_search::franken_sync::{
+            FrankenError,
+            compat::{OpenFlags, open_with_flags},
+        };
+
+        stale_wal_index(&path)?;
+        let before = bundle()?;
+        let error = open_with_flags(
+            path.to_str().ok_or("non-utf8 database path")?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect_err("negative control: strict admission must refuse this real stale SHM");
+        assert!(
+            matches!(&error, FrankenError::BusyRecovery),
+            "{label}: {error:?}"
+        );
+        assert_eq!(
+            bundle()?,
+            before,
+            "strict refusal must leave the bundle untouched"
+        );
+        Ok(())
+    };
+
+    let args = [
+        "forget",
+        "--source-path",
+        forgotten_str,
+        "--apply",
+        "--json",
+    ];
+    let mut pending_state: Option<BTreeMap<String, Vec<String>>> = None;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            #[cfg(unix)]
+            install_stale_index("gh565-failed-retry")?;
+        }
+        // Do not open an ordinary readonly storage handle between the stale
+        // SHM control and this command: it would heal the condition we test.
+        let mut failing = archive.cmd();
+        failing
+            .env("CASS_FTS_SHADOW_MAX_MESSAGES", "1")
+            .env("CASS_TEST_FORGET_LEXICAL_REBUILD_FAILURE", "1");
+        let failed = archive.run_step(
+            &format!("forget with lexical failure, attempt {attempt}"),
+            failing,
+            &args,
+        )?;
+        assert_eq!(failed.status.code(), Some(5));
+        assert!(failed.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        let envelope: Value = serde_json::from_str(
+            stderr
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .ok_or("missing forget failure envelope")?,
+        )?;
+        assert_eq!(
+            envelope["error"]["kind"],
+            "lexical-rebuild",
+            "same-selector retry must pass WAL admission and attempt pending repair: {stderr}"
+        );
+
+        let storage = FrankenStorage::open_readonly(&path)?;
+        assert_eq!(storage.total_conversation_count()?, 1);
+        assert_eq!(storage.total_message_count()?, 2);
+        assert_eq!(retained_rows(&storage)?, kept_before);
+        assert!(storage.forget_derived_rebuild_pending()?);
+        assert_eq!(
+            storage
+                .raw()
+                .query(
+                    "SELECT value FROM meta WHERE key = 'forget_derived_rebuild_pending'"
+                )?
+                .len(),
+            1,
+            "SQL repair marker must survive each failed publication"
+        );
+        assert!(
+            storage
+                .raw()
+                .query(
+                    "SELECT name FROM sqlite_master WHERE name = 'fts_messages' OR name LIKE 'fts_messages_%'"
+                )?
+                .is_empty(),
+            "failed repair must not recreate the retired fallback"
+        );
+        storage.close_without_checkpoint()?;
+        assert!(privacy::repair_pending(&path)?);
+        let state = forget_state(&archive)?;
+        assert_eq!(state["forgotten_sources"].len(), 1);
+        assert!(state["forgotten_conversations"].is_empty());
+        if let Some(before) = &pending_state {
+            for table in ["forgotten_sources", "forgotten_conversations"] {
+                assert_eq!(state[table], before[table], "retry changed {table}");
+            }
+        } else {
+            // Preview on a healthy pending archive must never perform repair.
+            // The stale fixture's strict engine refusal is checked separately,
+            // without spending the CLI's 30-second admission retry budget.
+            let before_bundle = bundle()?;
+            let before_assets = derived_assets(&archive.data_dir)?;
+            let fence = privacy::state_path_for_database(&path);
+            let before_fence = fs::read(&fence)?;
+            let preview = archive.forget_selected(&["--source-path", forgotten_str], false)?;
+            assert_eq!(preview["conversations_matched"], 0);
+            assert_eq!(preview["conversations_deleted"], 0);
+            assert_eq!(preview["derived_rebuilt"], false);
+            assert_eq!(bundle()?, before_bundle);
+            assert_eq!(derived_assets(&archive.data_dir)?, before_assets);
+            assert_eq!(fs::read(&fence)?, before_fence);
+            assert_eq!(forget_state(&archive)?, state);
+            pending_state = Some(state);
+        }
+
+        let blocked = archive.run_step(
+            "pending stale-index recovery fences lexical search",
+            archive.cmd(),
+            &["search", FORGOTTEN_MARKER, "--mode", "lexical", "--robot"],
+        )?;
+        assert_eq!(blocked.status.code(), Some(9));
+        assert!(
+            blocked.stdout.is_empty(),
+            "pending reader must emit no content"
+        );
+        let stderr = String::from_utf8_lossy(&blocked.stderr);
+        let error: Value = serde_json::from_str(
+            stderr
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .ok_or("missing pending-reader error envelope")?,
+        )?;
+        assert_eq!(error["error"]["kind"], "forget-repair-pending");
+    }
+
+    #[cfg(unix)]
+    install_stale_index("gh565-successful-retry")?;
+    let mut retry = archive.cmd();
+    retry.env("CASS_FTS_SHADOW_MAX_MESSAGES", "1");
+    let repaired = archive.run_step("retry forget with retired fallback", retry, &args)?;
+    assert!(
+        repaired.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repaired.stderr)
+    );
+    let report: Value = serde_json::from_slice(&repaired.stdout)?;
+    assert_eq!(report["conversations_matched"], 0);
+    assert_eq!(report["conversations_deleted"], 0);
+    assert_eq!(report["derived_rebuilt"], true);
+    assert_eq!(report["fallback_fts"]["status"], "retired");
+    assert_eq!(report["fallback_fts"]["corpus_messages"], 2);
+    assert_eq!(report["fallback_fts"]["bound_messages"], 1);
+    assert_eq!(report["rebuild_profile"]["name"], "bounded");
+    let storage = FrankenStorage::open_readonly(&path)?;
+    assert_eq!(retained_rows(&storage)?, kept_before);
+    assert!(!storage.forget_derived_rebuild_pending()?);
+    assert!(
+        storage
+            .raw()
+            .query("SELECT value FROM meta WHERE key = 'forget_derived_rebuild_pending'")?
+            .is_empty()
+    );
+    assert!(
+        storage
+            .raw()
+            .query("SELECT name FROM sqlite_master WHERE name = 'fts_messages' OR name LIKE 'fts_messages_%'")?
+            .is_empty(),
+        "a retry must not recreate the retired fallback"
+    );
+    storage.close_without_checkpoint()?;
+    assert!(!privacy::repair_pending(&path)?);
+    assert_archive_counts(&archive, 1, 2)?;
+    let repaired_state = forget_state(&archive)?;
+    let pending_state = pending_state.ok_or("missing interrupted-forget snapshot")?;
+    for table in ["forgotten_sources", "forgotten_conversations"] {
+        assert_eq!(repaired_state[table], pending_state[table]);
+    }
+    assert!(archive.search_hit_paths(FORGOTTEN_MARKER)?.is_empty());
+    assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
+    assert_eq!(fs::read(&forgotten)?, original_source);
+
+    // The original transcript remains on disk: a real full rescan must honor
+    // the same durable tombstone, including after stale WAL-index recovery.
+    archive.index(&["--full"])?;
+    assert_archive_counts(&archive, 1, 2)?;
+    assert!(archive.search_hit_paths(FORGOTTEN_MARKER)?.is_empty());
+    assert!(!archive.search_hit_paths(KEPT_MARKER)?.is_empty());
+    let rescanned = forget_state(&archive)?;
+    for table in ["forgotten_sources", "forgotten_conversations"] {
+        assert_eq!(rescanned[table], pending_state[table]);
+    }
+    assert_eq!(fs::read(&forgotten)?, original_source);
     Ok(())
 }
 

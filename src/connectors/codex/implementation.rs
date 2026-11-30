@@ -1,18 +1,23 @@
 mod exclusions;
+#[path = "implementation/message_order.rs"]
+mod message_order;
 mod source_budget;
+
+pub(crate) use message_order::physical_line_ends_in_user_event;
 
 #[cfg(test)]
 pub(crate) use source_budget::over_budget_scan_error;
 pub(crate) use source_budget::{
-    SourceFailureReason, for_each_source_failure, over_budget_sources, source_read_budget,
+    SourceAdmissionFailures, SourceFailureReason, can_attempt_active_jsonl_source,
+    for_each_source_failure, guarded_active_jsonl_source, over_budget_sources, source_read_budget,
 };
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 use anyhow::{Context, Result};
 use franken_agent_detection::connectors::codex as codex_rollouts;
+use franken_agent_detection::connectors::jsonl::recover_jsonl_suffix;
 use serde_json::Value;
 use tracing::warn;
 
@@ -131,20 +136,16 @@ fn augment_modern_codex_messages(
         return Ok(());
     }
 
-    let file = File::open(&conversation.source_path).with_context(|| {
-        format!(
-            "open Codex enrichment source {}",
-            conversation.source_path.display()
-        )
-    })?;
-    let before = file.metadata().context("inspect Codex enrichment source")?;
-    if !before.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Codex enrichment source is not a regular file",
-        )
-        .into());
-    }
+    // The spanning snapshot check cannot protect this later pathname open.
+    // Reuse its nonblocking descriptor check so a FIFO substituted between
+    // parsing and enrichment cannot wait indefinitely for a writer.
+    let (file, before) = source_budget::open_regular_source(&conversation.source_path)
+        .with_context(|| {
+            format!(
+                "open Codex enrichment source {}",
+                conversation.source_path.display()
+            )
+        })?;
     if compressed {
         // GH #513: FAD decoded this text under its rollout budget, which the
         // source policy sets, so the same budget holds here. The decoder ends
@@ -215,27 +216,50 @@ fn augment_modern_codex_reader(
     progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     reader: &mut impl BufRead,
 ) -> Result<u64> {
-    let mut message_indices_by_signature: HashMap<ModernCodexMessageSignature, usize> =
-        conversation
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| (modern_codex_message_signature(message), index))
-            .collect();
-    let mut message_indices_by_call_id: HashMap<String, usize> = conversation
-        .messages
-        .iter()
-        .enumerate()
-        .flat_map(|(index, message)| {
-            modern_codex_message_call_ids(message).map(move |call_id| (call_id, index))
-        })
-        .collect();
-    let mut message_indices_by_raw_entry: HashMap<[u8; 32], usize> = conversation
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| (modern_codex_raw_signature(&message.extra), index))
-        .collect();
+    // The primary parser keeps exact output text but compacts raw extras on
+    // large rollouts. Match source occurrences against this initial inventory;
+    // newly enriched rows must never replenish it.
+    let mut source_order =
+        if super::stable_prefix::guarded_parser_view(&conversation.source_path) {
+            Some(message_order::SourceOrder::new(&conversation.messages)?)
+        } else {
+            None
+        };
+    let mut record_ordinal = 0_usize;
+    let mut signature_writer = BufWriter::new(blake3::Hasher::new());
+    let mut message_indices_by_signature = HashMap::new();
+    let mut message_indices_by_call_id = HashMap::new();
+    let mut message_indices_by_raw_entry = HashMap::new();
+    let mut remaining_idless_web_searches = HashMap::new();
+    let mut remaining_tool_outputs_by_raw_entry: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut remaining_compacted_tool_outputs: HashMap<ModernCodexMessageSignature, usize> =
+        HashMap::new();
+    for (index, message) in conversation.messages.iter().enumerate() {
+        let signature = modern_codex_message_signature(message);
+        let raw_signature = modern_codex_raw_signature(&mut signature_writer, &message.extra)?;
+        if native_web_search(message)
+            && message.invocations.first().is_some_and(|call| call.call_id.is_none())
+        {
+            *remaining_idless_web_searches
+                .entry(raw_signature)
+                .or_default() += 1;
+        }
+        if message.role == "tool" && message.author.is_none() && message.invocations.is_empty() {
+            if primary_codex_tool_output(&message.extra).is_some() {
+                *remaining_tool_outputs_by_raw_entry
+                    .entry(raw_signature)
+                    .or_default() += 1;
+            } else if is_compacted_codex_message_extra(&message.extra) {
+                *remaining_compacted_tool_outputs
+                    .entry(signature.clone())
+                    .or_default() += 1;
+            }
+        }
+        message_indices_by_signature.insert(signature, index);
+        message_indices_by_call_id
+            .extend(modern_codex_message_call_ids(message).map(|call_id| (call_id, index)));
+        message_indices_by_raw_entry.insert(raw_signature, index);
+    }
     let mut added = false;
     let mut line = String::new();
     let mut bytes_read = 0_u64;
@@ -253,100 +277,223 @@ fn augment_modern_codex_reader(
         bytes_read += count as u64;
         line_no += 1;
         let terminated = line.ends_with('\n');
-        let line = if line_no == 1 {
+        let text = if line_no == 1 || source_order.is_some() {
             line.trim_start_matches('\u{feff}').trim()
         } else {
             line.trim()
         };
-        if line.is_empty() {
+        if text.is_empty() {
             continue;
         }
-        let raw = match serde_json::from_str::<Value>(line) {
-            Ok(value) => value,
-            Err(parse_err) if !terminated && parse_err.is_eof() => {
-                // GH #560: a dead writer can leave a cut final record forever.
-                // Recover its complete history only after the same activity
-                // checks used by indexing. Actual reader errors, truncation,
-                // and observable rewrites still fail the enclosing snapshot.
-                if crate::indexer::source_can_recover_incomplete_tail(&conversation.source_path) {
+        let (parsed, recovered) = match serde_json::from_str::<Value>(text) {
+            Ok(value) => (Some(value), Vec::new()),
+            Err(parse_err) => {
+                // GH #553: FAD recovers complete suffix records before its
+                // unfinished-tail policy. Enrichment must use that same
+                // bounded parser or event-only text and custom-tool input
+                // disappear after a torn prefix. Preserve physical whitespace
+                // and BOM bytes in its limits; strip only the line terminator.
+                let physical_line = line.strip_suffix('\n').map_or(line.as_str(), |line| {
+                    line.strip_suffix('\r').unwrap_or(line)
+                });
+                let recovery = recover_jsonl_suffix(physical_line);
+                if !recovery.records.is_empty() {
                     warn!(
                         source_path = %conversation.source_path.display(),
                         line_no,
-                        reason = "inactive_incomplete_tail",
-                        "codex rollout has an inactive incomplete final record; skipping that record",
+                        recovered_records = recovery.records.len(),
+                        discarded_bytes = recovery.discarded_bytes,
+                        "codex enrichment recovered complete records after a malformed prefix",
+                    );
+                    (None, recovery.records)
+                } else {
+                    if !terminated && parse_err.is_eof() {
+                        // GH #560: a dead writer can leave a cut final record forever.
+                        // Recover its complete history only after the same activity
+                        // checks used by indexing. Actual reader errors, truncation,
+                        // and observable rewrites still fail the enclosing snapshot.
+                        if crate::indexer::source_can_recover_incomplete_tail(
+                            &conversation.source_path,
+                        ) {
+                            warn!(
+                                source_path = %conversation.source_path.display(),
+                                line_no,
+                                reason = "inactive_incomplete_tail",
+                                "codex rollout has an inactive incomplete final record; skipping that record",
+                            );
+                            continue;
+                        }
+                        // A recent, held-open, or locked source remains retryable.
+                        // Compressed frame/reader failures are never recovered here.
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "incomplete Codex enrichment record at line {line_no}; retry this source"
+                            ),
+                        )
+                        .into());
+                    }
+                    // Per gauntlet finding CONF-cass-003: surface malformed JSONL lines
+                    // to tracing so operators can correlate `cass diag` reports against
+                    // unreadable Codex rollout entries. The line is still dropped to
+                    // preserve resilience; the warning is purely diagnostic.
+                    warn!(
+                        source_path = %conversation.source_path.display(),
+                        line_no = line_no,
+                        error = %parse_err,
+                        recovery_limited = recovery.limited,
+                        "codex rollout JSONL line failed to parse; skipping",
                     );
                     continue;
                 }
-                // A recent, held-open, or locked source remains retryable.
-                // Compressed frame/reader failures are never recovered here.
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "incomplete Codex enrichment record at line {line_no}; retry this source"
-                    ),
-                )
-                .into());
             }
-            Err(parse_err) => {
-                // Per gauntlet finding CONF-cass-003: surface malformed JSONL lines
-                // to tracing so operators can correlate `cass diag` reports against
-                // unreadable Codex rollout entries. The line is still dropped to
-                // preserve resilience; the warning is purely diagnostic.
-                warn!(
-                    source_path = %conversation.source_path.display(),
-                    line_no = line_no,
-                    error = %parse_err,
-                    "codex rollout JSONL line failed to parse; skipping",
-                );
+        };
+        for raw in parsed.into_iter().chain(recovered) {
+            let ordinal = record_ordinal;
+            record_ordinal += 1;
+            let observation = if let Some(order) = source_order.as_mut() {
+                order.observe(&raw, ordinal, line_no)?
+            } else {
+                message_order::Observation::default()
+            };
+            let output = primary_codex_tool_output(&raw);
+            let primary_signature = if output.is_some() {
+                Some(modern_codex_raw_signature(&mut signature_writer, &raw)?)
+            } else {
+                None
+            };
+            let unmatched_primary_output = if let Some((output, raw_signature)) =
+                output.zip(primary_signature)
+            {
+                // Each initial row covers only one source occurrence, even
+                // when several results have identical text, time, or raw JSON.
+                if consume_initial_occurrence(
+                    remaining_tool_outputs_by_raw_entry.get_mut(&raw_signature),
+                ) {
+                    continue;
+                }
+                let signature = ModernCodexMessageSignature {
+                    role: "tool".to_string(),
+                    author: None,
+                    created_at: raw.get("timestamp").and_then(parse_timestamp),
+                    content_hash: *blake3::hash(output.as_bytes()).as_bytes(),
+                };
+                if consume_initial_occurrence(
+                    remaining_compacted_tool_outputs.get_mut(&signature),
+                ) {
+                    continue;
+                }
+                true
+            } else {
+                false
+            };
+            let Some(message) = modern_codex_message(&raw) else {
+                continue;
+            };
+            // Ignored entries need no digest. Web activity retains only its
+            // projected action; opaque results and encrypted fields never need
+            // to be serialized into a signature buffer.
+            let raw_signature = match primary_signature {
+                Some(signature) => signature,
+                None => modern_codex_raw_signature(&mut signature_writer, &message.extra)?,
+            };
+            let web = native_web_search(&message);
+            let idless_web =
+                web && message.invocations.first().is_some_and(|call| call.call_id.is_none());
+            if idless_web
+                && consume_initial_occurrence(
+                    remaining_idless_web_searches.get_mut(&raw_signature),
+                )
+            {
                 continue;
             }
-        };
-        let raw_signature = modern_codex_raw_signature(&raw);
-        let Some(message) = modern_codex_message(&raw) else {
-            continue;
-        };
-        let message_signature = modern_codex_message_signature(&message);
-        let existing_index = message_indices_by_raw_entry
-            .get(&raw_signature)
-            .copied()
-            .or_else(|| {
+            let message_signature = modern_codex_message_signature(&message);
+            let existing_index = if unmatched_primary_output || idless_web {
+                // Exhausting the initial inventory means this is another
+                // occurrence. Learned raw/text aliases must not swallow it.
+                None
+            } else if web {
+                // Similar query text cannot establish that two actions were
+                // the same request, even at the same timestamp.
                 modern_codex_message_call_ids(&message)
-                    .find_map(|call_id| message_indices_by_call_id.get(&call_id).copied())
-            })
-            .or_else(|| {
-                message_indices_by_signature
-                    .get(&message_signature)
+                    .find_map(|id| message_indices_by_call_id.get(&id).copied())
+                    .filter(|index| native_web_search(&conversation.messages[*index]))
+            } else if let Some(index) = observation.index {
+                Some(index)
+            } else if observation.primary {
+                // A discarded or unmatched native occurrence must not borrow
+                // a learned raw, call-ID, or text alias from a different row.
+                None
+            } else if source_order.is_some() && message_order::is_enrichment_event(&raw) {
+                source_order.as_mut().and_then(|order| order.match_event(&message))
+            } else {
+                message_indices_by_raw_entry
+                    .get(&raw_signature)
                     .copied()
-                    .filter(|index| {
-                        compatible_tool_call_identity(&conversation.messages[*index], &message)
+                    .or_else(|| {
+                        modern_codex_message_call_ids(&message)
+                            .find_map(|call_id| message_indices_by_call_id.get(&call_id).copied())
                     })
-            });
+                    .or_else(|| {
+                        message_indices_by_signature
+                            .get(&message_signature)
+                            .copied()
+                            .filter(|index| {
+                                compatible_tool_call_identity(
+                                    &conversation.messages[*index],
+                                    &message,
+                                )
+                            })
+                    })
+            };
 
-        if let Some(existing_index) = existing_index {
-            let existing = &mut conversation.messages[existing_index];
-            if merge_modern_codex_tool_call(existing, &message) {
-                message_indices_by_signature
-                    .insert(modern_codex_message_signature(existing), existing_index);
-                message_indices_by_call_id.extend(
-                    modern_codex_message_call_ids(existing)
-                        .map(|call_id| (call_id, existing_index)),
-                );
+            if let Some(existing_index) = existing_index {
+                if let Some(order) = source_order.as_mut() {
+                    order.note(existing_index, ordinal);
+                }
+                let existing = &mut conversation.messages[existing_index];
+                if merge_modern_codex_tool_call(existing, &message) {
+                    message_indices_by_signature
+                        .insert(modern_codex_message_signature(existing), existing_index);
+                    message_indices_by_call_id.extend(
+                        modern_codex_message_call_ids(existing)
+                            .map(|call_id| (call_id, existing_index)),
+                    );
+                }
+                message_indices_by_raw_entry.insert(raw_signature, existing_index);
+                continue;
             }
-            message_indices_by_raw_entry.insert(raw_signature, existing_index);
-            continue;
-        }
 
-        let message_index = conversation.messages.len();
-        conversation.messages.push(message);
-        let stored = &conversation.messages[message_index];
-        message_indices_by_signature.insert(message_signature, message_index);
-        message_indices_by_call_id
-            .extend(modern_codex_message_call_ids(stored).map(|call_id| (call_id, message_index)));
-        message_indices_by_raw_entry.insert(raw_signature, message_index);
-        added = true;
+            let message_index = conversation.messages.len();
+            if let Some(order) = source_order.as_mut() {
+                order.push(ordinal);
+            }
+            conversation.messages.push(message);
+            let stored = &conversation.messages[message_index];
+            message_indices_by_signature.insert(message_signature, message_index);
+            message_indices_by_call_id.extend(
+                modern_codex_message_call_ids(stored).map(|call_id| (call_id, message_index)),
+            );
+            message_indices_by_raw_entry.insert(raw_signature, message_index);
+            added = true;
+        }
     }
 
-    if added {
+    if let Some(order) = source_order {
+        order.finish(&mut conversation.messages)?;
+        // Physical order is append-stable even when timestamps are equal or
+        // backdated. Retain chronological bounds, including primary metadata.
+        for timestamp in conversation
+            .messages
+            .iter()
+            .filter_map(|message| message.created_at)
+        {
+            conversation.started_at =
+                Some(conversation.started_at.map_or(timestamp, |old| old.min(timestamp)));
+            conversation.ended_at =
+                Some(conversation.ended_at.map_or(timestamp, |old| old.max(timestamp)));
+        }
+    } else if added {
         conversation.messages.sort_by(|left, right| {
             left.created_at
                 .cmp(&right.created_at)
@@ -451,6 +598,7 @@ fn response_item_message(
                 }],
             ))
         }
+        Some("web_search_call") => web_search_message(payload, created_at, "web_search_call"),
         Some("function_call_output") => {
             let output = payload.get("output").and_then(Value::as_str)?;
             let call_id = payload.get("call_id").and_then(Value::as_str);
@@ -473,6 +621,7 @@ fn event_message(
     raw: &Value,
 ) -> Option<NormalizedMessage> {
     match payload.get("type").and_then(Value::as_str) {
+        Some("web_search_end") => web_search_message(payload, created_at, "web_search_end"),
         Some("agent_message") => {
             let content = payload
                 .get("message")
@@ -502,6 +651,93 @@ fn event_message(
         }
         _ => None,
     }
+}
+
+fn web_search_message(
+    payload: &Value,
+    created_at: Option<i64>,
+    record_type: &str,
+) -> Option<NormalizedMessage> {
+    let action = payload.get("action");
+    let event = record_type == "web_search_end";
+    let kind = match action {
+        Some(action) => action.get("type")?.as_str()?,
+        None if event => "search",
+        None => return None,
+    };
+    let keys: &[&str] = match kind {
+        "search" => &["query"],
+        "open_page" => &["url"],
+        "find_in_page" => &["url", "pattern"],
+        _ => return None,
+    };
+    let mut arguments = serde_json::Map::new();
+    for &key in keys {
+        let fallback = if event && key == "query" {
+            payload.get("query").and_then(Value::as_str)
+        } else {
+            None
+        };
+        let value = action
+            .and_then(|action| action.get(key))
+            .and_then(Value::as_str)
+            .or(fallback);
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            arguments.insert(key.to_string(), Value::from(value));
+        }
+    }
+    if kind == "search"
+        && let Some(queries) = action
+            .and_then(|action| action.get("queries"))
+            .and_then(Value::as_array)
+    {
+        let queries: Vec<_> = queries
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|query| !query.trim().is_empty())
+            .map(Value::from)
+            .collect();
+        if !queries.is_empty() {
+            arguments.insert("queries".to_string(), Value::Array(queries));
+        }
+    }
+    if arguments.is_empty() {
+        return None;
+    }
+    arguments.insert("type".to_string(), Value::from(kind));
+    let arguments = Value::Object(arguments);
+    let id_key = if event { "call_id" } else { "id" };
+    let call_id = payload
+        .get(id_key)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    // Copy only fields from the public action. Web-search response items may
+    // also carry encrypted_content and completion events may carry raw results.
+    let extra = serde_json::json!({
+        "type": record_type, "role": "assistant", "timestamp": created_at,
+        "call_id": call_id, "action": &arguments
+    });
+    Some(normalized_message(
+        "assistant".to_string(),
+        None,
+        created_at,
+        tool_call_content("web_search", Some(&arguments)),
+        extra,
+        vec![franken_agent_detection::NormalizedInvocation {
+            kind: "tool".to_string(),
+            name: "web_search".to_string(),
+            raw_name: None,
+            call_id: call_id.map(str::to_string),
+            arguments: Some(arguments),
+        }],
+    ))
+}
+
+fn native_web_search(message: &NormalizedMessage) -> bool {
+    matches!(
+        message.extra.get("type").and_then(Value::as_str),
+        Some("web_search_call" | "web_search_end")
+    )
 }
 
 fn normalized_message(
@@ -674,12 +910,51 @@ fn modern_codex_message_signature(message: &NormalizedMessage) -> ModernCodexMes
     }
 }
 
-fn modern_codex_raw_signature(raw: &Value) -> [u8; 32] {
-    let mut bytes = Vec::new();
-    if serde_json::to_writer(&mut bytes, raw).is_err() {
-        bytes.extend_from_slice(raw.to_string().as_bytes());
+/// This response form is emitted by both parsers with different display text.
+/// Match the primary parser's exact string, before labels or truncation. It
+/// drops blank outputs; event-only results must remain eligible for enrichment.
+fn primary_codex_tool_output(raw: &Value) -> Option<&str> {
+    if raw.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
     }
-    *blake3::hash(&bytes).as_bytes()
+    let payload = raw.get("payload")?;
+    if payload.get("type").and_then(Value::as_str) != Some("function_call_output") {
+        return None;
+    }
+    payload
+        .get("output")
+        .and_then(Value::as_str)
+        .filter(|output| !output.trim().is_empty())
+}
+
+fn is_compacted_codex_message_extra(extra: &Value) -> bool {
+    extra.as_object().is_some_and(|extra| {
+        extra.is_empty() || (extra.len() == 1 && extra.get("cass").is_some_and(Value::is_object))
+    })
+}
+
+fn consume_initial_occurrence(remaining: Option<&mut usize>) -> bool {
+    match remaining {
+        Some(remaining) if *remaining > 0 => {
+            *remaining -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Feed the same compact JSON bytes to BLAKE3 without retaining a second
+/// record-sized allocation. One writer is reused for the entire rollout.
+fn modern_codex_raw_signature(
+    writer: &mut BufWriter<blake3::Hasher>,
+    raw: &Value,
+) -> Result<[u8; 32]> {
+    serde_json::to_writer(&mut *writer, raw).context("serialize Codex source identity")?;
+    writer.flush().context("finish Codex source identity")?;
+    let hasher = writer.get_mut();
+    let digest = *hasher.finalize().as_bytes();
+    hasher.reset();
+    Ok(digest)
 }
 
 fn modern_codex_message_call_ids(message: &NormalizedMessage) -> impl Iterator<Item = String> + '_ {
@@ -720,6 +995,20 @@ fn merge_modern_codex_tool_call(
     existing: &mut NormalizedMessage,
     candidate: &NormalizedMessage,
 ) -> bool {
+    // A completion event may precede the canonical response item and carry
+    // only a display query. Prefer the structured response for the same ID.
+    if existing.extra["type"] == "web_search_end"
+        && candidate.extra["type"] == "web_search_call"
+        && let (Some(old), Some(new)) =
+            (existing.invocations.first(), candidate.invocations.first())
+        && old.call_id.is_some()
+        && old.call_id == new.call_id
+    {
+        existing.content.clone_from(&candidate.content);
+        existing.invocations.clone_from(&candidate.invocations);
+        existing.extra.clone_from(&candidate.extra);
+        return true;
+    }
     let mut changed = false;
     let mut matched_invocation = false;
     let mut upgraded_unknown_call_id = None;
@@ -814,6 +1103,7 @@ fn tool_call_content_has_name(content: &str, tool_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn message(content: &str, call_id: Option<&str>) -> NormalizedMessage {
@@ -837,6 +1127,29 @@ mod tests {
                 .unwrap_or_default(),
             snippets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn streaming_raw_signatures_match_the_complete_json_encoding() -> Result<()> {
+        let large = serde_json::json!({
+            "payload": {"output": "café\\n\n🦀\"".repeat(32_768)},
+            "metadata": [1, null, {"nested": true}]
+        });
+        let small = serde_json::json!({"text": "next record"});
+        // An unusually small buffer exercises splits within the encoding and
+        // the direct-write path for individual values larger than the buffer.
+        let mut writer = BufWriter::with_capacity(31, blake3::Hasher::new());
+        let initial_capacity = writer.capacity();
+        for raw in [&large, &small, &Value::Null, &small, &large] {
+            let expected = blake3::hash(&serde_json::to_vec(raw)?);
+            assert_eq!(
+                modern_codex_raw_signature(&mut writer, raw)?,
+                *expected.as_bytes()
+            );
+            assert!(writer.buffer().is_empty());
+            assert_eq!(writer.capacity(), initial_capacity);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1045,6 +1358,121 @@ mod tests {
         augment_modern_codex_messages(&mut conversation, None)?;
         assert_eq!(serde_json::to_value(&conversation)?, snapshot);
         assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_tool_outputs_keep_exact_primary_rows_and_are_replay_stable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-compacted-outputs.jsonl");
+        let repeated_output = " \tunchanged café 🦀\r\n ";
+        let long_output = format!("  {}\n", "🦀".repeat(MAX_INDEXED_TOOL_OUTPUT_CHARS + 1));
+        let records = [
+            response(serde_json::json!({
+                "type": "function_call_output", "call_id": "first", "output": repeated_output
+            })),
+            response(serde_json::json!({
+                "type": "function_call_output", "call_id": "second", "output": repeated_output
+            })),
+            response(serde_json::json!({
+                "type": "function_call_output", "call_id": "long", "output": long_output
+            })),
+        ];
+        let body = records
+            .iter()
+            .map(|raw| format!("{raw}\n"))
+            .collect::<String>();
+        std::fs::write(&path, &body)?;
+        let mut conversation = conversation_at(&path);
+        for (index, raw) in records.iter().enumerate() {
+            let mut canonical = modern_codex_message(raw).expect("tool output");
+            canonical.idx = index as i64;
+            // These are the primary parser's exact text and two compact forms.
+            canonical.content = raw["payload"]["output"].as_str().unwrap().to_string();
+            canonical.extra = if index == 1 {
+                serde_json::json!({"cass": {"model": "fixture-model"}})
+            } else {
+                serde_json::json!({})
+            };
+            conversation.messages.push(canonical);
+        }
+        let snapshot = serde_json::to_value(&conversation)?;
+        for _ in 0..2 {
+            augment_modern_codex_messages(&mut conversation, None)?;
+            assert_eq!(
+                serde_json::to_value(&conversation)?,
+                snapshot,
+                "retain every primary row, including long text, metadata, and ordinals"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path)?, body);
+        Ok(())
+    }
+
+    #[test]
+    fn tool_output_matching_consumes_initial_occurrences_once_and_keeps_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-output-occurrences.jsonl");
+        let output = "shared output";
+        let first = response(serde_json::json!({
+            "type": "function_call_output", "call_id": "first", "output": output
+        }));
+        let distinct = response(serde_json::json!({
+            "type": "function_call_output", "call_id": "distinct", "output": output
+        }));
+        let event = |call_id| {
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": "2026-06-28T10:00:06.000Z",
+                "payload": {"type": "tool_result", "call_id": call_id, "output": output}
+            })
+        };
+        // Events arrive while compact inventory is still available. Three
+        // identical native records and a distinct ID require four native rows.
+        let body = format!(
+            "{}\n{}\n{first}\n{first}\n{first}\n{distinct}\n",
+            event("event-first"),
+            event("event-second")
+        );
+        std::fs::write(&path, &body)?;
+        let mut conversation = conversation_at(&path);
+        for compacted in [true, false] {
+            let mut canonical = modern_codex_message(&first).expect("tool output");
+            canonical.idx = conversation.messages.len() as i64;
+            canonical.content = output.to_string();
+            if compacted {
+                canonical.extra = serde_json::json!({});
+            }
+            conversation.messages.push(canonical);
+        }
+
+        augment_modern_codex_messages(&mut conversation, None)?;
+        assert_eq!(conversation.messages.len(), 6);
+        assert_eq!(
+            conversation
+                .messages
+                .iter()
+                .filter(|message| message.content == output)
+                .count(),
+            2,
+            "both original primary occurrences remain"
+        );
+        for call_id in ["first", "distinct", "event-first", "event-second"] {
+            let expected = format!("[Tool output: {call_id}]\n{output}");
+            assert_eq!(
+                conversation
+                    .messages
+                    .iter()
+                    .filter(|message| message.content == expected)
+                    .count(),
+                1,
+                "one additional occurrence for {call_id}"
+            );
+        }
+        let snapshot = serde_json::to_value(&conversation)?;
+        augment_modern_codex_messages(&mut conversation, None)?;
+        assert_eq!(serde_json::to_value(&conversation)?, snapshot);
+        assert_eq!(std::fs::read_to_string(&path)?, body);
         Ok(())
     }
 
@@ -1402,7 +1830,8 @@ mod tests {
     }
 
     #[test]
-    fn every_connector_route_withholds_an_unfinished_source_then_retries() -> Result<()> {
+    #[cfg(unix)]
+    fn every_connector_route_admits_the_complete_prefix_then_retries_its_tail() -> Result<()> {
         use super::super::ScanRoot;
         use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
         let dir = tempfile::tempdir()?;
@@ -1416,46 +1845,63 @@ mod tests {
             None,
         );
         let connector = CodexConnector::new();
-        assert!(
-            connector.scan(&ctx).is_err(),
-            "batch scan must not return a partial success"
-        );
-        let mut emitted = Vec::new();
-        assert!(
-            connector
-                .scan_with_callback(&ctx, &mut |conversation| {
-                    emitted.push(conversation);
-                    Ok(())
-                })
-                .is_err()
-        );
-        assert!(emitted.is_empty());
-        let mut completions = 0;
-        {
-            let mut complete = |_: &SourceCompletion| {
+        let unfinished = std::fs::read(&path)?;
+        let mut previous_id = None;
+        for route in 0..3 {
+            let mut emitted = Vec::new();
+            let mut completions = 0;
+            let mut complete = |done: &SourceCompletion| {
+                assert_eq!(done.source.source_path, path);
+                assert_eq!(done.source.size_bytes, None);
+                assert_eq!(done.source.modified_at_ms, None);
+                let receipt = super::super::current_prefix_receipt(&path).unwrap();
+                assert!(
+                    receipt.partial,
+                    "the unfinished EOF must remain discoverable"
+                );
+                assert_eq!(receipt.committed_bytes, first.to_string().len() as u64 + 1);
+                assert_eq!(receipt.admitted_bytes, unfinished.len() as u64);
                 completions += 1;
                 Ok(())
             };
-            let mut hooks = SourceScanHooks {
-                should_scan_source: None,
-                on_source_complete: Some(&mut complete),
-            };
-            assert!(
-                connector
-                    .scan_with_source_boundaries(&ctx, &mut hooks, &mut |conversation| {
+            match route {
+                0 => emitted = connector.scan(&ctx)?,
+                1 => connector.scan_with_callback(&ctx, &mut |conversation| {
+                    emitted.push(conversation);
+                    Ok(())
+                })?,
+                _ => connector.scan_with_source_boundaries(
+                    &ctx,
+                    &mut SourceScanHooks {
+                        should_scan_source: None,
+                        on_source_complete: Some(&mut complete),
+                    },
+                    &mut |conversation| {
                         emitted.push(conversation);
                         Ok(())
-                    })
-                    .is_err()
+                    },
+                )?,
+            }
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].messages.len(), 1);
+            assert!(emitted[0].messages[0].content.contains("canonical_prefix"));
+            assert!(!emitted[0].messages[0].content.contains("retried_tail"));
+            assert_eq!(
+                emitted[0].metadata["cass"]["codex_stable_prefix"]["partial"],
+                true
             );
+            assert_eq!(completions, usize::from(route == 2));
+            if route == 0 {
+                previous_id = emitted[0].external_id.clone();
+            } else {
+                assert_eq!(emitted[0].external_id, previous_id);
+            }
+            assert_eq!(std::fs::read(&path)?, unfinished);
         }
-        assert!(emitted.is_empty());
-        assert_eq!(
-            completions, 0,
-            "failed enrichment must not certify source completion"
-        );
         std::fs::write(&path, format!("{first}\n{second}\n"))?;
         let before = std::fs::read(&path)?;
+        let mut emitted = Vec::new();
+        let mut completions = 0;
         {
             let mut complete = |_: &SourceCompletion| {
                 completions += 1;
@@ -1473,8 +1919,60 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(completions, 1);
         assert_eq!(emitted[0].messages.len(), 2);
+        assert_eq!(emitted[0].external_id, previous_id);
+        assert!(emitted[0].messages[0].content.contains("canonical_prefix"));
         assert!(emitted[0].messages[1].content.contains("retried_tail"));
         assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(unix))]
+    fn every_connector_route_withholds_unfinished_input_without_file_identity() -> Result<()> {
+        use super::super::ScanRoot;
+        use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-incomplete.jsonl");
+        let first = custom_call("patch-1", "canonical_prefix");
+        let second = custom_call("patch-2", "retried_tail").to_string();
+        std::fs::write(&path, format!("{first}\n{}", &second[..second.len() - 1]))?;
+        let ctx = ScanContext::with_roots(
+            dir.path().join("cass-data"),
+            vec![ScanRoot::local(path.clone())],
+            None,
+        );
+        let connector = CodexConnector::new();
+        assert!(connector.scan(&ctx).is_err());
+        for with_boundaries in [false, true] {
+            let mut emitted = 0;
+            let mut completed = 0;
+            let mut deliver = |_: NormalizedConversation| {
+                emitted += 1;
+                Ok(())
+            };
+            let mut complete = |_: &SourceCompletion| {
+                completed += 1;
+                Ok(())
+            };
+            let result = if with_boundaries {
+                connector.scan_with_source_boundaries(
+                    &ctx,
+                    &mut SourceScanHooks {
+                        should_scan_source: None,
+                        on_source_complete: Some(&mut complete),
+                    },
+                    &mut deliver,
+                )
+            } else {
+                connector.scan_with_callback(&ctx, &mut deliver)
+            };
+            assert!(result.is_err());
+            assert_eq!((emitted, completed), (0, 0));
+        }
+        std::fs::write(&path, format!("{first}\n{second}\n"))?;
+        let retry = connector.scan(&ctx)?;
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].messages.len(), 2);
         Ok(())
     }
 }

@@ -1,7 +1,6 @@
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -453,7 +452,7 @@ fn swarm_evidence_redaction_config_for_temp_root(temp_dir: &Path) -> RedactionCo
     config.custom_patterns.push(CustomPattern {
         name: "secret_env_assignment".to_string(),
         pattern: Regex::new(
-            r#"(?i)\b(?:TOKEN|SECRET|KEY|PASSWORD|PASS|CREDENTIAL|AUTH|[A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*)=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s]+)"#,
+            r#"(?i)\b(?:TOKEN|SECRET|KEY|PASSWORD|PASS|CREDENTIAL|AUTH|[A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*)=(?:"(?:\\(?s:.)|[^"\\])*(?:"|(?:\\)?\z)|'(?:\\(?s:.)|[^'\\])*(?:'|(?:\\)?\z)|[^\s]+)"#,
         )
         .expect("swarm secret env redaction regex must compile"),
         replacement: SWARM_SECRET_ENV_ASSIGNMENT_REDACTED.to_string(),
@@ -485,65 +484,76 @@ pub fn redact_swarm_text(input: &str) -> String {
 
 pub fn redact_swarm_json_value(value: &Value) -> Value {
     let engine = RedactionEngine::new(swarm_evidence_redaction_config());
-    // Order mirrors the scalar path (gh#419): swarm-specific patterns first so
-    // an inline assignment inside a string scalar -- `command`, `argv`, an
-    // evidence line -- keeps its precise marker instead of collapsing to the
-    // floor's generic "[REDACTED]".
-    //
-    // The canonical key-aware JSON policy still runs, just second, because it
-    // covers a case the scalar pass structurally cannot: credentials split
-    // across an object key and a bare value, where the value alone
-    // ("hunter2") matches no assignment pattern and only the key says it is a
-    // secret. Running it last keeps that guarantee while letting the specific
-    // rules label what they can actually see.
-    let swarm_redacted = redact_swarm_json_value_with_engine(&engine, value);
-    crate::indexer::redact_secrets::redact_json(&swarm_redacted)
+    // Inspect original keys and encoded JSON before a scalar rewrite can hide
+    // a field's credential semantics or consume a JSON quote's escape. The
+    // scalar policy still preserves precise swarm markers and RCH admission.
+    crate::indexer::redact_secrets::redact_json_with_text_redactor(value, &mut |text| {
+        redact_swarm_plain_scalar_with_engine(&engine, text).output
+    })
 }
 
-fn insert_redacted_swarm_entry(
-    object: &mut Map<String, Value>,
-    next_suffixes: &mut HashMap<String, usize>,
-    redacted_key: String,
-    value: Value,
-) {
-    if !object.contains_key(&redacted_key) {
-        object.insert(redacted_key, value);
-        return;
-    }
-
-    let next_suffix = next_suffixes.entry(redacted_key.clone()).or_insert(2);
-    let mut candidate = String::with_capacity(redacted_key.len() + 21);
-    loop {
-        candidate.clear();
-        candidate.push_str(&redacted_key);
-        candidate.push('#');
-        let _ = write!(&mut candidate, "{next_suffix}");
-        *next_suffix = next_suffix.saturating_add(1);
-        if !object.contains_key(&candidate) {
-            object.insert(candidate, value);
-            return;
-        }
+/// Fixed markers for the original spans admitted by the swarm policy.
+fn swarm_pattern_marker(name: &str) -> Option<&'static str> {
+    match name {
+        "absolute_path_with_spaces" | "absolute_path" => Some("[REDACTED_PATH]"),
+        "secret_env_assignment" => Some(SWARM_SECRET_ENV_ASSIGNMENT_REDACTED),
+        "bearer_secret" => Some("Bearer [SECRET_REDACTED]"),
+        "api_key_literal" => Some(SWARM_SECRET_LITERAL_REDACTED),
+        _ => None,
     }
 }
 
-/// Apply the swarm-specific path, identity, and PII policy before the canonical
-/// ingestion-time secret floor. Swarm output includes live operational data
-/// that did not necessarily pass through ingestion, so relying on the former
-/// privacy transforms alone would leak supported secret classes such as
-/// private-key blocks, raw JWTs, service tokens, and credential URLs.
-fn redact_swarm_scalar_with_engine(engine: &RedactionEngine, input: &str) -> RedactedString {
-    // Swarm-specific patterns run FIRST so their precise markers survive
-    // ([SECRET_ENV_REDACTED], [SECRET_REDACTED], [REDACTED_PATH], ...), then the
-    // canonical floor catches whatever those rules do not cover.
-    //
-    // Running the floor first collapsed every class to its generic "[REDACTED]":
-    // it rewrote `TOKEN=...` before the swarm engine could see it, so
-    // `secret_env_assignment` and `api_key_literal` had nothing left to match and
-    // their markers never appeared (gh#419). Secrets were still scrubbed either
-    // way -- the floor is a safety net, not the labeller -- but the evidence
-    // report lost the ability to say *what kind* of secret had been there.
-    let mut redacted =
-        redact_rch_command(engine, input).unwrap_or_else(|| engine.redact_text(input));
+/// Preserve complete original credential and private-path spans before any
+/// rewrite can erase a recognizer's prefix. Select one fixed marker for each
+/// union; never retain a partially transformed credential.
+fn redact_swarm_original_scalar(engine: &RedactionEngine, input: &str) -> RedactedString {
+    let patterns = &engine.config.custom_patterns;
+    let canonical_class = patterns.len();
+    let mut applied = vec![false; canonical_class + 1];
+    let admitted = crate::indexer::redact_secrets::redact_text_with_additional_patterns(
+        input,
+        patterns
+            .iter()
+            .filter(|pattern| pattern.enabled && swarm_pattern_marker(&pattern.name).is_some())
+            .map(|pattern| &pattern.pattern),
+        |span| {
+            for (idx, pattern) in patterns.iter().enumerate() {
+                if !pattern.enabled {
+                    continue;
+                }
+                let Some(marker) = swarm_pattern_marker(&pattern.name) else {
+                    continue;
+                };
+                if pattern
+                    .pattern
+                    .find(span)
+                    .is_some_and(|found| found.start() == 0)
+                {
+                    applied[idx] = true;
+                    return marker;
+                }
+            }
+            applied[canonical_class] = true;
+            "[REDACTED]"
+        },
+    );
+    let mut redacted = engine.redact_text(admitted.as_ref());
+    // Count each emitted pattern class once, matching the existing report's
+    // per-class accounting without retaining source secret bytes.
+    redacted
+        .changes
+        .extend(
+            applied
+                .into_iter()
+                .filter(|applied| *applied)
+                .map(|_| RedactionChange {
+                    kind: RedactionKind::CustomPattern,
+                }),
+        );
+    redacted
+}
+
+fn apply_swarm_secret_floor(mut redacted: RedactedString) -> RedactedString {
     let floored = crate::indexer::redact_secrets::redact_text(&redacted.output).into_owned();
     if floored != redacted.output {
         redacted.output = floored;
@@ -555,6 +565,55 @@ fn redact_swarm_scalar_with_engine(engine: &RedactionEngine, input: &str) -> Red
         });
     }
     redacted
+}
+
+/// Plain-text callback for the shared JSON walker. Do not restart JSON parsing
+/// here: malformed quoted prose reaches this callback unchanged, and restarting
+/// the walker would recurse without consuming input or its encoded-depth budget.
+fn redact_swarm_plain_scalar_with_engine(engine: &RedactionEngine, input: &str) -> RedactedString {
+    apply_swarm_secret_floor(
+        redact_rch_command(engine, input)
+            .unwrap_or_else(|| redact_swarm_original_scalar(engine, input)),
+    )
+}
+
+fn redact_swarm_structured_scalar(engine: &RedactionEngine, input: &str) -> RedactedString {
+    let mut original = None;
+    let output = crate::indexer::redact_secrets::redact_content_with_text_redactor(
+        input,
+        &mut |text| {
+            let redacted = redact_swarm_plain_scalar_with_engine(engine, text);
+            if original.is_none() {
+                original = Some((redacted.output.clone(), redacted.changes));
+            }
+            redacted.output
+        },
+    );
+    // Reconciliation may inspect the same credential more than once. Preserve
+    // the original policy's counts only when that exact output is selected;
+    // otherwise record one structural transformation of the containing field.
+    let mut changes = match original {
+        Some((original_output, changes)) if output == original_output => changes,
+        _ => Vec::new(),
+    };
+    if output != input && changes.is_empty() {
+        changes.push(RedactionChange {
+            kind: RedactionKind::CustomPattern,
+        });
+    }
+    apply_swarm_secret_floor(RedactedString { output, changes })
+}
+
+/// Swarm evidence can contain live tool output that never passed ingestion.
+/// Apply the shared structured credential policy to text as well as JSON nodes.
+fn redact_swarm_scalar_with_engine(engine: &RedactionEngine, input: &str) -> RedactedString {
+    // Admit the original command before a JSON rewrite can conceal unsafe shell
+    // syntax. Each decoded word receives structural inspection below, without
+    // treating a partial command split around a JSON span as a new command.
+    match redact_rch_command(engine, input) {
+        Some(redacted) => apply_swarm_secret_floor(redacted),
+        None => redact_swarm_structured_scalar(engine, input),
+    }
 }
 
 // Only recognized RCH cargo invocations supply enough context to distinguish
@@ -647,7 +706,7 @@ fn redact_rch_command(engine: &RedactionEngine, input: &str) -> Option<RedactedS
     let mut output = String::from("rch exec -- env");
     let mut changes = Vec::new();
     for (idx, word) in words.into_iter().enumerate() {
-        let mut redacted = engine.redact_text(&word);
+        let mut redacted = redact_swarm_structured_scalar(engine, &word);
         if redacted.output != word
             && redacted
                 .output
@@ -672,32 +731,6 @@ fn redact_rch_command(engine: &RedactionEngine, input: &str) -> Option<RedactedS
         changes.extend(redacted.changes);
     }
     Some(RedactedString { output, changes })
-}
-
-fn redact_swarm_json_value_with_engine(engine: &RedactionEngine, value: &Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact_swarm_scalar_with_engine(engine, text).output),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| redact_swarm_json_value_with_engine(engine, item))
-                .collect(),
-        ),
-        Value::Object(object) => {
-            let mut redacted = Map::with_capacity(object.len());
-            let mut next_suffixes = HashMap::new();
-            for (key, value) in object {
-                insert_redacted_swarm_entry(
-                    &mut redacted,
-                    &mut next_suffixes,
-                    redact_swarm_scalar_with_engine(engine, key).output,
-                    redact_swarm_json_value_with_engine(engine, value),
-                );
-            }
-            Value::Object(redacted)
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
-    }
 }
 
 static EMAIL_RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
@@ -1230,6 +1263,317 @@ mod tests {
     }
 
     #[test]
+    fn swarm_text_and_evidence_fields_redact_json_credentials() {
+        let input = concat!(
+            "Registration response:\n~~~json\n",
+            "{\"registration_token\":\"fixture-opaque-value\",",
+            "\"pin\":1234,\"token_count\":7,\"note\":\"kept café\"}",
+            "\n~~~\nPublic follow-up."
+        );
+        // A redacted fragment is re-serialized through serde_json, whose map
+        // order is a build feature (dependencies enable `preserve_order`), not
+        // redaction policy. Render the expected payload the same way, in the
+        // input's key order, so the comparison stays byte-exact either way.
+        let expected = format!(
+            "Registration response:\n~~~json\n{}\n~~~\nPublic follow-up.",
+            serde_json::json!({
+                "registration_token": "[REDACTED]",
+                "pin": "[REDACTED]",
+                "token_count": 7,
+                "note": "kept café"
+            })
+        );
+        let expected = expected.as_str();
+        assert_eq!(redact_swarm_text(input), expected);
+        assert_eq!(redact_swarm_text(expected), expected);
+
+        let mut redactor = SwarmEvidenceRedactor::new(SwarmEvidenceRedactionConfig {
+            include_mail_body_snippets: true,
+            include_raw_session_content: false,
+        });
+        assert_eq!(redactor.redact_command_argument(input), expected);
+        assert_eq!(redactor.redact_sensitive_path(input), expected);
+        assert_eq!(redactor.redact_evidence_reference(input), expected);
+        assert_eq!(redactor.redact_mail_body_snippet(input), expected);
+        let report = redactor.report();
+        assert!(report.redaction_applied);
+        assert!(report.command_arguments_scrubbed > 0);
+        assert!(report.sensitive_paths_scrubbed > 0);
+        assert!(report.evidence_references_scrubbed > 0);
+        assert!(report.mail_body_snippets_included);
+        assert_eq!(report.mailbox_snippets_omitted, 0);
+
+        let mut hidden = SwarmEvidenceRedactor::strict_default();
+        assert_eq!(hidden.redact_mail_body_snippet(input), SWARM_MAIL_BODY_OMITTED);
+    }
+
+    #[test]
+    fn swarm_structural_only_redaction_reports_changes_and_keeps_clean_text() {
+        let mut redactor = SwarmEvidenceRedactor::strict_default();
+        let clean = "Result: { \"token_count\" : 7, \"ok\": true }\nunchanged";
+        assert_eq!(redactor.redact_evidence_reference(clean), clean);
+        assert!(!redactor.report().redaction_applied);
+
+        let output = redactor.redact_evidence_reference(
+            "Result: {\"registration_token\":\"fixture-small-value\"}",
+        );
+        assert_eq!(output, "Result: {\"registration_token\":\"[REDACTED]\"}");
+        assert!(redactor.report().redaction_applied);
+        assert_eq!(redactor.report().evidence_references_scrubbed, 1);
+
+        for input in [
+            "Response: {\"registration_token\":\"fixture-small-value\",",
+            "Response: {\"registration_token\":\"fixture-small-value\",\"registration_token\":null}",
+        ] {
+            let output = redact_swarm_text(input);
+            assert!(!output.contains("fixture-small-value"));
+            assert!(output.contains("[REDACTED]"));
+        }
+        assert_eq!(
+            redact_swarm_text("\"ordinary quoted prose"),
+            "\"ordinary quoted prose"
+        );
+    }
+
+    #[test]
+    fn swarm_rch_json_arguments_preserve_original_command_admission() {
+        let command = concat!(
+            "rch exec -- env PAYLOAD='{\"registration_token\":\"fixture-short-value\",",
+            "\"token_count\":7}' CARGO_TARGET_DIR=/home/alice/build cargo test"
+        );
+        let output = redact_swarm_text(command);
+        assert_eq!(
+            output,
+            concat!(
+                "rch exec -- env PAYLOAD={\"registration_token\":\"[REDACTED]\",",
+                "\"token_count\":7} CARGO_TARGET_DIR=[REDACTED_PATH] cargo test"
+            )
+        );
+        assert!(!output.contains("fixture-short-value"));
+
+        for unsafe_command in [
+            "rch exec -- env PAYLOAD='{\"registration_token\":\"$(hidden-command)\"}' cargo test",
+            "rch exec -- env PAYLOAD='{\"registration_token\":\"\u{0060}hidden-command\u{0060}\"}' cargo test",
+            "rch exec -- env PAYLOAD='{\"registration_token\":\"fixture-short-value\"}' cargo test; hidden-command",
+        ] {
+            assert_eq!(redact_swarm_text(unsafe_command), "[REDACTED_COMMAND]");
+        }
+    }
+
+    #[test]
+    fn swarm_mixed_json_preserves_original_custom_secret_spans() {
+        let input = concat!(
+            "Result: KEY='private-prefix {\"registration_token\":",
+            "\"fixture-opaque-value\"} private-suffix' public"
+        );
+        let output = redact_swarm_text(input);
+        assert!(
+            output == "[REDACTED]" || output == "Result: [SECRET_ENV_REDACTED] public",
+            "original custom assignment must remain completely hidden"
+        );
+        assert!(!output.contains("fixture-opaque-value"));
+        assert!(!output.contains("private-prefix"));
+        assert!(!output.contains("private-suffix"));
+        assert_eq!(redact_swarm_text(&output), output);
+
+        let ambiguous = concat!(
+            "Result: {\"registration_token\":\"fixture-opaque-value\",",
+            "\"path\":\"/home/alice/private-client\",\"token_count\":7} done"
+        );
+        assert_eq!(redact_swarm_text(ambiguous), "[REDACTED]");
+        assert_eq!(
+            redact_swarm_json_value(&serde_json::json!({"content": ambiguous})),
+            serde_json::json!({"content": "[REDACTED]"})
+        );
+    }
+
+    #[test]
+    fn swarm_structured_redaction_counts_outputs_instead_of_policy_passes() {
+        let input = concat!(
+            "{\"registration_token\":\"fixture-opaque-value\",",
+            "\"path\":\"/home/alice/private-client\"}"
+        );
+        let mut redactor = SwarmEvidenceRedactor::strict_default();
+        let output = redactor.redact_evidence_reference(input);
+        assert_eq!(output, "[REDACTED]");
+        assert_eq!(redactor.report().evidence_references_scrubbed, 1);
+        assert_eq!(redactor.redact_evidence_reference(&output), output);
+        assert_eq!(redactor.report().evidence_references_scrubbed, 1);
+
+        let path_only = "{\"path\":\"/home/alice/private-client\",\"token_count\":7}";
+        let mut redactor = SwarmEvidenceRedactor::strict_default();
+        let output = redactor.redact_sensitive_path(path_only);
+        assert_eq!(
+            output,
+            "{\"path\":\"[REDACTED_PATH]\",\"token_count\":7}"
+        );
+        assert_eq!(redactor.report().sensitive_paths_scrubbed, 1);
+    }
+
+    #[test]
+    fn swarm_encoded_rch_commands_keep_original_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let command = concat!(
+            "rch exec -- env PAYLOAD='{\"registration_token\":",
+            "\"$(hidden-command)\"}' cargo test"
+        );
+        for wrappers in [0, 1, 3] {
+            let mut encoded = command.to_owned();
+            for _ in 0..wrappers {
+                encoded = serde_json::to_string(&encoded)?;
+            }
+            let text_output = redact_swarm_text(&encoded);
+            assert!(!text_output.contains("cargo"));
+            assert!(!text_output.contains("hidden-command"));
+            assert!(text_output.contains("[REDACTED"));
+            assert_eq!(redact_swarm_text(&text_output), text_output);
+
+            let output = redact_swarm_json_value(&serde_json::json!({
+                "command": encoded,
+                "message_index": 7,
+            }));
+            let command_output = output["command"]
+                .as_str()
+                .ok_or("command changed JSON type")?;
+            assert!(!command_output.contains("cargo"));
+            assert!(!command_output.contains("hidden-command"));
+            assert!(command_output.contains("[REDACTED"));
+            assert_eq!(output["message_index"], 7);
+            assert_eq!(redact_swarm_json_value(&output), output);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_json_preserves_original_field_privacy_and_collisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let input = serde_json::json!({
+            "/home/alice/password": "tiny",
+            "/home/alice/token_count": 7,
+            "/home/alice/null_password": null,
+            "[REDACTED_PATH]#2": "preexisting",
+            "public_note": "kept",
+        });
+        let output = redact_swarm_json_value(&input);
+        let object = output
+            .as_object()
+            .ok_or("redacted JSON was not an object")?;
+        assert_eq!(object.len(), 5);
+        assert!(object.keys().all(|key| !key.contains("/home/alice")));
+        assert_eq!(output["public_note"], "kept");
+        let mut values = object.values().cloned().collect::<Vec<_>>();
+        values.sort_by_key(Value::to_string);
+        let mut expected = vec![
+            serde_json::json!("[REDACTED]"),
+            serde_json::json!(7),
+            Value::Null,
+            serde_json::json!("preexisting"),
+            serde_json::json!("kept"),
+        ];
+        expected.sort_by_key(Value::to_string);
+        assert_eq!(values, expected);
+        assert_eq!(redact_swarm_json_value(&output), output);
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_json_preserves_native_fields_and_hides_ambiguous_encoded_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = serde_json::json!({
+            "password": "tiny",
+            "path": "/home/alice/private-client",
+            "public_note": "kept café 界",
+            "token_count": 7,
+            "nullable_password": null,
+        });
+        let scrubbed = serde_json::json!({
+            "password": "[REDACTED]",
+            "path": "[REDACTED_PATH]",
+            "public_note": "kept café 界",
+            "token_count": 7,
+            "nullable_password": null,
+        });
+        assert_eq!(redact_swarm_json_value(&original), scrubbed);
+
+        for wrappers in [0, 1, 3] {
+            let mut encoded = original.to_string();
+            for _ in 0..wrappers {
+                encoded = serde_json::to_string(&encoded)?;
+            }
+            let input = serde_json::json!({
+                "content": encoded,
+                "command_shape": "TOKEN=synthetic-marker-value",
+                "message_index": 7,
+            });
+            // The original path policy and decoded credential-field policy
+            // change different bytes. Withhold the ambiguous encoded payload.
+            let expected = serde_json::json!({
+                "content": "[REDACTED]",
+                "command_shape": SWARM_SECRET_ENV_ASSIGNMENT_REDACTED,
+                "message_index": 7,
+            });
+            let output = redact_swarm_json_value(&input);
+            assert_eq!(output, expected, "encoded wrappers: {wrappers}");
+            assert_eq!(redact_swarm_json_value(&output), output);
+        }
+
+        let path_only = serde_json::json!({
+            "path": "/home/alice/private-client",
+            "public_note": "kept",
+        });
+        let expected = serde_json::json!({
+            "path": "[REDACTED_PATH]",
+            "public_note": "kept",
+        });
+        assert_eq!(
+            redact_swarm_text(&path_only.to_string()),
+            expected.to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_json_keeps_duplicate_key_and_encoded_depth_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let duplicate = r#"{"password":"tiny","note":"first","note":"second"}"#;
+        let input = serde_json::json!({
+            "content": serde_json::to_string(duplicate)?,
+            "public_note": "kept",
+        });
+        assert_eq!(
+            redact_swarm_json_value(&input),
+            serde_json::json!({
+                "content": serde_json::to_string("[REDACTED]")?,
+                "public_note": "kept",
+            })
+        );
+
+        // The common walker admits at most eight encoded JSON layers.
+        let mut expected = "[REDACTED]".to_owned();
+        for _ in 0..8 {
+            expected = serde_json::to_string(&expected)?;
+        }
+        for wrappers in [8, 9] {
+            let mut encoded = serde_json::json!({
+                "password": "tiny",
+                "public_note": "kept",
+            })
+            .to_string();
+            for _ in 0..wrappers {
+                encoded = serde_json::to_string(&encoded)?;
+            }
+            let input = serde_json::json!({"content": encoded, "public_note": "kept"});
+            let output = redact_swarm_json_value(&input);
+            assert_eq!(
+                output,
+                serde_json::json!({"content": expected, "public_note": "kept"})
+            );
+            assert_eq!(redact_swarm_json_value(&output), output);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn swarm_redaction_scrubs_absolute_paths_with_spaces() {
         let configured_temp_path = std::env::temp_dir()
             .join("Secret Project")
@@ -1512,6 +1856,123 @@ mod tests {
                     "redacted command leaked {fragment:?}: {redacted:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn swarm_original_spans_preserve_secret_markers_and_public_suffixes() {
+        let cases = [
+            (
+                "TOKEN=\"FIRST_SECRET_LINE\nSECOND_SECRET_LINE\" public=kept",
+                "[SECRET_ENV_REDACTED] public=kept",
+            ),
+            (
+                "PASS='FIRST_SECRET_LINE\r\nSECOND_SECRET_LINE' public=kept",
+                "[SECRET_ENV_REDACTED] public=kept",
+            ),
+            (
+                "KEY=\"FIRST_SECRET_LINE\\\nSECOND_SECRET_LINE\" public=kept",
+                "[SECRET_ENV_REDACTED] public=kept",
+            ),
+            (
+                "TOKEN=\"FIRST_SECRET_LINE\nSECOND_SECRET_LINE\\",
+                "[SECRET_ENV_REDACTED]",
+            ),
+            (
+                "awsSecretAccessKey=\"AKIAABCDEFGHIJKLMNOP abcdefghijklmnopqrst\nTAIL\" public=kept",
+                "[SECRET_ENV_REDACTED] public=kept",
+            ),
+            (
+                concat!(
+                    "API_SECRET=-----BEGIN RSA PRIVATE KEY-----\n",
+                    "FIRST_PRIVATE_PART\n-----END RSA PRIVATE KEY-----\npublic=kept"
+                ), // ubs:ignore — synthetic key-block redaction fixture, not a private key.
+                "[SECRET_ENV_REDACTED]\npublic=kept",
+            ),
+            (
+                concat!(
+                    "awsSecretAccessKey=\"-----BEGIN RSA PRIVATE KEY-----\n",
+                    "FIRST_PRIVATE_PART\" tail\nSECOND_PRIVATE_PART\n",
+                    "-----END RSA PRIVATE KEY-----\npublic=kept"
+                ), // ubs:ignore — synthetic key-block redaction fixture, not a private key.
+                "[SECRET_ENV_REDACTED]\npublic=kept",
+            ),
+            ("TOKEN=/home/alice/Secret Project", "[SECRET_ENV_REDACTED]"),
+            ("Read /home/alice/Secret Project", "Read [REDACTED_PATH]"),
+            (
+                "Use ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij now",
+                "Use [SECRET_REDACTED] now",
+            ),
+            (
+                "Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234",
+                "Authorization: Bearer [SECRET_REDACTED]",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_swarm_text(input), expected, "{input:?}");
+            assert_eq!(redact_swarm_text(expected), expected);
+            let mut report_redactor = SwarmEvidenceRedactor::strict_default();
+            assert_eq!(report_redactor.redact_command_argument(input), expected);
+            assert!(report_redactor.report().redaction_applied);
+            assert!(report_redactor.report().command_arguments_scrubbed > 0);
+            let json = serde_json::json!({
+                "command_shape": input,
+                "password": "short",
+                "token_count": 7,
+                "public_note": "kept",
+            });
+            let redacted = redact_swarm_json_value(&json);
+            assert_eq!(redacted["command_shape"], expected);
+            assert_eq!(redacted["password"], "[REDACTED]");
+            assert_eq!(redacted["token_count"], 7);
+            assert_eq!(redacted["public_note"], "kept");
+        }
+        let input = "PUBLIC_TEXT=\"first\nsecond\" build=passed";
+        let engine = RedactionEngine::new(swarm_evidence_redaction_config());
+        let redacted = redact_swarm_scalar_with_engine(&engine, input);
+        assert_eq!(redacted.output, input);
+        assert!(redacted.changes.is_empty());
+    }
+
+    #[test]
+    fn swarm_original_spans_preserve_rch_admission_before_redaction() {
+        for (input, expected) in [
+            (
+                "rch exec -- env TOKEN='abcd'efgh cargo test",
+                "rch exec -- env [SECRET_ENV_REDACTED] cargo test",
+            ),
+            (
+                "rch exec -- env CARGO_TARGET_DIR='/home/alice/Secret Project' cargo test",
+                "rch exec -- env CARGO_TARGET_DIR=[REDACTED_PATH] cargo test",
+            ),
+            (
+                "rch exec -- env cargo test 'awsSecretAccessKey:\"AKIAABCDEFGHIJKLMNOP abcdefghijklmnopqrst TAIL\"'",
+                "rch exec -- env cargo test [REDACTED]",
+            ),
+            (
+                "rch exec -- env TOKEN=\"FIRST_SECRET_LINE\nSECOND_SECRET_LINE\" cargo test",
+                "[REDACTED_COMMAND]",
+            ),
+            (
+                "rch exec -- env TOKEN=longsecret; echo public cargo test",
+                "[REDACTED_COMMAND]",
+            ),
+            (
+                "rch exec -- env TOKEN='secret$VALUE' cargo test",
+                "[REDACTED_COMMAND]",
+            ),
+            (
+                "rch exec -- env TOKEN=\"secret cargo test",
+                "[REDACTED_COMMAND]",
+            ),
+        ] {
+            assert_eq!(redact_swarm_text(input), expected, "{input:?}");
+            let mut redactor = SwarmEvidenceRedactor::strict_default();
+            assert_eq!(redactor.redact_command_argument(input), expected);
+            assert_eq!(
+                redact_swarm_json_value(&serde_json::json!({"command_shape": input}))["command_shape"],
+                expected
+            );
         }
     }
 

@@ -49,7 +49,12 @@ fn sources_setup_resume_retains_pending_sync_after_real_transport_failure() {
     let config = root.path().join("config");
     let cache = root.path().join("cache");
     let home = root.path().join("home");
+    let default_data = root.path().join("cass-data");
+    let selected_data = root.path().join("selected-mirrors");
+    let selected_db = root.path().join("selected-archive/custom.db");
     fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&default_data).unwrap();
+    fs::write(default_data.join("sentinel"), b"default archive untouched").unwrap();
     fs::create_dir_all(cache.join("cass")).unwrap();
     create_sources_config(
         &config,
@@ -88,7 +93,7 @@ fn sources_setup_resume_retains_pending_sync_after_real_transport_failure() {
         .with_var("XDG_CONFIG_HOME", &config)
         .with_var("XDG_CACHE_HOME", &cache)
         .with_var("XDG_DATA_HOME", root.path().join("data"))
-        .with_var("CASS_DATA_DIR", root.path().join("cass-data"))
+        .with_var("CASS_DATA_DIR", &default_data)
         .with_var("CASS_SSH_CONFIG", &ssh_config);
     let args = [
         "sources",
@@ -100,7 +105,11 @@ fn sources_setup_resume_retains_pending_sync_after_real_transport_failure() {
     ];
     let failed = env
         .cass_assert_command()
+        .arg("--db")
+        .arg(&selected_db)
         .args(args)
+        .arg("--data-dir")
+        .arg(&selected_data)
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .unwrap();
@@ -116,10 +125,21 @@ fn sources_setup_resume_retains_pending_sync_after_real_transport_failure() {
         String::from_utf8_lossy(&failed.stdout),
         String::from_utf8_lossy(&failed.stderr)
     );
+    assert!(selected_data.join("sync_index_pending.json").is_file());
+    assert!(!default_data.join("sync_index_pending.json").exists());
+    assert!(!default_data.join("sync-index.lock").exists());
+    assert_eq!(
+        fs::read(default_data.join("sentinel")).unwrap(),
+        b"default archive untouched"
+    );
     for _ in 0..2 {
         let resumed = env
             .cass_assert_command()
+            .arg("--db")
+            .arg(&selected_db)
             .args(args)
+            .arg("--data-dir")
+            .arg(&selected_data)
             .arg("--json")
             .timeout(std::time::Duration::from_secs(30))
             .output()
@@ -131,6 +151,11 @@ fn sources_setup_resume_retains_pending_sync_after_real_transport_failure() {
         );
         let result: Value = serde_json::from_slice(&resumed.stdout).unwrap();
         assert_eq!(result["sync"]["status"], "pending");
+        let continuation = result["sync"]["command"].as_str().unwrap();
+        assert!(continuation.contains(&selected_db.display().to_string()));
+        assert!(continuation.contains(&selected_data.display().to_string()));
+        assert!(continuation.contains("--db"));
+        assert!(continuation.contains("--data-dir"));
         let retained: SetupState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(retained.selected_host_names, ["retry-peer"]);
         assert!(retained.configuration_complete);
@@ -295,6 +320,225 @@ fn agent_exclusion_archive_rows_at(db_path: &Path) -> Vec<(i64, String, String, 
         .unwrap();
     storage.close_without_checkpoint().unwrap();
     rows
+}
+
+/// A stopped watch spool can contain sessions that never reached canonical
+/// storage. Full recovery must ingest that tail and publish it before clearing
+/// the exact database's debt; rebuilding only existing canonical rows cannot.
+#[test]
+#[cfg(target_os = "linux")]
+fn full_opencode_scan_finishes_interrupted_watch_publication() {
+    use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
+    use coding_agent_search::franken_sync::{Connection, params};
+    use std::collections::BTreeMap;
+
+    fn write_store(path: &Path, sessions: &[(&str, &str)]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(path.to_string_lossy().as_ref()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS session_v2 (
+                id TEXT PRIMARY KEY, title TEXT, directory TEXT, project_id TEXT,
+                time_created INTEGER, time_updated INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                data TEXT, time_created INTEGER
+             );",
+            )
+            .unwrap();
+        for (id, body) in sessions {
+            connection.execute_compat(
+                "INSERT INTO session_v2(id, title, directory, project_id, time_created, time_updated)
+                 VALUES (?1, ?1, '/watch-recovery', 'gh578', ?2, ?2)",
+                params![*id, 1_790_000_000_000_i64],
+            ).unwrap();
+            connection
+                .execute_compat(
+                    "INSERT INTO session_message(id, session_id, type, seq, data, time_created)
+                 VALUES (?1, ?2, 'user', 0, ?3, ?4)",
+                    params![
+                        format!("message-{id}"),
+                        *id,
+                        serde_json::json!({"text": body}).to_string(),
+                        1_790_000_000_000_i64
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    fn debt(connector: &str, source_id: &str, path: &Path) -> (String, String) {
+        let value = serde_json::json!({
+            "connector": connector, "source_id": source_id, "path": path
+        })
+        .to_string();
+        let key = format!(
+            "watch_lexical_replay_v1:{}",
+            blake3::hash(value.as_bytes()).to_hex()
+        );
+        (key, value)
+    }
+
+    fn save_debts(archive: &Path, records: &[(String, String)]) {
+        let storage = FrankenStorage::open(archive).unwrap();
+        for (key, value) in records {
+            storage
+                .raw()
+                .execute_compat(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key.as_str(), value.as_str()],
+                )
+                .unwrap();
+        }
+        storage.close().unwrap();
+    }
+
+    fn read_debts(archive: &Path) -> BTreeMap<String, String> {
+        let storage = FrankenStorage::open_readonly(archive).unwrap();
+        let rows: Vec<(String, String)> = storage
+            .raw()
+            .query_map_collect(
+                "SELECT key, value FROM meta
+             WHERE key >= 'watch_lexical_replay_v1:' AND key < 'watch_lexical_replay_v1;'",
+                &[],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )
+            .unwrap();
+        storage.close_without_checkpoint().unwrap();
+        rows.into_iter().collect()
+    }
+
+    let tracker = tracker_for("full_opencode_scan_finishes_interrupted_watch_publication");
+    for streaming in ["1", "0"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("config");
+        let data = temp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let archive = data.join("agent_search.db");
+        let primary = home.join(".local/share/opencode/opencode.db");
+        let secondary = home.join(".config/opencode/opencode.db");
+        let empty = config.join("opencode/opencode.db");
+        let failed = temp.path().join("failed.db");
+        write_store(&primary, &[("baseline-578", "watchfullbaseline578")]);
+        write_store(
+            &secondary,
+            &[
+                ("baseline-578", "watchfullsuppressedcopy578"),
+                ("secondary-578", "watchfullsecondary578"),
+            ],
+        );
+        write_store(&empty, &[]);
+        fs::write(&failed, b"not a SQLite database\n").unwrap();
+        let alias = temp.path().join("primary-alias.db");
+        std::os::unix::fs::symlink(&primary, &alias).unwrap();
+
+        let command = || {
+            let mut command = isolated_agent_exclusion_command(&tracker, &home, &config, &data);
+            command.env("CASS_STREAMING_INDEX", streaming);
+            // This failed higher-priority store must not be certified by a
+            // successful native sibling. Its read error is swallowed by FAD.
+            command.env("OPENCODE_SQLITE_DB", &failed);
+            command
+        };
+        let index = |arguments: &[&str]| {
+            command().args(arguments).assert().success();
+        };
+        let hits = |term: &str| -> Vec<Value> {
+            let output = command()
+                .args([
+                    "search",
+                    term,
+                    "--robot",
+                    "--mode",
+                    "lexical",
+                    "--no-daemon",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            serde_json::from_slice::<Value>(&output).unwrap()["hits"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+
+        index(&["index", "--full", "--json"]);
+        assert_eq!(hits("watchfullbaseline578").len(), 1);
+        assert!(hits("watchfullsuppressedcopy578").is_empty());
+        // This session predates the next incremental watermark, just like an
+        // unconsumed historical tail of an interrupted watch callback.
+        write_store(&primary, &[("unconsumed-578", "watchfullunconsumed578")]);
+        let primary_debt = debt("oc", "local", &primary);
+        let alias_debt = debt("OpenCode", "local", &alias);
+        let records = vec![
+            primary_debt.clone(),
+            alias_debt.clone(),
+            debt("oc", "local", &secondary),
+            debt("oc", "local", &empty),
+            debt("oc", "local", &failed),
+            debt("oc", "local", primary.parent().unwrap()),
+            debt("cx", "local", &primary),
+            debt("oc", "different-origin", &primary),
+            (
+                "watch_lexical_replay_v1:unreadable".into(),
+                "{incomplete".into(),
+            ),
+        ];
+        save_debts(&archive, &records);
+        let before = read_debts(&archive);
+
+        index(&["index", "--full", "--force-rebuild", "--json"]);
+        assert_eq!(
+            read_debts(&archive),
+            before,
+            "canonical-only rebuild lacks source coverage"
+        );
+        assert!(hits("watchfullunconsumed578").is_empty());
+        assert!(
+            !agent_exclusion_archive_rows(&data)
+                .iter()
+                .any(|row| row.5.contains("watchfullunconsumed578"))
+        );
+
+        index(&["index", "--full", "--json"]);
+        assert_eq!(hits("watchfullunconsumed578").len(), 1);
+        assert!(
+            agent_exclusion_archive_rows(&data)
+                .iter()
+                .any(|row| row.5.contains("watchfullunconsumed578"))
+        );
+        let mut expected = before;
+        expected.remove(&primary_debt.0);
+        expected.remove(&alias_debt.0);
+        assert_eq!(
+            read_debts(&archive),
+            expected,
+            "clear only the fully consumed and published exact store, preserving all other debt bytes"
+        );
+
+        // A verified unchanged full scan must also finish old publication
+        // debt; no new canonical insert is required to authorize recovery.
+        save_debts(&archive, std::slice::from_ref(&primary_debt));
+        index(&["index", "--full", "--json"]);
+        assert_eq!(read_debts(&archive), expected);
+
+        // Filtering the first DB cannot promote the secondary database into
+        // full coverage, even though it can emit a formerly suppressed ID.
+        save_debts(&archive, std::slice::from_ref(&primary_debt));
+        let excluded_before = read_debts(&archive);
+        command()
+            .env("CASS_EXCLUDE_PATHS", &primary)
+            .args(["index", "--full", "--json"])
+            .assert()
+            .success();
+        assert_eq!(read_debts(&archive), excluded_before);
+    }
+    tracker.complete();
 }
 
 // =============================================================================
@@ -499,6 +743,293 @@ sync_schedule = "manual"
     let hits = searched["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{searched}");
     assert_eq!(hits[0]["source_id"], "workstation");
+    tracker.complete();
+}
+
+#[test]
+fn sources_reingest_honors_selected_db_and_data_dir() {
+    assert_sources_selected_archive(false, false);
+}
+
+#[test]
+fn sources_reingest_honors_cass_db_path() {
+    assert_sources_selected_archive(true, false);
+}
+
+#[test]
+fn sources_reingest_honors_explicit_split_data_dir() {
+    assert_sources_selected_archive(false, true);
+}
+
+/// Exercise the real CLI and archive, with the live default represented by a
+/// separate sentinel. Search cannot repair a missed or misdirected ingest.
+fn assert_sources_selected_archive(db_from_env: bool, split_data_dir: bool) {
+    use coding_agent_search::sources::sync::path_to_safe_dirname;
+    use fs2::FileExt;
+
+    let case = if split_data_dir {
+        "sources_reingest_honors_explicit_split_data_dir"
+    } else if db_from_env {
+        "sources_reingest_honors_cass_db_path"
+    } else {
+        "sources_reingest_honors_selected_db_and_data_dir"
+    };
+    let tracker = tracker_for(case);
+    let root = tempfile::tempdir().unwrap().keep();
+    let home = root.join("home");
+    let config = root.join("config");
+    let default_data = root.join("default-data");
+    let archive_dir = root.join("selected-archive");
+    let data_dir = if split_data_dir {
+        root.join("selected-assets")
+    } else {
+        archive_dir.clone()
+    };
+    let db_path = archive_dir.join("custom.db");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&default_data).unwrap();
+    fs::create_dir_all(&archive_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(home.join(".env"), "").unwrap();
+    create_sources_config(
+        &config,
+        r#"
+[[sources]]
+name = "workstation"
+type = "ssh"
+host = "operator@workstation.invalid"
+paths = ["/synthetic/.codex/sessions"]
+sync_schedule = "manual"
+"#,
+    );
+
+    let mirror_path = |data: &Path| {
+        data.join("remotes/workstation/mirror")
+            .join(path_to_safe_dirname("/synthetic/.codex/sessions"))
+            .join("rollout-selected.jsonl")
+    };
+    let seed_mirror = |path: &Path, marker: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({
+            "timestamp": "2026-09-01T00:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": marker,
+                "cwd": "/synthetic/project",
+                "cli_version": "0.42.0"
+            }
+        });
+        let message = serde_json::json!({
+            "timestamp": "2026-09-01T00:00:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": marker}]
+            }
+        });
+        fs::write(path, format!("{meta}\n{message}\n")).unwrap();
+    };
+    let default_db = default_data.join("agent_search.db");
+    seed_archive_conversation(&default_db, "codex", "defaultarchivesentinel");
+    let default_rows = agent_exclusion_archive_rows_at(&default_db);
+    let default_mirror = mirror_path(&default_data);
+    seed_mirror(&default_mirror, "defaultmirroruntouched");
+    seed_mirror(&mirror_path(&data_dir), "selectedarchivemirrorproof");
+    let default_db_before = fs::read(&default_db).unwrap();
+    let default_mirror_before = fs::read(&default_mirror).unwrap();
+    let default_members_before = directory_membership(&default_data).unwrap();
+
+    let command = |args: &[&str]| {
+        let mut command =
+            isolated_agent_exclusion_std_command(&tracker, &home, &config, &default_data);
+        command.env("CODEX_HOME", home.join(".codex"));
+        if db_from_env {
+            command.env("CASS_DB_PATH", &db_path);
+        } else {
+            command.arg("--db").arg(&db_path);
+        }
+        command.args(args);
+        if split_data_dir {
+            command.arg("--data-dir").arg(&data_dir);
+        }
+        command
+    };
+    let run = |args: &[&str], expected_code: i32| {
+        let output = util::timeout::spawn_with_timeout_or_diag(
+            command(args),
+            case,
+            Some(&data_dir),
+            std::time::Duration::from_secs(90),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "{args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+
+    // Admission must use the selected assets before any SSH attempt. PATH is
+    // empty in this isolated command environment; no fake transport is used.
+    let sync_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data_dir.join("sync-index.lock"))
+        .unwrap();
+    sync_lock.lock_exclusive().unwrap();
+    let refused_sync = run(
+        &["sources", "sync", "--source", "workstation", "--json"],
+        7,
+    );
+    assert!(
+        String::from_utf8_lossy(&refused_sync.stderr)
+            .contains("Cannot acquire or persist source sync indexing state"),
+        "{}",
+        String::from_utf8_lossy(&refused_sync.stderr)
+    );
+    assert!(!default_data.join("sync-index.lock").exists());
+    FileExt::unlock(&sync_lock).unwrap();
+
+    // The nested index must refuse the selected data directory's real lease,
+    // including a split layout, before creating either possible database.
+    let index_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data_dir.join("index-run.lock"))
+        .unwrap();
+    index_lock.lock_exclusive().unwrap();
+    let refused = run(
+        &["sources", "reingest", "--from-mirror", "--json"],
+        7,
+    );
+    let refused: Value =
+        serde_json::from_slice(&refused.stdout).expect("one JSON document on selected index refusal");
+    assert_eq!(refused["status"], "index_failed", "{refused}");
+    assert_eq!(refused["indexing"]["code"], 7, "{refused}");
+    assert_eq!(refused["data_dir"], data_dir.display().to_string());
+    assert!(!db_path.exists());
+    assert!(!data_dir.join("agent_search.db").exists());
+    FileExt::unlock(&index_lock).unwrap();
+
+    let ingested = run(
+        &["sources", "reingest", "--from-mirror", "--json"],
+        0,
+    );
+    let ingested: Value =
+        serde_json::from_slice(&ingested.stdout).expect("one JSON document after selected ingestion");
+    assert_eq!(ingested["status"], "complete", "{ingested}");
+    assert_eq!(ingested["indexing"]["success"], true, "{ingested}");
+    assert_eq!(ingested["indexing"]["messages"], 1, "{ingested}");
+    assert_eq!(ingested["data_dir"], data_dir.display().to_string());
+    assert_eq!(
+        ingested["mirror_roots"],
+        serde_json::json!([mirror_path(&data_dir).parent().unwrap().display().to_string()])
+    );
+    assert!(db_path.is_file(), "the exact selected database was not created");
+    assert!(
+        !data_dir.join("agent_search.db").exists(),
+        "nested indexing silently discarded the nonstandard selected DB name"
+    );
+
+    let found = run(
+        &[
+            "search",
+            "selectedarchivemirrorproof",
+            "--robot",
+            "--mode",
+            "lexical",
+            "--source",
+            "workstation",
+            "--no-maintenance",
+            "--no-daemon",
+        ],
+        0,
+    );
+    let found: Value = serde_json::from_slice(&found.stdout).unwrap();
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["source_id"], "workstation", "{found}");
+
+    if !db_from_env && !split_data_dir {
+        // Read-only status and doctor must inspect the same mirror and exact
+        // custom DB, not a sibling named agent_search.db or the default archive.
+        fs::write(
+            data_dir.join("sync_status.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "sources": {
+                    "workstation": {
+                        "last_sync": i64::MAX,
+                        "last_result": "success",
+                        "files_synced": 1,
+                        "bytes_transferred": 1,
+                        "duration_ms": 1
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let listed = run(&["sources", "list", "--json"], 0);
+        let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+        assert!(
+            listed["sources"][0]["sync_health"]["staleness_ms"].is_number(),
+            "{listed}"
+        );
+        let probe_path = root.join("source-doctor-probe.json");
+        fs::write(
+            &probe_path,
+            serde_json::to_vec(&serde_json::json!({
+                "host": "operator@workstation.invalid",
+                "os": "Linux",
+                "cass_version": env!("CARGO_PKG_VERSION"),
+                "remote_path": "nonempty"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut doctor = command(&["sources", "doctor", "--json"]);
+        doctor.env("CASS_TEST_SOURCES_DOCTOR_PROBE", &probe_path);
+        let diagnosed = util::timeout::spawn_with_timeout_or_diag(
+            doctor,
+            case,
+            Some(&data_dir),
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(
+            diagnosed.status.code(),
+            Some(1),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&diagnosed.stdout),
+            String::from_utf8_lossy(&diagnosed.stderr)
+        );
+        let diagnosed: Value = serde_json::from_slice(&diagnosed.stdout).unwrap();
+        assert_eq!(diagnosed["sources"][0]["state"], "stale_index", "{diagnosed}");
+
+        run(
+            &["sources", "remove", "workstation", "--purge", "--yes"],
+            0,
+        );
+        assert!(!data_dir.join("remotes/workstation").exists());
+    }
+    assert_eq!(fs::read(&default_db).unwrap(), default_db_before);
+    assert_eq!(fs::read(&default_mirror).unwrap(), default_mirror_before);
+    assert_eq!(
+        directory_membership(&default_data).unwrap(),
+        default_members_before,
+        "selected source operations wrote into the default data directory"
+    );
+    assert_eq!(agent_exclusion_archive_rows_at(&default_db), default_rows);
+    if split_data_dir {
+        assert!(!archive_dir.join("sync-index.lock").exists());
+        assert!(!archive_dir.join("remotes").exists());
+    }
     tracker.complete();
 }
 

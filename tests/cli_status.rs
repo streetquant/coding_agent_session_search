@@ -138,6 +138,8 @@ fn isolated_cass_cmd(temp_home: &Path) -> Command {
     cmd.env("XDG_DATA_HOME", temp_home.join(".local/share"));
     cmd.env("XDG_CONFIG_HOME", temp_home.join(".config"));
     cmd.env("CODEX_HOME", temp_home.join(".codex"));
+    cmd.env("CASS_CLOUDMCP_DATA_ROOT", temp_home.join("no-cloudmcp"));
+    cmd.env("CASS_OPENWEBUI_DATA_ROOT", temp_home.join("no-openwebui"));
     cmd
 }
 
@@ -294,8 +296,11 @@ fn status_source_scan_currency_reports_overdue_disabled_unknown_and_noop() {
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("CODEX_HOME", home.join(".codex"))
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", home.join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", home.join("no-openwebui"))
             .env("CASS_DATA_DIR", &data)
             .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
             .env("CASS_IGNORE_SOURCES_CONFIG", "1")
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
             .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
@@ -720,8 +725,11 @@ fn status_and_health_json_original_codex_full_plain_append_and_noop() {
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("CODEX_HOME", home.join(".codex"))
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", home.join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", home.join("no-openwebui"))
             .env("CASS_DATA_DIR", &data)
             .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
             .env("CASS_IGNORE_SOURCES_CONFIG", "1")
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
             .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
@@ -897,8 +905,11 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
                 .env("XDG_CACHE_HOME", home.join(".cache"))
                 .env("CODEX_HOME", home.join(".codex"))
                 .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", home.join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", home.join("no-openwebui"))
                 .env("CASS_DATA_DIR", &data)
                 .env("CASS_AUTO_REFRESH", "0")
+                .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
                 .env("CASS_IGNORE_SOURCES_CONFIG", "1")
                 .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
                 .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
@@ -1003,7 +1014,7 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
         assert_eq!(
             storage
                 .raw()
-                .execute("UPDATE messages SET content = 'raw replacement body' WHERE idx = 0")
+                .execute("UPDATE conversations SET title = 'raw replacement title'")
                 .unwrap(),
             1
         );
@@ -1052,6 +1063,13 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
         let aged_scan = FrankenStorage::now_millis().saturating_sub(3_600_000);
         storage.set_last_scan_ts(aged_scan).unwrap();
         storage.close_without_checkpoint().unwrap();
+        // Backdating canonical metadata invalidates the lexical source-epoch
+        // proof; rebuild only the derived asset so healthy=true while the
+        // source-scan watermark stays overdue (same pattern as line 531).
+        cass()
+            .args(["index", "--force-rebuild", "--json", "--no-progress-events"])
+            .assert()
+            .success();
         let status = cass().args(["status", "--json"]).output().unwrap();
         assert!(status.status.success(), "{status:?}");
         let status: Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -1068,7 +1086,7 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
                 .as_array()
                 .is_some_and(|warnings| warnings.iter().any(|warning| warning
                     .as_str()
-                    .is_some_and(|warning| warning.contains("source scan is overdue")))),
+                    .is_some_and(|warning| warning.to_ascii_lowercase().contains("source scan is overdue")))),
             "{status}"
         );
         assert!(
@@ -1078,6 +1096,414 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
             "{status}"
         );
     }
+}
+
+/// GH #578: while watch replay debt is pending, status and triage must name a
+/// command that can clear it. A plain `cass index` succeeds and leaves the
+/// debt in place; the next `--watch-once` of a path in that source replays it.
+/// The debt row is the exact record an interrupted watch of this Claude root
+/// leaves behind, written while no cass process runs.
+#[test]
+fn pending_watch_replay_hint_names_a_command_that_clears_it() {
+    use serde_json::Value;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("cass-gh578-replay-hint-")
+        .tempdir()
+        .unwrap();
+    let home = tmp.path();
+    // Do not let dotenv search ancestors of the private HOME.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(home.join(".env"))
+        .unwrap();
+    let data = home.join("data");
+    let source = home.join(".claude/projects/health/session.jsonl");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(
+        &source,
+        include_str!("fixtures/claude_code_real/projects/-test-project/agent-test123.jsonl"),
+    )
+    .unwrap();
+    let cass = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", home.join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", home.join("no-openwebui"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            // The fixture is seconds old. Inside the active-session window
+            // watch-once treats it as still being written and keeps the debt.
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
+            .env("FRANKENSEARCH_MODEL_DIR", "")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(Duration::from_secs(30));
+        cmd
+    };
+    let index = |watch_once: Option<&Path>, full: bool| {
+        let mut cmd = cass();
+        cmd.args(["index", "--json", "--no-progress-events"]);
+        if full {
+            cmd.arg("--full");
+        }
+        if let Some(path) = watch_once {
+            cmd.arg("--watch-once").arg(path);
+        }
+        cmd.output().unwrap()
+    };
+    let payload = |command: &str| -> Value {
+        let output = cass().args([command, "--json"]).output().unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{command}: {error}: {output:?}"))
+    };
+    let assert_replay_hint = |phase: &str| {
+        let status = payload("status");
+        assert_eq!(
+            status["pending"]["lexical_replay"], true,
+            "{phase}: watch replay debt must still be pending: {status}"
+        );
+        for (command, state) in [("status", status), ("triage", payload("triage"))] {
+            let action = state["recommended_action"].as_str().unwrap_or_default();
+            assert!(
+                action.contains("cass index --full")
+                    && action.contains("cass index --watch-once")
+                    && !action.contains("to refresh the index"),
+                "{phase}: {command} must name a command that clears watch replay debt: {state}"
+            );
+        }
+    };
+
+    let full = index(None, true);
+    assert!(full.status.success(), "full: {full:?}");
+    {
+        use coding_agent_search::franken_sync::compat::ConnectionExt;
+        use coding_agent_search::storage::sqlite::FrankenStorage;
+        let root = fs::canonicalize(home.join(".claude/projects")).unwrap();
+        // WatchLexicalReplayDebt serializes its fields in declaration order,
+        // and its key is the BLAKE3 hash of exactly that value.
+        let value = format!(
+            r#"{{"connector":"cd","source_id":"local","path":{}}}"#,
+            serde_json::to_string(&root).unwrap()
+        );
+        let key = format!(
+            "watch_lexical_replay_v1:{}",
+            blake3::hash(value.as_bytes()).to_hex()
+        );
+        let storage = FrankenStorage::open(&data.join("agent_search.db")).unwrap();
+        storage
+            .raw()
+            .execute_compat(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                coding_agent_search::franken_sync::params![key.as_str(), value.as_str()],
+            )
+            .unwrap();
+        storage.close().unwrap();
+    }
+    assert_replay_hint("interrupted watch debt");
+
+    let plain = index(None, false);
+    assert!(plain.status.success(), "plain: {plain:?}");
+    assert_replay_hint("after a plain cass index");
+
+    // The debt names the whole source root. A watch-once narrowed to one
+    // session file cannot discharge it, which is why the hint asks for the
+    // root directory.
+    let single_file = index(Some(&source), false);
+    assert!(
+        single_file.status.success(),
+        "file watch-once: {single_file:?}"
+    );
+    assert_replay_hint("after a watch-once of one session file");
+
+    let replayed = index(Some(&home.join(".claude/projects")), false);
+    assert!(replayed.status.success(), "root watch-once: {replayed:?}");
+    let status = payload("status");
+    assert_eq!(status["pending"]["lexical_replay"], false, "{status}");
+    assert!(
+        !status["recommended_action"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cass index --watch-once"),
+        "{status}"
+    );
+}
+
+/// GH #578: an agent that runs the first writing entry of `recommended_commands`
+/// until status settles must clear pending watch replay. A plain `cass index`
+/// never clears it, so a list that offers one keeps such an agent looping.
+/// The archive holds an OpenCode database and a Claude Code root, each with
+/// the exact debt row an interrupted watch of that source leaves behind.
+#[test]
+fn pending_watch_replay_recommended_commands_clear_it_when_followed() {
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use coding_agent_search::franken_sync::{Connection, params};
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+    use serde_json::Value;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("cass-gh578-replay-commands-")
+        .tempdir()
+        .unwrap();
+    let home = tmp.path();
+    // Do not let dotenv search ancestors of the private HOME.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(home.join(".env"))
+        .unwrap();
+    let data = home.join("data");
+    let claude_root = home.join(".claude/projects");
+    let session = claude_root.join("health/session.jsonl");
+    fs::create_dir_all(session.parent().unwrap()).unwrap();
+    fs::write(
+        &session,
+        include_str!("fixtures/claude_code_real/projects/-test-project/agent-test123.jsonl"),
+    )
+    .unwrap();
+    // An OpenCode 1.2+ store with one session, in its default location.
+    let opencode_db = home.join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(opencode_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(opencode_db.to_string_lossy().as_ref()).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT, title TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+             );
+             CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL,
+                time_created INTEGER, time_updated INTEGER
+             );
+             CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                data TEXT NOT NULL, time_created INTEGER, time_updated INTEGER
+             );",
+        )
+        .unwrap();
+        let timestamp = 1_767_225_600_000_i64;
+        conn.execute_compat(
+            "INSERT INTO session VALUES ('ses-gh578', 'project', 'gh578', '/work', ?1, ?1)",
+            params![timestamp],
+        )
+        .unwrap();
+        conn.execute_compat(
+            "INSERT INTO message VALUES ('msg-gh578', 'ses-gh578', ?1, ?2, ?2)",
+            params![
+                json!({"role": "user", "time": {"created": timestamp}}).to_string(),
+                timestamp
+            ],
+        )
+        .unwrap();
+        conn.execute_compat(
+            "INSERT INTO part VALUES ('prt-gh578', 'msg-gh578', 'ses-gh578', ?1, ?2, ?2)",
+            params![
+                json!({"type": "text", "text": "cassgh578opencodereplay"}).to_string(),
+                timestamp
+            ],
+        )
+        .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    let cass = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", home.join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", home.join("no-openwebui"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            // The fixtures are seconds old. Inside the active-session window
+            // watch-once treats them as still being written and keeps the debt.
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
+            .env("FRANKENSEARCH_MODEL_DIR", "")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(Duration::from_secs(60));
+        cmd
+    };
+    let status = || -> Value {
+        let output = cass().args(["status", "--json"]).output().unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("status: {error}: {output:?}"))
+    };
+
+    let full = cass()
+        .args(["index", "--full", "--json", "--no-progress-events"])
+        .output()
+        .unwrap();
+    assert!(full.status.success(), "initial full index: {full:?}");
+    let claude_root = fs::canonicalize(&claude_root).unwrap();
+    let opencode_db = fs::canonicalize(&opencode_db).unwrap();
+    {
+        // WatchLexicalReplayDebt serializes its fields in declaration order
+        // (connector code, source id, path), and its key is the BLAKE3 hash
+        // of exactly that value.
+        let storage = FrankenStorage::open(&data.join("agent_search.db")).unwrap();
+        for (connector, root) in [("cd", &claude_root), ("oc", &opencode_db)] {
+            let value = format!(
+                r#"{{"connector":"{connector}","source_id":"local","path":{}}}"#,
+                serde_json::to_string(root).unwrap()
+            );
+            let key = format!(
+                "watch_lexical_replay_v1:{}",
+                blake3::hash(value.as_bytes()).to_hex()
+            );
+            storage
+                .raw()
+                .execute_compat(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key.as_str(), value.as_str()],
+                )
+                .unwrap();
+        }
+        storage.close().unwrap();
+    }
+    let pending = status();
+    assert_eq!(pending["pending"]["lexical_replay"], true, "{pending}");
+
+    // Follow the list the way an agent does: run its first command that is
+    // not a read-only probe, then read status again.
+    let mut followed: Vec<String> = Vec::new();
+    let mut settled = None;
+    for _ in 0..4 {
+        let state = status();
+        if state["pending"]["lexical_replay"] == false {
+            settled = Some(state);
+            break;
+        }
+        let commands = state["recommended_commands"]
+            .as_array()
+            .unwrap_or_else(|| panic!("recommended_commands missing: {state}"));
+        let next = commands
+            .iter()
+            .find(|command| command["safety"] != "read-only")
+            .unwrap_or_else(|| panic!("no writing command to follow: {state}"));
+        let line = next["command"].as_str().unwrap();
+        let argv = shell_words::split(line).unwrap();
+        assert_eq!(argv.first().map(String::as_str), Some("cass"), "{line}");
+        let output = cass().args(&argv[1..]).output().unwrap();
+        assert!(output.status.success(), "{line}: {output:?}");
+        followed.push(next["id"].as_str().unwrap_or_default().to_string());
+    }
+    let settled = settled.unwrap_or_else(|| {
+        panic!(
+            "following recommended_commands must clear watch replay debt; \
+             ran {followed:?} and it is still pending: {}",
+            status()
+        )
+    });
+    assert!(
+        settled["recommended_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| ![
+                "finish-watch-replay-full",
+                "replay-watch-root",
+                "verify-watch-replay"
+            ]
+            .contains(&command["id"].as_str().unwrap_or_default())),
+        "{settled}"
+    );
+    // A full scan acknowledges the OpenCode database's debt; the Claude
+    // root needs a watch-once of that whole root.
+    assert_eq!(
+        followed,
+        ["finish-watch-replay-full", "replay-watch-root"],
+        "{settled}"
+    );
+
+    let roots = pending["pending"]["lexical_replay_roots"]
+        .as_array()
+        .unwrap_or_else(|| panic!("pending roots missing: {pending}"));
+    let mut listed: Vec<(String, String, bool)> = roots
+        .iter()
+        .map(|root| {
+            assert_eq!(root["source_id"], "local", "{root}");
+            (
+                root["connector"].as_str().unwrap().to_string(),
+                root["path"].as_str().unwrap().to_string(),
+                root["full_index_clears"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            (
+                "claude".to_string(),
+                claude_root.display().to_string(),
+                false
+            ),
+            (
+                "opencode".to_string(),
+                opencode_db.display().to_string(),
+                true
+            ),
+        ],
+        "{pending}"
+    );
+    let commands = pending["recommended_commands"].as_array().unwrap();
+    let ids: Vec<&str> = commands
+        .iter()
+        .map(|command| command["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "finish-watch-replay-full",
+            "replay-watch-root",
+            "verify-watch-replay"
+        ],
+        "{pending}"
+    );
+    assert!(
+        shell_words::split(commands[1]["command"].as_str().unwrap())
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair[0] == "--watch-once" && Path::new(&pair[1]) == claude_root.as_path()),
+        "{pending}"
+    );
+    assert_eq!(
+        settled["pending"]["lexical_replay_roots"],
+        Value::Null,
+        "{settled}"
+    );
 }
 
 #[test]
@@ -1514,8 +1940,11 @@ fn status_and_health_json_escalate_recent_ingest_quarantine_bursts() {
             .env("XDG_CONFIG_HOME", test_home.path().join(".config"))
             .env("CODEX_HOME", test_home.path().join(".codex"))
             .env("CLAUDE_CONFIG_DIR", test_home.path().join(".claude"))
+            .env("CASS_CLOUDMCP_DATA_ROOT", test_home.path().join("no-cloudmcp"))
+            .env("CASS_OPENWEBUI_DATA_ROOT", test_home.path().join("no-openwebui"))
             .env("CASS_DATA_DIR", &data_dir)
             .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
             .env("CASS_IGNORE_SOURCES_CONFIG", "1")
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
             .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
@@ -2392,7 +2821,7 @@ fn status_surfaces_overdue_source_scan_as_warning_not_health_bit() {
             .as_array()
             .is_some_and(|warnings| warnings.iter().any(|warning| warning
                 .as_str()
-                .is_some_and(|warning| warning.contains("source scan is overdue")))),
+                .is_some_and(|warning| warning.to_ascii_lowercase().contains("source scan is overdue")))),
         "{payload}"
     );
     // The healthy bit keeps its index/archive meaning: this archive has no

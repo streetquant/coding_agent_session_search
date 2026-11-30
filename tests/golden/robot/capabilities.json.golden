@@ -81,6 +81,7 @@
     "crush",
     "hermes",
     "shelley",
+    "zcode",
     "kilo",
     "cloudmcp",
     "openwebui"
@@ -2292,8 +2293,31 @@
     },
     {
       "name": "sessions",
-      "description": "List recent sessions, with optional workspace/current-session filtering",
+      "description": "List recent sessions or resolve exact session IDs and harness URIs",
       "arguments": [
+        {
+          "name": "id",
+          "description": "Resolve an external session ID or URI (repeatable; matches metadata, not message text)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "agent",
+          "description": "Filter to this agent/provider (repeatable)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "source",
+          "description": "Exact source_id from search output (e.g. 'local', 'work-laptop')",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
         {
           "name": "workspace",
           "description": "Filter to sessions for this workspace/project directory",
@@ -2343,7 +2367,7 @@
         },
         {
           "name": "limit",
-          "description": "Maximum sessions to return (defaults: 10, or 1 with --current)",
+          "description": "Maximum sessions to return (defaults: all ID matches, otherwise 10, or 1 with --current)",
           "arg_type": "option",
           "value_type": "integer",
           "required": false
@@ -2584,8 +2608,28 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "include-skills",
-          "description": "Include skill content in export (default: stripped for privacy)",
+          "description": "Include the full content of injected skills",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-system-reminders",
+          "description": "Include injected system reminders and hook metadata",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -2671,6 +2715,16 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "show-timestamps",
           "description": "Show message timestamps; `--show-timestamps=false` hides them (default: true)",
           "arg_type": "option",
@@ -2694,7 +2748,17 @@
         },
         {
           "name": "include-skills",
-          "description": "Include skill content in export (default: stripped for privacy). Skills injected by Claude Code/Codex contain proprietary SKILL.md content that should not appear in shared/published exports",
+          "description": "Include the full content of injected skills",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-system-reminders",
+          "description": "Include injected system reminders and hook metadata",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -4496,6 +4560,19 @@
     {
       "name": "CASS_AIDER_DATA_ROOT",
       "description": "Override Aider session discovery root."
+    },
+    {
+      "name": "ZCODE_SESSION_DB_PATH",
+      "description": "Override the ZCode CLI/Desktop session database; takes precedence over ZCODE_SESSION_DB and storage configuration."
+    },
+    {
+      "name": "ZCODE_SESSION_DB",
+      "description": "Fallback ZCode session database override when ZCODE_SESSION_DB_PATH is unset."
+    },
+    {
+      "name": "ZCODE_STORAGE_DIR",
+      "default": "~/.zcode",
+      "description": "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base."
     },
     {
       "name": "CASS_OMP_DATA_ROOT",

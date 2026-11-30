@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{RawMirrorCaptureInput, RawMirrorCapturePaused, RawMirrorCaptureRecord};
+use super::{RawMirrorCaptureInput, RawMirrorCapturePaused};
 use crate::search::semantic_manifest::{persist_named_temp, sync_parent_directory};
 
 const CAPTURE_REPORT_FILE: &str = "raw-mirror-capture.json";
@@ -94,9 +94,12 @@ impl CaptureReceipt {
 
 struct CaptureRunState {
     receipt: CaptureReceipt,
-    // Only digests live in memory. Neither source identities nor their hashes
-    // belong in the on-disk receipt or in stderr diagnostics.
+    // Digests stay in memory. A later success clears pending recovery work
+    // without erasing the count of unique budget refusals in this run.
     sources: HashSet<[u8; 32]>,
+    refused_remote_origins: HashSet<blake3::Hash>,
+    pending: HashSet<[u8; 32]>,
+    pending_overflowed: bool,
     last_write: Option<Instant>,
     write_failure_reported: bool,
 }
@@ -130,6 +133,9 @@ impl CaptureRunState {
                 last_pause: None,
             },
             sources: HashSet::new(),
+            refused_remote_origins: HashSet::new(),
+            pending: HashSet::new(),
+            pending_overflowed: false,
             last_write: None,
             write_failure_reported: false,
         }
@@ -282,37 +288,91 @@ impl Drop for CaptureRunGuard {
     }
 }
 
-pub(super) fn observe_capture_result(
-    input: &RawMirrorCaptureInput<'_>,
-    result: &anyhow::Result<RawMirrorCaptureRecord>,
-) {
-    let Some(paused) = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<RawMirrorCapturePaused>())
-    else {
-        return;
-    };
-    let Some(state) = active_capture_run(input.data_dir) else {
-        return;
-    };
+fn capture_identity(provider: &str, source_id: &str, path: &Path) -> [u8; 32] {
     let mut identity = blake3::Hasher::new();
     for component in [
-        input.provider.as_bytes(),
-        input.source_id.as_bytes(),
-        input.source_path.as_os_str().as_encoded_bytes(),
+        provider.as_bytes(),
+        source_id.as_bytes(),
+        path.as_os_str().as_encoded_bytes(),
     ] {
         identity.update(&(component.len() as u64).to_le_bytes());
         identity.update(component);
     }
-    let mut state = state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *identity.finalize().as_bytes()
+}
+
+/// Parser and sync receipts may certify canonical rows after a budget refusal,
+/// but must still allow the refused recovery bytes to be captured later.
+pub(crate) fn capture_refused_for_origin(data_dir: &Path, source_id: &str) -> bool {
+    active_capture_run(data_dir).is_some_and(|state| {
+        let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending_overflowed
+            || !state.receipt.skipped_sources_exact
+            || state.refused_remote_origins.contains(&blake3::hash(source_id.as_bytes()))
+    })
+}
+
+pub(crate) fn capture_refused_for_source(
+    data_dir: &Path,
+    provider: &str,
+    source_id: &str,
+    path: &Path,
+) -> bool {
+    active_capture_run(data_dir).is_some_and(|state| {
+        let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending_overflowed || !state.receipt.skipped_sources_exact {
+            return true;
+        }
+        !state.pending.is_empty()
+            && state.pending.contains(&capture_identity(provider, source_id, path))
+    })
+}
+
+pub(super) fn observe_capture_result(
+    input: &RawMirrorCaptureInput<'_>,
+    error: Option<&anyhow::Error>,
+) {
+    let Some(state) = active_capture_run(input.data_dir) else {
+        return;
+    };
+    let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if state.receipt.completed {
         return;
     }
+    let Some(error) = error else {
+        if !state.pending.is_empty() {
+            state.pending.remove(&capture_identity(
+                input.provider, input.source_id, input.source_path,
+            ));
+        }
+        return;
+    };
+    let paused = error.downcast_ref::<RawMirrorCapturePaused>();
+    // A later write/open failure can strand the same source after a budget
+    // recovers. Only typed filesystem failures or admission refusals require
+    // another capture; policy exclusions and disabled capture stay opt-outs.
+    if paused.is_none() && !error.is::<std::io::Error>() {
+        return;
+    }
+    if input.origin_kind == "ssh" {
+        let origin = blake3::hash(input.source_id.as_bytes());
+        if state.refused_remote_origins.len() < CAPTURE_SOURCE_LIMIT {
+            state.refused_remote_origins.insert(origin);
+        } else if !state.refused_remote_origins.contains(&origin) {
+            state.pending_overflowed = true;
+        }
+    }
+    let identity = capture_identity(input.provider, input.source_id, input.source_path);
+    if state.pending.len() < CAPTURE_SOURCE_LIMIT {
+        state.pending.insert(identity);
+    } else if !state.pending.contains(&identity) {
+        state.pending_overflowed = true;
+    }
+    let Some(paused) = paused else {
+        return;
+    };
     let first = !state.receipt.capture_paused;
-    state.observe(*identity.finalize().as_bytes(), *paused);
+    state.observe(identity, *paused);
     if first
         || state
             .last_write
@@ -566,7 +626,7 @@ mod tests {
             source_path: source,
             db_links: &[],
         };
-        observe_capture_result(&input, &Err(paused(bytes).into()));
+        observe_capture_result(&input, Some(&paused(bytes).into()));
     }
 
     #[test]
@@ -587,6 +647,10 @@ mod tests {
             &source,
             7,
         );
+        assert!(capture_refused_for_source(data.path(), "private-provider", "private-origin", &source));
+        assert!(!capture_refused_for_source(data.path(), "other-provider", "private-origin", &source));
+        assert!(!capture_refused_for_source(data.path(), "private-provider", "other-origin", &source));
+        assert!(!capture_refused_for_origin(data.path(), "private-origin"));
         let first = read_capture_receipt(data.path()).unwrap();
         assert_eq!(
             first.pause_attempts, 1,
@@ -657,6 +721,50 @@ mod tests {
                 .unwrap()
                 .contains("requested reservation bytes")
         );
+    }
+
+    #[test]
+    fn gh542_remote_budget_refusal_invalidates_only_its_origin() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = begin_capture_run(data.path());
+        let input = RawMirrorCaptureInput {
+            data_dir: data.path(),
+            provider: "codex",
+            source_id: "mirror-a",
+            origin_kind: "ssh",
+            origin_host: None,
+            source_path: Path::new("rollout.jsonl"),
+            db_links: &[],
+        };
+        observe_capture_result(&input, Some(&paused(1).into()));
+        assert!(capture_refused_for_origin(data.path(), "mirror-a"));
+        assert!(!capture_refused_for_origin(data.path(), "mirror-b"));
+    }
+
+    #[test]
+    fn gh542_io_failure_requires_recapture_without_inventing_budget_refusals() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = begin_capture_run(data.path());
+        let path = data.path().join("rollout.jsonl");
+        let input = RawMirrorCaptureInput {
+            data_dir: data.path(),
+            provider: "codex",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &path,
+            db_links: &[],
+        };
+        let pending = || capture_refused_for_source(data.path(), "codex", "local", &path);
+        let error = anyhow::Error::new(std::io::Error::other("mirror write failed"))
+            .context("publishing the raw copy");
+        observe_capture_result(&input, Some(&error));
+        assert!(pending());
+        assert_eq!(read_capture_receipt(data.path()).unwrap().pause_attempts, 0);
+        observe_capture_result(&input, None);
+        assert!(!pending());
+        observe_capture_result(&input, Some(&anyhow::anyhow!("source deliberately omitted")));
+        assert!(!pending());
     }
 
     #[test]

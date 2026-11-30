@@ -139,6 +139,212 @@ fn create_drizzle_opencode_db(path: &Path) -> Connection {
     conn
 }
 
+// The child owns its OpenCode environment. Changing the parent environment
+// would race other libtest threads that resolve the same default database.
+#[test]
+fn named_local_opencode_source_is_scoped_to_its_configured_roots() -> anyhow::Result<()> {
+    use coding_agent_search::connectors::{ScanRoot, get_connector_factories};
+
+    const FIXTURE: &str = "CASS_TEST_OPENCODE_NAMED_LOCAL_FIXTURE";
+    let Some(dir) = std::env::var_os(FIXTURE) else {
+        let fixture = TempDir::new()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "named_local_opencode_source_is_scoped_to_its_configured_roots",
+            ])
+            .env(FIXTURE, fixture.path())
+            .env("HOME", fixture.path())
+            .env("USERPROFILE", fixture.path())
+            .env("XDG_DATA_HOME", fixture.path().join("xdg"))
+            .env("XDG_CONFIG_HOME", fixture.path().join("config"))
+            .env("APPDATA", fixture.path().join("appdata"))
+            .env("LOCALAPPDATA", fixture.path().join("local"))
+            .env("OPENCODE_SQLITE_DB", fixture.path().join("default.db"))
+            .env_remove("OPENCODE_STORAGE_ROOT")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        anyhow::ensure!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let selected = dir.join("backup");
+    fs::create_dir(&selected)?;
+    let selected_db = selected.join("opencode.db");
+    for (db, id) in [
+        (dir.join("default.db"), "default"),
+        (selected_db.clone(), "selected"),
+    ] {
+        let conn = create_drizzle_opencode_db(&db);
+        conn.execute_compat(
+            "INSERT INTO session VALUES (?1, 'project', 'slug', '/work', 'title', 'v1', 1234, 1234)",
+            params![id],
+        )?;
+        conn.execute_compat(
+            "INSERT INTO message VALUES ('msg', ?1, 1234, 1234, '{\"role\":\"user\"}')",
+            params![id],
+        )?;
+        conn.execute_compat(
+            "INSERT INTO part VALUES ('part', 'msg', ?1, 1234, 1234, '{\"type\":\"text\",\"text\":\"marker\"}')",
+            params![id],
+        )?;
+    }
+
+    let connector = get_connector_factories()
+        .into_iter()
+        .find(|(name, _)| *name == "opencode")
+        .expect("OpenCode factory")
+        .1();
+    let empty = dir.join("other");
+    fs::create_dir(&empty)?;
+    let default = ScanContext::local_default(empty.clone(), None);
+    let ordinary = connector.scan(&default)?;
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(ordinary[0].external_id.as_deref(), Some("default"));
+
+    // A targeted retry of one database with the ordinary local source ID
+    // must not read the unrelated default.db exposed to this process.
+    let explicit = ScanContext::with_roots(
+        selected_db.clone(),
+        vec![ScanRoot::local(selected_db.clone())],
+        None,
+    );
+    let files = connector.discover_source_files(&explicit)?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].source_path, selected_db);
+    assert_eq!(files[0].origin, explicit.scan_roots[0].origin);
+    let conversations = connector.scan(&explicit)?;
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
+
+    for path in [selected.clone(), selected_db.clone(), empty.clone()] {
+        let mut root = ScanRoot::local(path.clone());
+        root.origin.source_id = "local-backup".into();
+        let scoped = ScanContext::with_roots(path.clone(), vec![root.clone()], None);
+        let sources = connector.discover_source_files(&scoped)?;
+        let conversations = connector.scan(&scoped)?;
+        if path == empty {
+            assert!(sources.is_empty());
+            assert!(conversations.is_empty());
+        } else {
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].source_path, selected_db);
+            assert_eq!(sources[0].origin, root.origin);
+            assert_eq!(conversations.len(), 1);
+            assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
+        }
+    }
+    // A caller explicitly combining named and default local inputs retains
+    // both stores. A real SSH root already disables the ambient fallback.
+    let mut named = ScanRoot::local(selected);
+    named.origin.source_id = "local-backup".into();
+    for (origin, expected) in [
+        (coding_agent_search::connectors::Origin::local(), 2),
+        (coding_agent_search::connectors::Origin::remote("mirror"), 1),
+    ] {
+        let mut other = ScanRoot::local(empty.clone());
+        other.origin = origin;
+        let ctx = ScanContext::with_roots(empty.clone(), vec![named.clone(), other], None);
+        let sources = connector.discover_source_files(&ctx)?;
+        assert_eq!(sources.len(), expected);
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.source_path == selected_db && source.origin == named.origin)
+        );
+        assert_eq!(connector.scan(&ctx)?.len(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_opencode_wal_watch_indexes_a_commit_with_unchanged_main_file() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    let home = TempDir::new()?;
+    let store = home.path().join(".local/share/opencode");
+    fs::create_dir_all(&store)?;
+    let database = store.join("opencode.db");
+    let writer = create_drizzle_opencode_db(&database);
+    writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+
+    let append_session = |id: &str| -> anyhow::Result<()> {
+        writer.execute_compat(
+            "INSERT INTO session VALUES (?1, 'project', 'slug', '/work', 'history', 'v1', 1234, 1234)",
+            params![id],
+        )?;
+        writer.execute_compat(
+            "INSERT INTO message VALUES (?1, ?1, 1234, 1234, '{\"role\":\"user\"}')",
+            params![id],
+        )?;
+        let text = serde_json::json!({"type": "text", "text": id}).to_string();
+        writer.execute_compat(
+            "INSERT INTO part VALUES (?1, ?1, ?1, 1234, 1234, ?2)",
+            params![id, text],
+        )?;
+        Ok(())
+    };
+    let command = || {
+        let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PATH", "")
+            .env("APPDATA", home.path().join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.path().join("AppData/Local"))
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("CASS_DATA_DIR", home.path().join("cass-data"))
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .env("RAYON_NUM_THREADS", "2")
+            .current_dir(home.path())
+            .timeout(Duration::from_secs(120));
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        cmd
+    };
+    let hits = |needle: &str| -> anyhow::Result<Vec<serde_json::Value>> {
+        let out = command()
+            .args(["search", needle, "--mode", "lexical", "--json", "--no-maintenance"])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "search failed: {out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        Ok(body["hits"].as_array().expect("search hit array").clone())
+    };
+
+    append_session("firstopencodewalneedle")?;
+    command().args(["index", "--full", "--json"]).assert().success();
+    assert_eq!(hits("firstopencodewalneedle")?.len(), 1);
+
+    let main_before = (fs::read(&database)?, fs::metadata(&database)?.modified()?);
+    let wal = store.join("opencode.db-wal");
+    append_session("secondopencodewalneedle")?;
+    assert!(fs::metadata(&wal)?.len() > 32);
+    assert_eq!((fs::read(&database)?, fs::metadata(&database)?.modified()?), main_before);
+    assert!(hits("secondopencodewalneedle")?.is_empty());
+    command()
+        .args(["index", "--watch-once"])
+        .arg(&wal)
+        .args(["--json", "--no-progress-events"])
+        .assert()
+        .success();
+    let found = hits("secondopencodewalneedle")?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["agent"], "opencode");
+    assert_eq!(found[0]["content"], "secondopencodewalneedle");
+    assert_eq!(hits("firstopencodewalneedle")?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn opencode_parses_json_fixture() {
     let fixture_root = PathBuf::from("tests/fixtures/opencode_json");

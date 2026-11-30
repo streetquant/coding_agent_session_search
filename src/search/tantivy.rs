@@ -9,7 +9,8 @@ use crate::evidence_bundle::{
     EvidenceBundleKind, EvidenceBundleManifest,
 };
 use crate::model::conversation_packet::{
-    ConversationPacket, ConversationPacketMessage, ConversationPacketProvenance,
+    ConversationPacket, ConversationPacketBuilder, ConversationPacketMessage,
+    ConversationPacketProvenance,
 };
 use crate::search::canonicalize::is_hard_message_noise;
 use crate::sources::provenance::LOCAL_SOURCE_ID;
@@ -309,47 +310,30 @@ fn push_cass_document_into_pending(
 
 /// Build the per-document context the lexical sink needs from a
 /// [`ConversationPacket`]. Packet builders (raw scan + canonical replay)
-/// already normalized identity, provenance, metadata, and timestamps, so
-/// the lexical builder no longer has to re-walk the raw connector
-/// payload (`coding_agent_session_search-ibuuh.32`). We re-derive
-/// `source_id`/`origin_kind`/`origin_host` from `metadata.cass.origin`
-/// whenever a normalized scan embedded it (rather than trusting
-/// `packet.payload.provenance` blindly) so the packet pipeline produces
-/// byte-identical CassDocuments to the legacy `cass_doc_context` path
-/// — that's the equivalence gate covered by
-/// `packet_driven_lexical_pipeline_matches_legacy_for_normalized_conv`.
-/// Canonical-replay contracts carry no metadata origin at all, so they
-/// fall back to the packet's already-normalized provenance: the lexical
-/// producer builds every document identity from that same provenance,
-/// and a mismatch here would report stable canonical rows as drift.
+/// already normalized identity and timestamps. Canonical replay also carries
+/// authoritative provenance from the archive and source registry: its optional
+/// metadata can be absent or stale, so it cannot override that identity. Raw
+/// connector packets retain the legacy metadata-based normalization contract.
 fn cass_doc_context_from_packet(packet: &ConversationPacket) -> CassDocContext {
     let payload = &packet.payload;
     let metadata = &payload.metadata_json;
     let cass_origin = metadata.get("cass").and_then(|c| c.get("origin"));
-    let (raw_source_id, raw_origin_kind, origin_host) = match cass_origin {
-        Some(origin) => (
-            origin
-                .get("source_id")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            origin
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            normalized_index_origin_host(origin.get("host").and_then(|v| v.as_str())),
+    let (raw_source_id, raw_origin_kind, raw_origin_host) = match packet.diagnostics.builder {
+        ConversationPacketBuilder::CanonicalReplay => (
+            Some(payload.provenance.source_id.as_str()),
+            Some(payload.provenance.origin_kind.as_str()),
+            payload.provenance.origin_host.as_deref(),
         ),
-        None => (
-            Some(payload.provenance.source_id.clone()),
-            Some(payload.provenance.origin_kind.clone()),
-            normalized_index_origin_host(payload.provenance.origin_host.as_deref()),
+        ConversationPacketBuilder::RawConnectorScan => (
+            cass_origin.and_then(|origin| origin.get("source_id")?.as_str()),
+            cass_origin.and_then(|origin| origin.get("kind")?.as_str()),
+            cass_origin.and_then(|origin| origin.get("host")?.as_str()),
         ),
     };
-    let source_id = normalized_index_source_id(
-        raw_source_id.as_deref(),
-        raw_origin_kind.as_deref(),
-        origin_host.as_deref(),
-    );
-    let origin_kind = normalized_index_origin_kind(&source_id, raw_origin_kind.as_deref());
+    let origin_host = normalized_index_origin_host(raw_origin_host);
+    let source_id =
+        normalized_index_source_id(raw_source_id, raw_origin_kind, origin_host.as_deref());
+    let origin_kind = normalized_index_origin_kind(&source_id, raw_origin_kind);
 
     CassDocContext {
         agent: payload.identity.agent_slug.clone(),
@@ -393,6 +377,33 @@ fn cass_document_for_packet_message(
         origin_kind: context.origin_kind.clone(),
         origin_host: context.origin_host.clone(),
     })
+}
+
+/// What packet reconciliation writes for one message: the document it
+/// upserts, or the identity it removes because the message is hard noise.
+// A projection lives at most for one bounded packet chunk. Boxing the
+// document would add a heap allocation per indexed message on ingest.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PacketMessageProjection {
+    Document(FsCassDocument),
+    Removal(String),
+}
+
+fn project_packet_message(
+    context: &CassDocContext,
+    msg: &ConversationPacketMessage,
+) -> PacketMessageProjection {
+    match cass_document_for_packet_message(context, msg) {
+        Some(doc) => PacketMessageProjection::Document(doc),
+        None => PacketMessageProjection::Removal(cass_document_identity(
+            &context.source_id,
+            frankensearch::quill::cass::CassConversationKey {
+                source_path: &context.source_path,
+                id: context.conversation_id,
+            },
+            msg.idx.max(0) as u64,
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -940,6 +951,10 @@ pub(crate) struct OpenedLexicalIndex {
     pub(crate) path: PathBuf,
     pub(crate) reader: Option<(frankensearch::quill::QuillSearchIndex, Fields)>,
     pub(crate) federated_readers: Option<Vec<(frankensearch::quill::QuillSearchIndex, Fields)>>,
+    /// Capture before opening retained readers. Structural validation is also
+    /// used by forget repair while the fence is pending, so retain admission
+    /// failures for the search consumer instead of preventing that repair.
+    pub(crate) privacy: Result<Option<super::privacy::PrivacySnapshot>>,
 }
 
 impl std::fmt::Debug for OpenedLexicalIndex {
@@ -990,11 +1005,16 @@ pub(crate) fn opened_lexical_index_summary(
 }
 
 pub(crate) fn open_validated_lexical_index(index_path: &Path) -> Result<OpenedLexicalIndex> {
+    let privacy = super::privacy::PrivacySnapshot::for_index(index_path);
     if let Some(readers) = open_federated_search_readers(index_path)? {
         return Ok(OpenedLexicalIndex {
             path: index_path.to_path_buf(),
             reader: None,
             federated_readers: Some(readers),
+            privacy: privacy.and_then(|snapshot| {
+                snapshot.validate()?;
+                Ok(Some(snapshot))
+            }),
         });
     }
 
@@ -1009,6 +1029,10 @@ pub(crate) fn open_validated_lexical_index(index_path: &Path) -> Result<OpenedLe
         path: index_path.to_path_buf(),
         reader: Some((reader, cass_field_handles())),
         federated_readers: None,
+        privacy: privacy.and_then(|snapshot| {
+            snapshot.validate()?;
+            Ok(Some(snapshot))
+        }),
     })
 }
 
@@ -2131,20 +2155,15 @@ impl TantivyIndex {
                 pending_bytes = 0;
             }
             pending_indices.insert(msg_idx);
-            if let Some(doc) = cass_document_for_packet_message(&context, message) {
-                pending_bytes = pending_bytes.saturating_add(doc.content.len());
-                docs.push(doc);
-            } else {
-                let identity = cass_document_identity(
-                    &context.source_id,
-                    frankensearch::quill::cass::CassConversationKey {
-                        source_path: &context.source_path,
-                        id: context.conversation_id,
-                    },
-                    msg_idx,
-                );
-                pending_bytes = pending_bytes.saturating_add(identity.len());
-                removals.push(identity);
+            match project_packet_message(&context, message) {
+                PacketMessageProjection::Document(doc) => {
+                    pending_bytes = pending_bytes.saturating_add(doc.content.len());
+                    docs.push(doc);
+                }
+                PacketMessageProjection::Removal(identity) => {
+                    pending_bytes = pending_bytes.saturating_add(identity.len());
+                    removals.push(identity);
+                }
             }
             if pending_indices.len() >= max_messages.max(1) || pending_bytes >= max_chars.max(1) {
                 self.flush_packet_revisions(&mut docs, &mut removals)?;
@@ -2167,9 +2186,36 @@ impl TantivyIndex {
         Ok(())
     }
 
+    /// Remove a bounded batch of exact identities whose native representatives
+    /// the caller has verified against this writer's committed snapshot.
+    /// Quill re-resolves each identity and tombstones that one physical row;
+    /// native ambiguity errors propagate instead of authorizing broad deletion.
+    pub(crate) fn delete_witnessed_document_ids(&mut self, identities: &[String]) -> Result<usize> {
+        self.inner.delete_committed_cass_document_ids(identities)
+    }
+
     /// Total live documents in the published snapshot.
     pub fn doc_count(&self) -> Result<u64> {
         self.inner.doc_count()
+    }
+
+    /// What [`Self::reconcile_messages_from_packet`] would write for each
+    /// packet message, in packet order, without writing anything.
+    #[must_use]
+    pub(crate) fn project_packet_messages(
+        packet: &ConversationPacket,
+        conversation_id_override: Option<i64>,
+    ) -> Vec<PacketMessageProjection> {
+        let mut context = cass_doc_context_from_packet(packet);
+        if let Some(id) = conversation_id_override {
+            context.conversation_id = Some(id);
+        }
+        packet
+            .payload
+            .messages
+            .iter()
+            .map(|message| project_packet_message(&context, message))
+            .collect()
     }
 
     /// Build every lexical document for one packet without writing anything.

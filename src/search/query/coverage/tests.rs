@@ -11,9 +11,180 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type OpeningInterleave = Box<dyn FnMut(&Path, usize) -> Result<()>>;
+type ArchiveOpenInterleave = Box<dyn FnMut(&Path) -> Result<()>>;
 
 thread_local! {
     static OPENING_INTERLEAVE: RefCell<Option<OpeningInterleave>> = const { RefCell::new(None) };
+    static ARCHIVE_OPEN_INTERLEAVE: RefCell<Option<ArchiveOpenInterleave>> = const { RefCell::new(None) };
+}
+
+struct ArchiveOpenInterleaveGuard;
+
+impl ArchiveOpenInterleaveGuard {
+    fn new(interleave: impl FnMut(&Path) -> Result<()> + 'static) -> Self {
+        ARCHIVE_OPEN_INTERLEAVE.with_borrow_mut(|current| {
+            assert!(
+                current.is_none(),
+                "archive opening interleave already installed"
+            );
+            *current = Some(Box::new(interleave));
+        });
+        Self
+    }
+}
+
+impl Drop for ArchiveOpenInterleaveGuard {
+    fn drop(&mut self) {
+        ARCHIVE_OPEN_INTERLEAVE.with_borrow_mut(|current| *current = None);
+    }
+}
+
+pub(super) fn after_canonical_archive_metadata(path: &Path) -> Result<()> {
+    ARCHIVE_OPEN_INTERLEAVE.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .map_or(Ok(()), |interleave| interleave(path))
+    })
+}
+
+#[test]
+fn canonical_archive_witness_keeps_same_file_writes_and_rejects_replacement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("archive.db");
+    std::fs::write(&path, b"original database")?;
+    let witness = CanonicalDatabaseWitness {
+        handle: CanonicalDatabaseWitness::open_handle(&path)?,
+        path: path.clone(),
+    };
+    // Ordinary writes and checkpoints may alter contents and size without
+    // changing the file owned by the hydration connection.
+    std::fs::write(&path, b"updated database with additional pages")?;
+    witness.verify()?;
+    std::fs::rename(&path, root.path().join("retained-archive.db"))?;
+    std::fs::write(&path, b"updated database with additional pages")?;
+    assert!(
+        witness
+            .verify()
+            .unwrap_err()
+            .to_string()
+            .contains("file changed since the hydration connection opened")
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_archive_open_rejects_a_substituted_final_symlink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("archive.db");
+    let retained = root.path().join("retained-archive.db");
+    std::fs::write(&path, b"original database")?;
+    let interleave_retained = retained.clone();
+    let guard = ArchiveOpenInterleaveGuard::new(move |path| {
+        std::fs::rename(path, &interleave_retained)?;
+        std::os::unix::fs::symlink(&interleave_retained, path)?;
+        Ok(())
+    });
+    let error = CanonicalDatabaseWitness::open_handle(&path).unwrap_err();
+    drop(guard);
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(|error| error.raw_os_error()),
+        Some(libc::ELOOP),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read(retained)?, b"original database");
+    Ok(())
+}
+
+#[test]
+fn canonical_archive_open_does_not_wait_for_a_substituted_fifo_writer() -> Result<()> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let root = tempfile::tempdir()?;
+    let (_, module) = module_path!()
+        .split_once("::")
+        .context("canonical archive test has no module prefix")?;
+    let child_test = format!("{module}::canonical_archive_fifo_open_child");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            &child_test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CASS_TEST_CANONICAL_ARCHIVE_FIFO_ROOT", root.path())
+        .stdin(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                match outcome {
+                    Err(error) => return Err(error.into()),
+                    _ => bail!("canonical archive open waited for a substituted FIFO writer"),
+                }
+            }
+        }
+    };
+    assert!(status.success(), "canonical archive FIFO child failed");
+    assert_eq!(
+        std::fs::read(root.path().join("fifo-open-completed"))?,
+        b"regular-observed,fifo-refused,regular-retry"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "subprocess helper for the bounded canonical archive FIFO-open regression"]
+fn canonical_archive_fifo_open_child() -> Result<()> {
+    let Ok(root) = dotenvy::var("CASS_TEST_CANONICAL_ARCHIVE_FIFO_ROOT") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let path = root.join("archive.db");
+    let retained = root.join("retained-archive.db");
+    std::fs::write(&path, b"original database")?;
+    let interleave_retained = retained.clone();
+    let guard = ArchiveOpenInterleaveGuard::new(move |path| {
+        std::fs::rename(path, &interleave_retained)?;
+        anyhow::ensure!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()?
+                .success(),
+            "create substituted canonical archive FIFO"
+        );
+        Ok(())
+    });
+    let error = CanonicalDatabaseWitness::open_handle(&path).unwrap_err();
+    drop(guard);
+    assert!(
+        error
+            .to_string()
+            .contains("descriptor must remain a regular non-symlink file"),
+        "{error:#}"
+    );
+    std::fs::rename(&path, root.join("retained-substituted-fifo"))?;
+    std::fs::rename(&retained, &path)?;
+    let witness = CanonicalDatabaseWitness {
+        handle: CanonicalDatabaseWitness::open_handle(&path)?,
+        path,
+    };
+    witness.verify()?;
+    std::fs::write(
+        root.join("fifo-open-completed"),
+        b"regular-observed,fifo-refused,regular-retry",
+    )?;
+    Ok(())
 }
 
 /// Interleave real filesystem mutations after the dedicated worker has opened
@@ -283,11 +454,17 @@ fn certified_semantic_warm_client_allows_append_but_refuses_database_path_change
     let replacement_retained = fixture.root.path().join("replacement-retained.db");
     std::fs::rename(&path, &replacement_retained)?;
     let missing = search(&client, 10).unwrap_err();
-    assert!(missing.to_string().contains("canonical archive"));
+    assert!(matches!(
+        missing.downcast_ref::<crate::search::privacy::PrivacyError>(),
+        Some(crate::search::privacy::PrivacyError::SnapshotInvalidated { .. })
+    ));
 
     std::os::unix::fs::symlink(&replacement_retained, &path)?;
     let alias = search(&client, 10).unwrap_err();
-    assert!(alias.to_string().contains("canonical archive ownership"));
+    assert!(matches!(
+        alias.downcast_ref::<crate::search::privacy::PrivacyError>(),
+        Some(crate::search::privacy::PrivacyError::SnapshotInvalidated { .. })
+    ));
     Ok(())
 }
 
@@ -413,6 +590,57 @@ fn certified_semantic_opening_retries_transient_sibling_churn_before_first_query
         );
         assert_eq!(search(&client, 10)?.1.generation, receipt.generation);
     }
+    Ok(())
+}
+
+#[test]
+fn certified_semantic_forget_during_hydration_discards_the_entire_page() -> Result<()> {
+    use crate::search::privacy::PrivacyError;
+    use crate::storage::sqlite::ForgetConversationsFilter;
+    let fixture = Fixture::new(&[
+        "retained semantic coverage private forgotten passage",
+        "retained semantic coverage surviving passage",
+    ])?;
+    assert_eq!(search(&fixture.client()?, 10)?.0.len(), 2);
+    let client = fixture.client()?;
+    let source = fixture.conversations[0]
+        .1
+        .source_path
+        .to_str()
+        .context("fixture source")?
+        .to_owned();
+    let deleted = Rc::new(Cell::new(false));
+    let observed = Rc::clone(&deleted);
+    let interleave = OpeningInterleaveGuard::new(move |path, _| {
+        if observed.get() {
+            return Ok(());
+        }
+        // Production has already embedded the query and found its candidates.
+        // Delete while the canonical hydration owner opens, after inference's
+        // own final fence check but before any page can be released.
+        let storage = FrankenStorage::open(path)?;
+        let report = storage.forget_conversations(
+            &ForgetConversationsFilter {
+                source_paths: std::slice::from_ref(&source),
+                ..Default::default()
+            },
+            false,
+        )?;
+        assert_eq!(report.conversations_deleted, 1);
+        assert!(storage.forget_derived_rebuild_pending()?);
+        observed.set(true);
+        Ok(())
+    });
+    let error = search(&client, 10).unwrap_err();
+    drop(interleave);
+    assert!(deleted.get(), "real canonical deletion must have run");
+    assert!(
+        matches!(
+            error.downcast_ref::<PrivacyError>(),
+            Some(PrivacyError::RepairPending { .. })
+        ),
+        "the final fence must win over both a surviving page and hydration errors: {error:#}"
+    );
     Ok(())
 }
 
@@ -612,8 +840,8 @@ fn certified_semantic_raw_parent_changes_followed_by_ingest_cannot_rebind_old_sc
 }
 
 #[test]
-fn certified_semantic_changed_content_and_forgotten_messages_are_excluded_and_refilled()
--> Result<()> {
+fn certified_semantic_changed_content_and_deleted_messages_are_excluded_and_refilled() -> Result<()>
+{
     let fixture = Fixture::new(&[
         "retained semantic coverage matching first passage",
         "retained semantic coverage matching second passage",
@@ -624,20 +852,53 @@ fn certified_semantic_changed_content_and_forgotten_messages_are_excluded_and_re
         "UPDATE messages SET content = 'replaced unrelated canonical body' WHERE conversation_id = ?1",
         params![fixture.conversations[0].0],
     )?;
-    fixture.storage.forget_conversations_by_source_glob(
-        fixture.conversations[1]
-            .1
-            .source_path
-            .to_str()
-            .context("fixture path")?,
-        false,
-    )?;
+    // Simulate an uncoordinated canonical deletion to isolate missing-row
+    // exclusion and refill. A real forget deliberately fences every reader
+    // until derived repair finishes and is covered separately below.
+    assert_eq!(
+        fixture.storage.raw().execute_compat(
+            "DELETE FROM messages WHERE conversation_id = ?1",
+            params![fixture.conversations[1].0],
+        )?,
+        1
+    );
     let (hits, coverage) = search(&client, 1)?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].conversation_id, Some(fixture.conversations[2].0));
     assert!(hits[0].content.contains("surviving"));
     assert_eq!(coverage.status, "partial");
     assert!(!coverage.candidate_window_limited);
+    Ok(())
+}
+
+#[test]
+fn certified_semantic_pending_forget_fences_retained_readers() -> Result<()> {
+    let fixture = Fixture::new(&[
+        "retained semantic coverage forgotten passage",
+        "retained semantic coverage surviving passage",
+    ])?;
+    let client = fixture.client()?;
+    assert_eq!(search(&client, 10)?.0.len(), 2);
+    let forgotten = fixture.storage.forget_conversations_by_source_glob(
+        fixture.conversations[0]
+            .1
+            .source_path
+            .to_str()
+            .context("fixture path")?,
+        false,
+    )?;
+    assert_eq!(forgotten.conversations_deleted, 1);
+    assert!(fixture.storage.forget_derived_rebuild_pending()?);
+    let error = search(&client, 10)
+        .expect_err("a pending forget must refuse the retained native semantic reader");
+    assert_eq!(
+        error
+            .downcast_ref::<crate::search::privacy::PrivacyError>()
+            .context("native semantic search omitted the typed privacy refusal")?
+            .kind(),
+        "forget-repair-pending"
+    );
+    assert!(fixture.storage.forget_derived_rebuild_pending()?);
     Ok(())
 }
 
@@ -652,14 +913,15 @@ fn certified_semantic_row_id_reuse_never_transfers_a_vector_to_another_conversat
     let deleted = fixture.storage.fetch_messages(fixture.conversations[1].0)?[0]
         .id
         .context("fixture deleted message id")?;
-    fixture.storage.forget_conversations_by_source_glob(
-        fixture.conversations[1]
-            .1
-            .source_path
-            .to_str()
-            .context("fixture path")?,
-        false,
-    )?;
+    // Mutate canonical rows directly so the privacy fence from coordinated
+    // forget cannot mask this independent identity-reuse check.
+    assert_eq!(
+        fixture.storage.raw().execute_compat(
+            "DELETE FROM messages WHERE conversation_id = ?1",
+            params![fixture.conversations[1].0],
+        )?,
+        1
+    );
     let replacement = fixture.insert(
         "replacement-parent",
         "retained semantic coverage identical reused message",

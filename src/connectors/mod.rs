@@ -275,6 +275,7 @@ pub mod copilot;
 pub mod copilot_cli;
 pub mod crush;
 pub mod cursor;
+pub mod devin;
 pub mod factory;
 pub mod gemini;
 pub mod goose;
@@ -291,6 +292,7 @@ pub mod openwebui;
 pub mod pi_agent;
 pub mod qwen;
 pub mod vibe;
+pub mod zcode;
 
 /// Constructor function used by the runtime connector registry.
 pub type ConnectorFactory = fn() -> Box<dyn Connector + Send>;
@@ -314,6 +316,14 @@ fn continue_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(continue_dev::ContinueConnector::new())
 }
 
+fn devin_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(devin::DevinConnector::new())
+}
+
+fn opencode_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(opencode::OpenCodeConnector::new())
+}
+
 fn omp_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(omp::OmpConnector::new())
 }
@@ -330,6 +340,10 @@ fn copilot_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(copilot::CopilotConnector::new())
 }
 
+fn antigravity_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(antigravity::AntigravityConnector::new())
+}
+
 /// Return connector factories with CASS-specific wrappers applied.
 ///
 /// Codex passes through CASS's enrichment wrapper so modern `function_call`
@@ -341,6 +355,9 @@ fn copilot_connector_factory() -> Box<dyn Connector + Send> {
 /// native chat stores, which the upstream scanner reads but never detected.
 /// Codebuff delegates parsing to FAD while adding per-transcript checkpoints.
 /// Continue applies source exclusions and ledger-first retries before parsing.
+/// Devin selects the Windows roaming store while preserving explicit source scope.
+/// Antigravity admits explicitly selected primary transcript files without
+/// widening their scope beyond the owning conversation.
 #[must_use]
 pub fn get_connector_factories() -> Vec<(&'static str, ConnectorFactory)> {
     get_connector_registrations()
@@ -387,10 +404,15 @@ pub(crate) fn get_connector_registrations() -> Vec<source_dependencies::Connecto
                 "codebuff" => ConnectorRegistration::new(name, codebuff_connector_factory)
                     .with_source_capability::<codebuff::CodebuffConnector>("codebuff"),
                 "continue" => ConnectorRegistration::new(name, continue_connector_factory),
-                "omp" => ConnectorRegistration::new(name, omp_connector_factory),
-                "pi_agent" => ConnectorRegistration::new(name, pi_agent_connector_factory),
+                "devin" => ConnectorRegistration::new(name, devin_connector_factory),
+                "opencode" => ConnectorRegistration::new(name, opencode_connector_factory),
+                "omp" => ConnectorRegistration::new(name, omp_connector_factory)
+                    .with_source_capability::<omp::OmpConnector>("omp"),
+                "pi_agent" => ConnectorRegistration::new(name, pi_agent_connector_factory)
+                    .with_source_capability::<pi_agent::PiAgentConnector>("pi_agent"),
                 "grok_bot" => ConnectorRegistration::new(name, grok_bot_connector_factory),
                 "copilot" => ConnectorRegistration::new(name, copilot_connector_factory),
+                "antigravity" => ConnectorRegistration::new(name, antigravity_connector_factory),
                 _ => ConnectorRegistration::new(name, factory),
             };
             registration.factory = openclaw::with_wal_freshness(name, registration.factory);

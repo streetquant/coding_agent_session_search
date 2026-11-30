@@ -2575,12 +2575,12 @@ mod gh470_native_long_messages {
         let artifact =
             SemanticIndexArtifact::open(vector_index_path(&data_dir, "minilm-384"), None)?;
         assert_eq!(
-            artifact.index().embedder_revision(),
+            artifact.embedder_revision(),
             MINILM_VECTOR_SPACE_REVISION
         );
         let mut chunk_counts = BTreeMap::<u64, BTreeSet<u8>>::new();
-        for ordinal in 0..artifact.index().record_count() {
-            let id = parse_semantic_doc_id(artifact.index().doc_id_at(ordinal)?)
+        for ordinal in 0..artifact.record_count() {
+            let id = parse_semantic_doc_id(artifact.doc_id_at(ordinal)?)
                 .context("canonical passage identity")?;
             let row = rows
                 .iter()
