@@ -3659,6 +3659,176 @@ fn sessions_json_since_bounds_window_and_limit_truncates() {
 }
 
 #[test]
+fn sessions_json_workspace_pushdown_handles_missing_ancestor_and_combined_filters() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let db_path = data_dir.join("agent_search.db");
+    let storage = coding_agent_search::storage::sqlite::FrankenStorage::open(&db_path).unwrap();
+
+    let root_ws = tmp.path().join("repo");
+    let nested_ws = root_ws.join("subcrate");
+    let sibling_ws = tmp.path().join("repo-other");
+    fs::create_dir_all(&nested_ws).unwrap();
+    fs::create_dir_all(&sibling_ws).unwrap();
+
+    let root_session = tmp.path().join("root.jsonl");
+    let nested_old = tmp.path().join("nested-old.jsonl");
+    let nested_new = tmp.path().join("nested-new.jsonl");
+    let sibling_session = tmp.path().join("sibling.jsonl");
+    for file in [&root_session, &nested_old, &nested_new, &sibling_session] {
+        fs::write(file, "{\"session\":true}\n").unwrap();
+    }
+
+    let codex_id = storage
+        .ensure_agent(&sample_agent("codex", "Codex"))
+        .unwrap();
+    let claude_id = storage
+        .ensure_agent(&sample_agent("claude_code", "Claude Code"))
+        .unwrap();
+    let root_ws_id = storage.ensure_workspace(&root_ws, Some("repo")).unwrap();
+    let nested_ws_id = storage
+        .ensure_workspace(&nested_ws, Some("subcrate"))
+        .unwrap();
+    let sibling_ws_id = storage
+        .ensure_workspace(&sibling_ws, Some("repo-other"))
+        .unwrap();
+
+    let old_ts = 1_700_000_000_000_i64;
+    let new_ts = 1_735_000_000_000_i64;
+    storage
+        .insert_conversation_tree(
+            codex_id,
+            Some(root_ws_id),
+            &sample_conversation(
+                "codex",
+                &root_ws,
+                &root_session,
+                "root-codex",
+                "Root Codex",
+                old_ts,
+                vec![sample_message(0, MessageRole::User, old_ts, "root")],
+            ),
+        )
+        .unwrap();
+    storage
+        .insert_conversation_tree(
+            codex_id,
+            Some(nested_ws_id),
+            &sample_conversation(
+                "codex",
+                &nested_ws,
+                &nested_old,
+                "nested-codex-old",
+                "Nested Codex Old",
+                old_ts,
+                vec![sample_message(0, MessageRole::User, old_ts, "nested old")],
+            ),
+        )
+        .unwrap();
+    storage
+        .insert_conversation_tree(
+            claude_id,
+            Some(nested_ws_id),
+            &sample_conversation(
+                "claude_code",
+                &nested_ws,
+                &nested_new,
+                "nested-claude-new",
+                "Nested Claude New",
+                new_ts,
+                vec![sample_message(0, MessageRole::User, new_ts, "nested new")],
+            ),
+        )
+        .unwrap();
+    storage
+        .insert_conversation_tree(
+            codex_id,
+            Some(sibling_ws_id),
+            &sample_conversation(
+                "codex",
+                &sibling_ws,
+                &sibling_session,
+                "sibling-codex",
+                "Sibling Codex",
+                new_ts,
+                vec![sample_message(0, MessageRole::User, new_ts, "sibling")],
+            ),
+        )
+        .unwrap();
+
+    // Nonexistent workspace short-circuits cleanly to empty sessions.
+    let missing_ws = tmp.path().join("does-not-exist");
+    let mut missing_cmd = base_cmd(tmp.path());
+    missing_cmd.args([
+        "sessions",
+        "--json",
+        "--workspace",
+        missing_ws.to_str().unwrap(),
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+    ]);
+    let missing_out = missing_cmd.assert().success().get_output().clone();
+    let missing_json: Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    assert_eq!(missing_json["sessions"], json!([]));
+
+    // Ancestor workspace matches exact (distance 0) before descendant (distance 1),
+    // and excludes sibling workspace with shared string prefix.
+    let mut anc_cmd = base_cmd(tmp.path());
+    anc_cmd.args([
+        "sessions",
+        "--json",
+        "--workspace",
+        root_ws.to_str().unwrap(),
+        "--limit",
+        "10",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+    ]);
+    let anc_out = anc_cmd.assert().success().get_output().clone();
+    let anc_json: Value = serde_json::from_slice(&anc_out.stdout).unwrap();
+    let anc_sessions = anc_json["sessions"].as_array().unwrap();
+    assert_eq!(anc_sessions.len(), 3);
+    assert_eq!(anc_sessions[0]["external_id"], "root-codex");
+    assert_eq!(
+        anc_sessions[0]["workspace"].as_str().unwrap(),
+        root_ws.to_string_lossy()
+    );
+    assert_eq!(
+        anc_sessions[1]["workspace"].as_str().unwrap(),
+        nested_ws.to_string_lossy()
+    );
+    assert_eq!(
+        anc_sessions[2]["workspace"].as_str().unwrap(),
+        nested_ws.to_string_lossy()
+    );
+
+    // Combined --workspace + --agent + --since + --limit pushes down dynamic ?N placeholders cleanly.
+    let mut combo_cmd = base_cmd(tmp.path());
+    combo_cmd.args([
+        "sessions",
+        "--json",
+        "--workspace",
+        root_ws.to_str().unwrap(),
+        "--agent",
+        "claude_code",
+        "--since",
+        "2024-06-01",
+        "--limit",
+        "5",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+    ]);
+    let combo_out = combo_cmd.assert().success().get_output().clone();
+    let combo_json: Value = serde_json::from_slice(&combo_out.stdout).unwrap();
+    let combo_sessions = combo_json["sessions"].as_array().unwrap();
+    assert_eq!(combo_sessions.len(), 1);
+    assert_eq!(combo_sessions[0]["external_id"], "nested-claude-new");
+    assert_eq!(combo_sessions[0]["agent"], "claude_code");
+}
+
+#[test]
 fn sessions_json_keeps_local_file_metadata_for_trimmed_local_source_id() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");

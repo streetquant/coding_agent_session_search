@@ -101732,12 +101732,6 @@ fn run_sessions(
         None if current_determined_workspace => Some(1),
         None => Some(10),
     };
-    let since_filter = if since_ms.is_some() {
-        "AND (COALESCE(c.ended_at, c.started_at) >= ?2
-              OR (c.ended_at IS NULL AND c.started_at IS NULL))"
-    } else {
-        ""
-    };
     let query_error = |e| CliError {
         code: 9,
         kind: CliErrorKind::DbQuery.kind_str(),
@@ -101959,169 +101953,273 @@ fn run_sessions(
             )
             .collect()
     } else {
-        // Read bounded metadata pages, never a messages join or a full archive
-        // allocation. ID matching happens before filesystem stats and message
-        // counts. With a limit, only the best N candidates survive each page.
-        let mut last_id = None;
-        let mut paged: Vec<(i64, SessionSummaryRecord)> = Vec::new();
-        loop {
-            let comparison = if last_id.is_some() { ">" } else { ">=" };
-            let query = format!(
-                "SELECT c.id,
-                        COALESCE(a.slug, 'unknown'),
-                        w.path,
-                        c.title,
-                        c.source_path,
-                        COALESCE(c.source_id, 'local'),
-                        c.origin_host,
-                        s.kind,
-                        c.started_at,
-                        c.ended_at,
-                        c.external_id
-                 FROM conversations c
-                 LEFT JOIN agents a ON c.agent_id = a.id
-                 LEFT JOIN workspaces w ON c.workspace_id = w.id
-                 LEFT JOIN sources s ON c.source_id = s.id
-                 WHERE c.id {comparison} ?1 {since_filter}
-                 ORDER BY c.id LIMIT 256"
-            );
-            let mut params = vec![ParamValue::from(last_id.unwrap_or(i64::MIN))];
-            if let Some(since_ms) = since_ms {
-                params.push(ParamValue::from(since_ms));
-            }
-            #[allow(clippy::type_complexity)]
-            let rows: Vec<(
-                i64,
-                String,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<i64>,
-                Option<String>,
-            )> = conn
-                .query_map_collect(&query, &params, |row: &crate::franken_sync::Row| {
+        // Load small lookup tables once, pre-filter workspace/agent predicates
+        // in Rust, and stream `conversations` in a single pass without 3-way
+        // LEFT JOINs or quadratic keyset re-scans. With a limit, only the best
+        // N candidates are retained in memory.
+        let agents_by_id: std::collections::HashMap<i64, String> = conn
+            .query_map_collect(
+                "SELECT id, slug FROM agents",
+                &[],
+                |row: &crate::franken_sync::Row| {
+                    Ok((row.get_typed::<i64>(0)?, row.get_typed::<String>(1)?))
+                },
+            )
+            .map_err(query_error)?
+            .into_iter()
+            .collect();
+        let workspaces_by_id: std::collections::HashMap<i64, String> = conn
+            .query_map_collect(
+                "SELECT id, path FROM workspaces",
+                &[],
+                |row: &crate::franken_sync::Row| {
+                    Ok((row.get_typed::<i64>(0)?, row.get_typed::<String>(1)?))
+                },
+            )
+            .map_err(query_error)?
+            .into_iter()
+            .collect();
+        let sources_by_id: std::collections::HashMap<String, Option<String>> = conn
+            .query_map_collect(
+                "SELECT id, kind FROM sources",
+                &[],
+                |row: &crate::franken_sync::Row| {
                     Ok((
-                        row.get_typed(0)?,
-                        row.get_typed(1)?,
-                        row.get_typed(2)?,
-                        row.get_typed(3)?,
-                        row.get_typed(4)?,
-                        row.get_typed(5)?,
-                        row.get_typed(6)?,
-                        row.get_typed(7)?,
-                        row.get_typed(8)?,
-                        row.get_typed(9)?,
-                        row.get_typed(10)?,
+                        row.get_typed::<String>(0)?,
+                        row.get_typed::<Option<String>>(1)?,
                     ))
-                })
-                .map_err(query_error)?;
-            let full_page = rows.len() == 256;
-            for (
-                conversation_id,
-                agent,
-                workspace,
-                title,
-                source_path,
-                source_id,
-                origin_host,
-                origin_kind,
-                started_at,
-                ended_at,
-                external_id,
-            ) in rows
-            {
-                last_id = Some(conversation_id);
-                if !agents.is_empty() && !agents.contains(&agent) {
-                    continue;
-                }
-                let id_matches: Vec<_> = selectors
-                    .iter()
-                    .filter_map(|selector| {
-                        selector.matches(&agent, external_id.as_deref(), &source_path)
-                    })
-                    .collect();
-                if !selectors.is_empty() && id_matches.is_empty() {
-                    continue;
-                }
-                let origin_host = normalized_provenance_origin_host(origin_host.as_deref());
-                let source_id = normalized_provenance_source_id(
-                    source_id.as_str(),
-                    origin_kind.as_deref(),
-                    origin_host.as_deref(),
-                );
-                if source
-                    .as_ref()
-                    .is_some_and(|requested| requested != &source_id)
-                {
-                    continue;
-                }
-                let workspace = workspace.map(PathBuf::from);
-                let workspace_distance = target_workspace
-                    .as_deref()
-                    .and_then(|target| workspace_match_distance(workspace.as_deref(), target));
-                if target_workspace.is_some() && workspace_distance.is_none() {
-                    continue;
-                }
-                let source_path = PathBuf::from(source_path);
-                let normalized_origin_kind =
-                    normalized_provenance_origin_kind(source_id.as_str(), origin_kind.as_deref());
-                let metadata =
-                    if normalized_origin_kind == crate::sources::provenance::LOCAL_SOURCE_ID {
-                        std::fs::metadata(&source_path).ok()
-                    } else {
-                        None
-                    };
-                let modified_at = metadata
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .map(|ts| chrono::DateTime::<Utc>::from(ts).timestamp_millis());
+                },
+            )
+            .map_err(query_error)?
+            .into_iter()
+            .collect();
 
-                if started_at.is_none()
-                    && ended_at.is_none()
-                    && since_ms
-                        .zip(modified_at)
-                        .is_some_and(|(since, modified)| modified < since)
-                {
-                    continue;
+        let matching_workspace_distances: std::collections::HashMap<i64, usize> =
+            if let Some(target) = target_workspace.as_deref() {
+                workspaces_by_id
+                    .iter()
+                    .filter_map(|(&id, path)| {
+                        workspace_match_distance(Some(Path::new(path)), target)
+                            .map(|dist| (id, dist))
+                    })
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+        if target_workspace.is_some() && matching_workspace_distances.is_empty() {
+            Vec::new()
+        } else {
+            let includes_unknown_agent = agents.iter().any(|agent| agent == "unknown");
+            let mut matching_agent_ids: Vec<i64> = if !agents.is_empty() {
+                agents_by_id
+                    .iter()
+                    .filter_map(|(&id, slug)| agents.contains(slug).then_some(id))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !agents.is_empty() && matching_agent_ids.is_empty() && !includes_unknown_agent {
+                Vec::new()
+            } else {
+                let mut where_clauses: Vec<String> = Vec::new();
+                let mut params: Vec<crate::franken_sync::SqliteValue> = Vec::new();
+                if target_workspace.is_some() && matching_workspace_distances.len() <= 512 {
+                    let mut ws_ids: Vec<i64> =
+                        matching_workspace_distances.keys().copied().collect();
+                    ws_ids.sort_unstable();
+                    let placeholders = ws_ids
+                        .iter()
+                        .map(|&id| {
+                            params.push(crate::franken_sync::SqliteValue::Integer(id));
+                            format!("?{}", params.len())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    where_clauses.push(format!("workspace_id IN ({placeholders})"));
                 }
-                paged.push((
-                    conversation_id,
-                    SessionSummaryRecord {
-                        conversation_id,
-                        content_hash: None,
-                        source_path_session_count: None,
-                        agent,
-                        external_id,
-                        id_matches,
-                        workspace,
-                        workspace_match_distance: workspace_distance,
-                        title,
-                        source_path,
-                        source_id,
-                        origin_host,
-                        started_at,
-                        ended_at,
-                        modified_at,
-                        size_bytes: metadata.as_ref().map(std::fs::Metadata::len),
-                        message_count: 0,
-                        human_turns: 0,
-                        coverage_provenance: None,
+                if !agents.is_empty()
+                    && !includes_unknown_agent
+                    && matching_agent_ids.len() <= 512
+                {
+                    matching_agent_ids.sort_unstable();
+                    let placeholders = matching_agent_ids
+                        .iter()
+                        .map(|&id| {
+                            params.push(crate::franken_sync::SqliteValue::Integer(id));
+                            format!("?{}", params.len())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    where_clauses.push(format!("agent_id IN ({placeholders})"));
+                }
+                if let Some(since_ms) = since_ms {
+                    params.push(crate::franken_sync::SqliteValue::Integer(since_ms));
+                    let idx = params.len();
+                    where_clauses.push(format!(
+                        "(COALESCE(ended_at, started_at) >= ?{idx}
+                          OR (ended_at IS NULL AND started_at IS NULL))"
+                    ));
+                }
+                let where_sql = if where_clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", where_clauses.join(" AND "))
+                };
+                let query = format!(
+                    "SELECT id,
+                            agent_id,
+                            workspace_id,
+                            title,
+                            source_path,
+                            COALESCE(source_id, 'local'),
+                            origin_host,
+                            started_at,
+                            ended_at,
+                            external_id
+                     FROM conversations
+                     {where_sql}"
+                );
+                let mut paged: Vec<(i64, SessionSummaryRecord)> = Vec::new();
+                let mut metadata_cache: std::collections::HashMap<
+                    String,
+                    (Option<i64>, Option<u64>),
+                > = std::collections::HashMap::new();
+                let compact_threshold = effective_limit.map(|limit| limit.saturating_mul(2).max(256));
+                conn.query_with_params_for_each(
+                    &query,
+                    &params,
+                    |row: &crate::franken_sync::Row| {
+                        let conversation_id: i64 = row.get_typed(0)?;
+                        let agent_id: i64 = row.get_typed(1)?;
+                        let workspace_id: Option<i64> = row.get_typed(2)?;
+                        let title: Option<String> = row.get_typed(3)?;
+                        let source_path: String = row.get_typed(4)?;
+                        let raw_source_id: String = row.get_typed(5)?;
+                        let origin_host: Option<String> = row.get_typed(6)?;
+                        let started_at: Option<i64> = row.get_typed(7)?;
+                        let ended_at: Option<i64> = row.get_typed(8)?;
+                        let external_id: Option<String> = row.get_typed(9)?;
+
+                        let agent = agents_by_id
+                            .get(&agent_id)
+                            .cloned()
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        if !agents.is_empty() && !agents.contains(&agent) {
+                            return Ok(());
+                        }
+                        let id_matches: Vec<_> = selectors
+                            .iter()
+                            .filter_map(|selector| {
+                                selector.matches(&agent, external_id.as_deref(), &source_path)
+                            })
+                            .collect();
+                        if !selectors.is_empty() && id_matches.is_empty() {
+                            return Ok(());
+                        }
+                        let origin_kind = sources_by_id
+                            .get(&raw_source_id)
+                            .and_then(Option::as_deref);
+                        let origin_host =
+                            normalized_provenance_origin_host(origin_host.as_deref());
+                        let source_id = normalized_provenance_source_id(
+                            raw_source_id.as_str(),
+                            origin_kind,
+                            origin_host.as_deref(),
+                        );
+                        if source
+                            .as_ref()
+                            .is_some_and(|requested| requested != &source_id)
+                        {
+                            return Ok(());
+                        }
+                        let workspace_distance = if target_workspace.is_some() {
+                            let Some(dist) = workspace_id
+                                .and_then(|id| matching_workspace_distances.get(&id).copied())
+                            else {
+                                return Ok(());
+                            };
+                            Some(dist)
+                        } else {
+                            None
+                        };
+                        let workspace = workspace_id
+                            .and_then(|id| workspaces_by_id.get(&id).map(PathBuf::from));
+                        let normalized_origin_kind = normalized_provenance_origin_kind(
+                            source_id.as_str(),
+                            origin_kind,
+                        );
+                        let (modified_at, size_bytes) = if normalized_origin_kind
+                            == crate::sources::provenance::LOCAL_SOURCE_ID
+                        {
+                            if let Some(&cached) = metadata_cache.get(&source_path) {
+                                cached
+                            } else {
+                                let metadata = std::fs::metadata(&source_path).ok();
+                                let modified_at = metadata
+                                    .as_ref()
+                                    .and_then(|m| m.modified().ok())
+                                    .map(|ts| chrono::DateTime::<Utc>::from(ts).timestamp_millis());
+                                let size_bytes = metadata.as_ref().map(std::fs::Metadata::len);
+                                let entry = (modified_at, size_bytes);
+                                metadata_cache.insert(source_path.clone(), entry);
+                                entry
+                            }
+                        } else {
+                            (None, None)
+                        };
+
+                        if started_at.is_none()
+                            && ended_at.is_none()
+                            && since_ms
+                                .zip(modified_at)
+                                .is_some_and(|(since, modified)| modified < since)
+                        {
+                            return Ok(());
+                        }
+                        paged.push((
+                            conversation_id,
+                            SessionSummaryRecord {
+                                conversation_id,
+                                content_hash: None,
+                                source_path_session_count: None,
+                                agent,
+                                external_id,
+                                id_matches,
+                                workspace,
+                                workspace_match_distance: workspace_distance,
+                                title,
+                                source_path: PathBuf::from(source_path),
+                                source_id,
+                                origin_host,
+                                started_at,
+                                ended_at,
+                                modified_at,
+                                size_bytes,
+                                message_count: 0,
+                                human_turns: 0,
+                                coverage_provenance: None,
+                            },
+                        ));
+                        if let (Some(limit), Some(threshold)) =
+                            (effective_limit, compact_threshold)
+                            && paged.len() >= threshold
+                        {
+                            paged.sort_by(|(_, left), (_, right)| {
+                                compare_session_summaries(left, right)
+                            });
+                            paged.truncate(limit);
+                        }
+                        Ok(())
                     },
-                ));
-            }
-            if let Some(limit) = effective_limit {
-                paged.sort_by(|(_, left), (_, right)| compare_session_summaries(left, right));
-                paged.truncate(limit);
-            }
-            if !full_page {
-                break;
+                )
+                .map_err(query_error)?;
+                if let Some(limit) = effective_limit {
+                    paged.sort_by(|(_, left), (_, right)| compare_session_summaries(left, right));
+                    paged.truncate(limit);
+                }
+                paged
             }
         }
-        paged
     };
     sessions.sort_by(|(_, left), (_, right)| compare_session_summaries(left, right));
 
