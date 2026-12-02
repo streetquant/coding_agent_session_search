@@ -5702,6 +5702,12 @@ impl FrankenStorage {
         retry_transient_storage_op("repair_missing_current_schema_objects", || {
             storage.repair_missing_current_schema_objects()
         })?;
+        retry_transient_storage_op("ensure_conversations_external_id_index", || {
+            storage.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_external_id ON conversations(external_id);",
+            )?;
+            Ok(())
+        })?;
         storage.apply_config()?;
         // Migrations intentionally leave the derived FTS shadow absent.
         // Keep UNKNOWN until a write transaction observes the real catalog.
@@ -7372,6 +7378,7 @@ CREATE TABLE IF NOT EXISTS usage_models_daily (
 CREATE INDEX IF NOT EXISTS idx_conversations_agent_started ON conversations(agent_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_source_id ON conversations(source_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_source_path ON conversations(source_path);
+CREATE INDEX IF NOT EXISTS idx_conversations_external_id ON conversations(external_id);
 CREATE INDEX IF NOT EXISTS idx_daily_stats_agent ON daily_stats(agent_slug, day_id);
 CREATE INDEX IF NOT EXISTS idx_daily_stats_source ON daily_stats(source_id, day_id);
 CREATE INDEX IF NOT EXISTS idx_token_usage_day ON token_usage(day_id, agent_id);
@@ -11164,25 +11171,43 @@ impl FrankenStorage {
             let Some(agent_id) = agent_id else {
                 return Ok(());
             };
-            // Query the canonical UNIQUE(source_id, agent_id, external_id)
-            // identity directly, including archives with no derived lookup.
-            let existing: Option<i64> = tx
-                .query_row_map(
-                    "SELECT id FROM conversations
-                     WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
-                     LIMIT 1",
-                    fparams![conv.source_id.as_str(), agent_id, external_id],
-                    |row| row.get_typed(0),
-                )
-                .optional()?;
             let lookup_key =
                 conversation_external_lookup_key(&conv.source_id, agent_id, external_id);
-            if let Some(cached) = franken_find_external_conversation_lookup(&tx, &lookup_key)? {
+            let cached = franken_find_external_conversation_lookup(&tx, &lookup_key)?;
+            // Avoid multi-column WHERE (source_id, agent_id, external_id) scans on
+            // fsqlite 0.4.x: verify the derived lookup directly via primary key when
+            // present, and otherwise probe single-column idx_conversations_external_id
+            // and filter (source_id, agent_id) in Rust.
+            let existing: Option<i64> = if let Some(cached_id) = cached {
+                let row: Option<(String, i64, Option<String>)> = tx
+                    .query_row_map(
+                        "SELECT source_id, agent_id, external_id FROM conversations WHERE id = ?1",
+                        fparams![cached_id],
+                        |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                    )
+                    .optional()?;
                 anyhow::ensure!(
-                    existing == Some(cached),
+                    matches!(
+                        row.as_ref(),
+                        Some((sid, aid, Some(eid)))
+                            if sid.as_str() == conv.source_id.as_str()
+                                && *aid == agent_id
+                                && eid.as_str() == external_id
+                    ),
                     "Codex derived lookup disagrees with its exact canonical identity"
                 );
-            }
+                Some(cached_id)
+            } else {
+                let candidates: Vec<(i64, String, i64)> = tx.query_map_collect(
+                    "SELECT id, source_id, agent_id FROM conversations WHERE external_id = ?1",
+                    fparams![external_id],
+                    |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                )?;
+                candidates
+                    .into_iter()
+                    .find(|(_, sid, aid)| sid.as_str() == conv.source_id.as_str() && *aid == agent_id)
+                    .map(|(id, _, _)| id)
+            };
             if let Some(conversation_id) = existing {
                 franken_check_source_canonical_identity(
                     &tx,
@@ -21000,15 +21025,17 @@ fn franken_find_existing_conversation_by_key_impl(
                 return Ok(None);
             }
 
-            let existing_id = tx
-                .query_row_map(
-                    "SELECT id
+            let candidates: Vec<(i64, String, i64)> = tx.query_map_collect(
+                "SELECT id, source_id, agent_id
                  FROM conversations
-                 WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3",
-                    fparams![source_id.as_str(), *agent_id, external_id.as_str()],
-                    |row| row.get_typed(0),
-                )
-                .optional()?;
+                 WHERE external_id = ?1",
+                fparams![external_id.as_str()],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            )?;
+            let existing_id = candidates
+                .into_iter()
+                .find(|(_, sid, aid)| sid.as_str() == source_id.as_str() && *aid == *agent_id)
+                .map(|(id, _, _)| id);
             if let Some(existing_id) = existing_id {
                 let tail_state = franken_existing_conversation_append_tail_state(tx, existing_id)?;
                 franken_insert_external_conversation_tail_lookup_key(
