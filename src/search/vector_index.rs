@@ -897,6 +897,10 @@ pub struct SemanticFilter {
     pub agents: Option<HashSet<u32>>,
     pub workspaces: Option<HashSet<u32>>,
     pub sources: Option<HashSet<u32>>,
+    /// Interpret `sources` as exclusions instead of an allowlist. Remote
+    /// provenance is the complement of known local sources: older archives
+    /// can retain remote conversations after their registry row disappears.
+    pub exclude_sources: bool,
     pub roles: Option<HashSet<u8>>,
     pub created_from: Option<i64>,
     pub created_to: Option<i64>,
@@ -912,6 +916,7 @@ impl SemanticFilter {
             agents,
             workspaces,
             sources,
+            exclude_sources: matches!(filters.source_filter, SourceFilter::Remote),
             roles: None,
             created_from: filters.created_from,
             created_to: filters.created_to,
@@ -1031,7 +1036,11 @@ impl SemanticFilterMaps {
             // remote set, which is already classified by `sources.kind`
             // (bead 5bf29). Synthesize the built-in id only when the archive
             // has no registry row whose explicit kind should take precedence.
-            SourceFilter::Local => {
+            // Remote uses this same set as exclusions. Requiring a registry
+            // row for every remote ID would omit historical mirrored sources
+            // and IDs inferred from origin_host, even though hydration and
+            // lexical search correctly classify them as remote.
+            SourceFilter::Local | SourceFilter::Remote => {
                 let mut local: HashSet<u32> = self
                     .source_id_to_id
                     .values()
@@ -1043,7 +1052,6 @@ impl SemanticFilterMaps {
                 }
                 Some(local)
             }
-            SourceFilter::Remote => Some(self.remote_source_ids.clone()),
             SourceFilter::SourceId(id) => Some(HashSet::from([self.source_id(id)])),
         };
         Ok(result)
@@ -1087,7 +1095,7 @@ impl frankensearch::core::filter::SearchFilter for SemanticFilter {
             return false;
         }
         if let Some(sources) = &self.sources
-            && !sources.contains(&parsed.source_id)
+            && sources.contains(&parsed.source_id) == self.exclude_sources
         {
             return false;
         }
@@ -1155,6 +1163,8 @@ mod tests {
 
     #[test]
     fn semantic_source_filters_respect_registered_kind_before_local_id_fallback() {
+        use frankensearch::core::filter::SearchFilter;
+
         let canonical_local = source_id_hash(LOCAL_SOURCE_ID);
         let named_local = source_id_hash("backup-local");
         let maps = SemanticFilterMaps::for_tests(
@@ -1173,8 +1183,28 @@ mod tests {
         );
         assert_eq!(
             maps.sources_from_filter(&SourceFilter::Remote).unwrap(),
-            Some(HashSet::from([canonical_local]))
+            Some(HashSet::from([named_local]))
         );
+        let remote = SemanticFilter::from_search_filters(
+            &SearchFilters {
+                source_filter: SourceFilter::Remote,
+                ..Default::default()
+            },
+            &maps,
+        )
+        .unwrap();
+        assert!(remote.exclude_sources);
+        assert!(!remote.is_unrestricted());
+        for (source, expected) in [
+            (canonical_local, true),
+            (named_local, false),
+            (source_id_hash("unregistered-host"), true),
+        ] {
+            assert_eq!(
+                remote.matches(&format!("m|1|0|1|1|{source}|0|100"), None),
+                expected
+            );
+        }
 
         let legacy_maps = SemanticFilterMaps::for_tests(
             HashMap::new(),
@@ -1188,6 +1218,19 @@ mod tests {
                 .unwrap(),
             Some(HashSet::from([canonical_local]))
         );
+        let remote = SemanticFilter::from_search_filters(
+            &SearchFilters {
+                source_filter: SourceFilter::Remote,
+                ..Default::default()
+            },
+            &legacy_maps,
+        )
+        .unwrap();
+        assert!(!remote.matches(&format!("m|1|0|1|1|{canonical_local}|0|100"), None));
+        assert!(remote.matches(
+            &format!("m|1|0|1|1|{}|0|100", source_id_hash("unregistered-host")),
+            None
+        ));
     }
 
     #[test]

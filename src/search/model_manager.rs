@@ -13,8 +13,9 @@ mod coverage;
 mod external;
 mod legacy;
 
+pub(super) use legacy::{declared_ann_path, monolithic_record};
+
 pub use coverage::covered_semantic_record;
-pub(crate) use coverage::observe_covered_semantic_artifact;
 pub(super) use coverage::observe_covered_semantic_artifact_for_readiness;
 #[cfg(all(test, unix))]
 pub(super) use coverage::semantic_artifact_admission_count;
@@ -35,8 +36,8 @@ use crate::search::model_download::{
 use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
 use crate::search::privacy::PrivacySnapshot;
 use crate::search::semantic_manifest::{
-    SemanticCurrentPointerV1, SemanticShardManifest, SemanticShardRecord, TierKind,
-    semantic_shard_artifact_path_is_safe,
+    SemanticCurrentPointerV1, SemanticManifest, SemanticShardManifest, SemanticShardRecord, TierKind,
+    checked_semantic_shard_path, semantic_shard_artifact_path_is_safe,
 };
 use crate::search::vector_index::{
     ROLE_ASSISTANT, ROLE_USER, SemanticFilterMaps, SemanticIndexArtifact,
@@ -325,6 +326,15 @@ pub struct SemanticSetup {
     pub context: Option<SemanticContext>,
 }
 
+impl SemanticSetup {
+    fn unavailable(availability: SemanticAvailability) -> Self {
+        Self {
+            availability,
+            context: None,
+        }
+    }
+}
+
 /// Bind every loaded owner to the epoch observed before any artifact was
 /// opened. The context may wait in a UI worker or caller before attachment;
 /// retaining this seal prevents a later setter from renewing an obsolete one.
@@ -353,6 +363,16 @@ fn with_semantic_privacy(db_path: &Path, load: impl FnOnce() -> SemanticSetup) -
         },
         context: None,
     })
+}
+
+/// Readiness shares the status DB-open allowance and cannot run schema repair
+/// or WAL recovery while it checks a canonical marker or coverage certificate.
+pub(super) fn open_semantic_readiness_db(db_path: &Path) -> anyhow::Result<FrankenStorage> {
+    let budget = std::time::Duration::from_millis(crate::status_budget_ms());
+    FrankenStorage::open_strict_readonly_with_timeout(
+        db_path,
+        crate::STATE_DB_OPEN_TIMEOUT.min(budget),
+    )
 }
 
 const SEMANTIC_POINTER_PROBE_FAILED_REASON: &str = "semantic_pointer_probe_failed";
@@ -476,7 +496,6 @@ fn semantic_artifact_candidate_exists(path: &Path) -> Result<bool, String> {
 }
 
 fn matching_complete_shard_records(
-    data_dir: &Path,
     manifest: &SemanticShardManifest,
     tier: TierKind,
     embedder_id: &str,
@@ -525,18 +544,6 @@ fn matching_complete_shard_records(
                 shard.shard_index
             ));
         }
-        let Some(path) = semantic_sidecar_path(data_dir, &shard.index_path) else {
-            return Err(format!(
-                "selected semantic shard {} has an unsafe artifact path",
-                shard.shard_index
-            ));
-        };
-        if !semantic_artifact_candidate_exists(&path)? {
-            return Err(format!(
-                "selected semantic shard artifact is missing: {}",
-                path.display()
-            ));
-        }
     }
 
     Ok(Some(records))
@@ -551,51 +558,58 @@ fn load_complete_shard_artifacts(
 ) -> Result<Option<Vec<SemanticIndexArtifact>>, String> {
     for tier in [TierKind::Quality, TierKind::Fast] {
         let Some(records) =
-            matching_complete_shard_records(data_dir, manifest, tier, embedder_id, db_fingerprint)?
+            matching_complete_shard_records(manifest, tier, embedder_id, db_fingerprint)?
         else {
             continue;
         };
 
         let mut artifacts = Vec::with_capacity(records.len());
         for shard in records {
-            let Some(path) = semantic_sidecar_path(data_dir, &shard.index_path) else {
-                return Err(format!(
-                    "selected semantic shard {} has an unsafe artifact path",
-                    shard.shard_index
-                ));
-            };
-            let ann_path = if shard.ann_ready {
-                shard
-                    .ann_index_path
-                    .as_deref()
-                    .and_then(|recorded| semantic_sidecar_path(data_dir, recorded))
-                    .and_then(|candidate| {
-                        let selected = select_existing_ann_candidate(candidate.clone());
-                        if selected.is_none() {
-                            tracing::warn!(
-                                path = %candidate.display(),
-                                embedder = embedder_id,
-                                shard = shard.shard_index,
-                                "semantic shard manifest marks ANN ready but its exact sidecar is missing"
-                            );
-                        }
-                        selected
-                    })
+            let path = shard.checked_index_path(data_dir)?;
+            let ann_path = shard
+                .ann_index_path
+                .as_deref()
+                .filter(|_| shard.ann_ready)
+                .map(|recorded| checked_semantic_shard_path(data_dir, recorded))
+                .transpose();
+            // Never hand a redirected pathname to native admission. Keep the
+            // exact owner queryable with the same rejection as certified FSVI.
+            let ann_rejected = ann_path.is_err();
+            let artifact = SemanticIndexArtifact::open(&path, ann_path.ok().flatten())
+                .map_err(|err| format!("semantic shard vector index {}: {err}", path.display()))?;
+            let artifact = if ann_rejected {
+                artifact.with_rejected_ann_path()
             } else {
-                None
+                artifact
             };
-            let artifact = open_validated_semantic_artifact(
-                &path,
-                ann_path,
-                embedder_id,
-                expected_dimension,
-            )
-            .map_err(|err| format!("semantic shard vector index {}: {err}", path.display()))?;
             if shard.dimension != expected_dimension {
                 return Err(format!(
                     "semantic shard manifest {} declares dimension {}, expected {expected_dimension}",
                     path.display(),
                     shard.dimension
+                ));
+            }
+            validate_vector_index_contract(artifact.index(), embedder_id, expected_dimension)
+                .map_err(|error| {
+                    format!("semantic shard vector index {}: {error}", path.display())
+                })?;
+            // These are properties of the retained base shard. A readable
+            // FSVI for the same producer may cover a different set of rows.
+            let index = artifact.index();
+            let quantization = match index.quantization() {
+                frankensearch::index::Quantization::F16 => "f16",
+                frankensearch::index::Quantization::F32 => "f32",
+            };
+            if u64::try_from(index.record_count()).ok() != Some(shard.doc_count)
+                || quantization != shard.quantization
+            {
+                return Err(format!(
+                    "selected semantic shard {} declares {} records in {}, found {} in {}",
+                    path.display(),
+                    shard.doc_count,
+                    shard.quantization,
+                    index.record_count(),
+                    quantization
                 ));
             }
             artifacts.push(artifact);
@@ -945,16 +959,11 @@ fn probe_semantic_availability_for_embedder_with_coverage_probe(
         Ok(false) => {}
         Err(context) => return SemanticAvailability::LoadFailed { context },
     }
-    let index_path = vector_index_path(data_dir, &config.embedder_id);
-    match semantic_artifact_candidate_exists(&index_path) {
-        Ok(true) => {}
-        Ok(false) => return SemanticAvailability::IndexMissing { index_path },
-        Err(context) => return SemanticAvailability::LoadFailed { context },
-    }
-
-    if let Err(context) =
-        open_validated_semantic_artifact(&index_path, None, &config.embedder_id, config.dimension)
-    {
+    let monolith = match legacy::Monolith::select(data_dir, &config.embedder_id) {
+        Ok(monolith) => monolith,
+        Err(availability) => return availability,
+    };
+    if let Err(context) = monolith.open(&config.embedder_id, config.dimension) {
         return SemanticAvailability::LoadFailed { context };
     }
 
@@ -983,19 +992,13 @@ pub(super) fn probe_hash_semantic_availability_with_coverage_probe(
         Ok(false) => {}
         Err(context) => return SemanticAvailability::LoadFailed { context },
     }
-    let index_path = vector_index_path(data_dir, embedder.id());
-    match semantic_artifact_candidate_exists(&index_path) {
-        Ok(false) => SemanticAvailability::IndexMissing { index_path },
+    let monolith = match legacy::Monolith::select(data_dir, embedder.id()) {
+        Ok(monolith) => monolith,
+        Err(availability) => return availability,
+    };
+    match monolith.open(embedder.id(), embedder.dimension()) {
+        Ok(_) => SemanticAvailability::HashFallback,
         Err(context) => SemanticAvailability::LoadFailed { context },
-        Ok(true) => match open_validated_semantic_artifact(
-            &index_path,
-            None,
-            embedder.id(),
-            embedder.dimension(),
-        ) {
-            Ok(_) => SemanticAvailability::HashFallback,
-            Err(context) => SemanticAvailability::LoadFailed { context },
-        },
     }
 }
 
@@ -1052,30 +1055,13 @@ fn load_hash_semantic_context_at_epoch(
             };
         }
     }
-    let index_path = vector_index_path(data_dir, embedder.id());
-    let monolithic_present = match semantic_artifact_candidate_exists(&index_path) {
-        Ok(present) => present,
-        Err(context) => {
-            return SemanticSetup {
-                availability: SemanticAvailability::LoadFailed { context },
-                context: None,
-            };
-        }
-    };
-    if !monolithic_present {
+    let monolith = legacy::Monolith::select(data_dir, embedder.id());
+    if let Err(availability) = &monolith {
         match complete_shard_generation_candidate_exists(data_dir, embedder.id()) {
             Ok(true) => {}
-            Ok(false) => {
-                return SemanticSetup {
-                    availability: SemanticAvailability::IndexMissing { index_path },
-                    context: None,
-                };
-            }
+            Ok(false) => return SemanticSetup::unavailable(availability.clone()),
             Err(context) => {
-                return SemanticSetup {
-                    availability: SemanticAvailability::LoadFailed { context },
-                    context: None,
-                };
+                return SemanticSetup::unavailable(SemanticAvailability::LoadFailed { context });
             }
         }
     }
@@ -1121,11 +1107,10 @@ fn load_hash_semantic_context_at_epoch(
             };
         }
     };
-    if !monolithic_present && shard_artifacts.is_none() {
-        return SemanticSetup {
-            availability: SemanticAvailability::IndexMissing { index_path },
-            context: None,
-        };
+    if shard_artifacts.is_none()
+        && let Err(availability) = &monolith
+    {
+        return SemanticSetup::unavailable(availability.clone());
     }
 
     if let Some(availability) = refuse_stale_semantic_assets(
@@ -1134,6 +1119,7 @@ fn load_hash_semantic_context_at_epoch(
         embedder.id(),
         &SemanticAvailability::HashFallback,
         crate::search::asset_state::SemanticPreference::HashFallback,
+        monolith.as_ref().ok().map(|selected| &selected.manifest),
         shard_artifacts
             .as_ref()
             .map(|generation| generation.db_fingerprint.as_str()),
@@ -1159,14 +1145,11 @@ fn load_hash_semantic_context_at_epoch(
     let artifacts = if let Some(generation) = shard_artifacts {
         generation.artifacts
     } else {
-        let ann_path = hnsw_index_path(data_dir, embedder.id());
-        let ann_path = select_existing_ann_candidate(ann_path);
-        match open_validated_semantic_artifact(
-            &index_path,
-            ann_path,
-            embedder.id(),
-            embedder.dimension(),
-        ) {
+        let monolith = match monolith {
+            Ok(selected) => selected,
+            Err(availability) => return SemanticSetup::unavailable(availability),
+        };
+        match monolith.open(embedder.id(), embedder.dimension()) {
             Ok(artifact) => vec![artifact],
             Err(context) => {
                 return SemanticSetup {
@@ -1337,30 +1320,13 @@ fn load_semantic_context_at_epoch(
             };
         }
     }
-    let index_path = vector_index_path(data_dir, &config.embedder_id);
-    let monolithic_present = match semantic_artifact_candidate_exists(&index_path) {
-        Ok(present) => present,
-        Err(context) => {
-            return SemanticSetup {
-                availability: SemanticAvailability::LoadFailed { context },
-                context: None,
-            };
-        }
-    };
-    if !monolithic_present {
+    let monolith = legacy::Monolith::select(data_dir, &config.embedder_id);
+    if let Err(availability) = &monolith {
         match complete_shard_generation_candidate_exists(data_dir, &config.embedder_id) {
             Ok(true) => {}
-            Ok(false) => {
-                return SemanticSetup {
-                    availability: SemanticAvailability::IndexMissing { index_path },
-                    context: None,
-                };
-            }
+            Ok(false) => return SemanticSetup::unavailable(availability.clone()),
             Err(context) => {
-                return SemanticSetup {
-                    availability: SemanticAvailability::LoadFailed { context },
-                    context: None,
-                };
+                return SemanticSetup::unavailable(SemanticAvailability::LoadFailed { context });
             }
         }
     }
@@ -1406,11 +1372,10 @@ fn load_semantic_context_at_epoch(
             };
         }
     };
-    if !monolithic_present && shard_artifacts.is_none() {
-        return SemanticSetup {
-            availability: SemanticAvailability::IndexMissing { index_path },
-            context: None,
-        };
+    if shard_artifacts.is_none()
+        && let Err(availability) = &monolith
+    {
+        return SemanticSetup::unavailable(availability.clone());
     }
 
     if let Some(availability) = refuse_stale_semantic_assets(
@@ -1421,6 +1386,7 @@ fn load_semantic_context_at_epoch(
             embedder_id: config.embedder_id.clone(),
         },
         crate::search::asset_state::SemanticPreference::DefaultModel,
+        monolith.as_ref().ok().map(|selected| &selected.manifest),
         shard_artifacts
             .as_ref()
             .map(|generation| generation.db_fingerprint.as_str()),
@@ -1446,14 +1412,11 @@ fn load_semantic_context_at_epoch(
     let artifacts = if let Some(generation) = shard_artifacts {
         generation.artifacts
     } else {
-        let ann_path = hnsw_index_path(data_dir, &config.embedder_id);
-        let ann_path = select_existing_ann_candidate(ann_path);
-        match open_validated_semantic_artifact(
-            &index_path,
-            ann_path,
-            &config.embedder_id,
-            config.dimension,
-        ) {
+        let monolith = match monolith {
+            Ok(selected) => selected,
+            Err(availability) => return SemanticSetup::unavailable(availability),
+        };
+        match monolith.open(&config.embedder_id, config.dimension) {
             Ok(artifact) => vec![artifact],
             Err(context) => {
                 return SemanticSetup {
@@ -1531,6 +1494,7 @@ fn refuse_stale_semantic_assets(
     served_embedder_id: &str,
     availability_if_served: &SemanticAvailability,
     preference: crate::search::asset_state::SemanticPreference,
+    selected_manifest: Option<&SemanticManifest>,
     admitted_shard_fingerprint: Option<&str>,
 ) -> Option<SemanticAvailability> {
     let semantic_identity_tier = if served_embedder_id == HashEmbedder::default().id() {
@@ -1575,6 +1539,7 @@ fn refuse_stale_semantic_assets(
         availability_if_served,
         preference,
         Some(&db_fingerprint),
+        selected_manifest,
     );
     // The tier that actually backs the artifact being served. The overall
     // verdict can be `can_search` on the strength of the *other* tier (e.g.
@@ -2111,6 +2076,122 @@ mod tests {
         );
     }
 
+    #[test]
+    fn published_monolith_controls_exact_and_optional_ann_selection() -> anyhow::Result<()> {
+        use crate::search::asset_state::{SemanticPreference, semantic_state_from_availability};
+        use crate::search::semantic_manifest::HnswRecord;
+
+        let tmp = tempdir()?;
+        let root = tmp.path();
+        let db = root.join("cass.db");
+        drop(FrankenStorage::open(&db)?);
+        let fingerprint = crate::indexer::lexical_storage_fingerprint_for_db(&db)?;
+        let embedder = HashEmbedder::default();
+        let vector = "vector_index/published-hash.fsvi";
+        let ann = "vector_index/published-hash.chsw";
+        let selected_vector = root.join(vector);
+        let selected_ann = root.join(ann);
+        write_hash_vector_index(&selected_vector, 2);
+        // Both conventional paths exist and the conventional FSVI is a valid
+        // image from the same producer, but it contains only one record.
+        write_hash_vector_index(&vector_index_path(root, embedder.id()), 1);
+        std::fs::write(hnsw_index_path(root, embedder.id()), b"unpublished ANN")?;
+        std::fs::write(&selected_ann, b"declared ANN candidate")?;
+        let mut manifest = SemanticManifest::default();
+        assert!(manifest.adopt_legacy_artifact(
+            TierKind::Fast,
+            embedder.id(),
+            "hash",
+            embedder.dimension(),
+            2,
+            1,
+            &fingerprint,
+            vector,
+            std::fs::metadata(&selected_vector)?.len(),
+        ));
+        manifest.publish_hnsw(HnswRecord {
+            base_tier: TierKind::Fast,
+            embedder_id: embedder.id().to_owned(),
+            ef_search: 64,
+            index_path: ann.to_owned(),
+            size_bytes: std::fs::metadata(&selected_ann)?.len(),
+            built_at_ms: 1,
+            ready: true,
+        });
+        manifest.save(root)?;
+
+        let selected = load_hash_semantic_context_strict(root, &db)
+            .context
+            .expect("current ledger");
+        assert_eq!(selected.artifacts[0].fsvi_path(), selected_vector);
+        assert_eq!(selected.artifacts[0].index().record_count(), 2);
+        assert_eq!(
+            selected.artifacts[0].ann_path(),
+            Some(selected_ann.as_path())
+        );
+        drop(selected);
+        let state = semantic_state_from_availability(
+            root,
+            &probe_hash_semantic_availability(root),
+            SemanticPreference::HashFallback,
+            Some(&fingerprint),
+        );
+        assert!(state.can_search && state.hnsw_present && !state.hnsw_ready);
+        assert_eq!(state.vector_index_path, Some(selected_vector.clone()));
+        assert_eq!(state.hnsw_path, Some(selected_ann));
+
+        manifest.hnsw.as_mut().unwrap().ready = false;
+        manifest.save(root)?;
+        let revoked = load_hash_semantic_context_strict(root, &db)
+            .context
+            .expect("exact owner");
+        assert!(revoked.artifacts[0].ann_path().is_none());
+        drop(revoked);
+
+        std::fs::rename(&selected_vector, root.join("vector_index/withdrawn.fsvi"))?;
+        assert!(matches!(
+            probe_hash_semantic_availability(root),
+            SemanticAvailability::IndexMissing { index_path } if index_path == selected_vector
+        ));
+        let missing = load_hash_semantic_context_strict(root, &db);
+        assert!(missing.context.is_none());
+        assert!(matches!(
+            missing.availability,
+            SemanticAvailability::IndexMissing { index_path } if index_path == selected_vector
+        ));
+        // A withdrawal, a producer replacement and an explicit revocation all
+        // leave the old conventional file on disk. It is no longer published.
+        let published = manifest.fast_tier.clone().unwrap();
+        for change in ["unready", "replaced", "withdrawn"] {
+            let mut record = published.clone();
+            match change {
+                "unready" => record.ready = false,
+                "replaced" => record.embedder_id = "another-producer".to_owned(),
+                _ => {}
+            }
+            manifest.fast_tier = (change != "withdrawn").then_some(record);
+            manifest.save(root)?;
+            assert!(matches!(
+                probe_hash_semantic_availability(root),
+                SemanticAvailability::IndexStale { .. }
+            ), "{change}");
+            assert!(load_hash_semantic_context_strict(root, &db).context.is_none(), "{change}");
+        }
+        manifest.fast_tier = Some(published);
+        // An uncertified declaration cannot borrow the read policy of a
+        // certified or immutable publication, even if the FSVI itself parses.
+        let protected = "vector_index/served/uncertified.fsvi";
+        let protected_path = root.join(protected);
+        write_hash_vector_index(&protected_path, 1);
+        manifest.fast_tier.as_mut().unwrap().index_path = protected.to_owned();
+        manifest.save(root)?;
+        assert!(matches!(
+            load_hash_semantic_context_strict(root, &db).availability,
+            SemanticAvailability::LoadFailed { .. }
+        ));
+        Ok(())
+    }
+
     /// GH #404: a vector index that parses but whose manifest record was
     /// built against a different database fingerprint must not be served —
     /// `cass status` already reports `can_search:false` for it, and the
@@ -2543,6 +2624,48 @@ mod tests {
         shard_path
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shard_ann_refuses_redirected_child_of_configured_symlink_root() {
+        use crate::search::vector_index::SemanticAnnUnavailableReason;
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let embedder = HashEmbedder::default();
+        publish_hash_shard_generation(root.path(), "current", "shards/base.fsvi");
+        std::fs::write(outside.path().join("graph.chsw"), b"untrusted").unwrap();
+        symlink(outside.path(), root.path().join("redirected")).unwrap();
+        let configured = outside.path().join("cass-data");
+        symlink(root.path(), &configured).unwrap();
+        let mut manifest = SemanticShardManifest::load(&configured).unwrap().unwrap();
+        let shard = &mut manifest.shards[0];
+        shard.ann_ready = true;
+        shard.ann_size_bytes = 9;
+        shard.ann_index_path = Some("redirected/graph.chsw".to_string());
+
+        let artifacts = load_complete_shard_artifacts(
+            &configured,
+            &manifest,
+            embedder.id(),
+            embedder.dimension(),
+            "current",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(
+            artifacts[0].fsvi_path(),
+            configured.join("shards/base.fsvi")
+        );
+        assert_eq!(artifacts[0].index().record_count(), 1);
+        assert!(artifacts[0].ann_path().is_none());
+        assert_eq!(
+            artifacts[0].ann_unavailable_reason(),
+            Some(SemanticAnnUnavailableReason::SidecarOpenFailed)
+        );
+    }
+
     #[test]
     fn shard_candidate_probe_is_false_without_manifest() {
         let tmp = tempdir().unwrap();
@@ -2793,6 +2916,7 @@ mod tests {
             embedder.id(),
             &SemanticAvailability::HashFallback,
             SemanticPreference::HashFallback,
+            None,
             selected_shards
                 .as_ref()
                 .map(|generation| generation.db_fingerprint.as_str()),
@@ -2873,6 +2997,7 @@ mod tests {
             embedder.id(),
             &SemanticAvailability::HashFallback,
             SemanticPreference::HashFallback,
+            None,
             Some(&admitted.db_fingerprint),
         )
         .expect("current on-disk metadata cannot refresh the already admitted old cohort");
@@ -2896,6 +3021,7 @@ mod tests {
                 embedder.id(),
                 &SemanticAvailability::HashFallback,
                 SemanticPreference::HashFallback,
+                None,
                 Some(&current_admission.db_fingerprint),
             )
             .is_none()
@@ -2910,6 +3036,7 @@ mod tests {
             embedder.id(),
             &SemanticAvailability::HashFallback,
             SemanticPreference::HashFallback,
+            None,
             Some(&current_admission.db_fingerprint),
         )
         .expect("matching fingerprints must still honor canonical identity invalidation");
@@ -2947,6 +3074,7 @@ mod tests {
                 HashEmbedder::default().id(),
                 &SemanticAvailability::HashFallback,
                 SemanticPreference::HashFallback,
+                None,
                 admitted_fingerprint,
             )
             .expect("unverifiable freshness must refuse both monoliths and admitted shards");
@@ -3021,6 +3149,10 @@ mod tests {
             "wrong_dimension",
             "wrong_revision",
             "wrong_embedder",
+            "manifest_doc_count",
+            "manifest_quantization",
+            "manifest_file_size",
+            "alias_path",
             "duplicate_index",
             "inconsistent_count",
             "inconsistent_revision",
@@ -3107,8 +3239,20 @@ mod tests {
                 } else {
                     write_hash_vector_index(&shard_path, 1);
                 }
+                if let Ok(metadata) = std::fs::symlink_metadata(&shard_path) {
+                    record.size_bytes = metadata.len();
+                }
+                if failure == "manifest_quantization" {
+                    record.quantization = "f32".to_string();
+                }
                 if shard_index == 1 {
                     match failure {
+                        "manifest_file_size" => record.size_bytes += 1,
+                        "manifest_doc_count" => record.doc_count += 1,
+                        "alias_path" => {
+                            record.index_path =
+                                format!("vector_index/shards/{}/./shard-0.fsvi", embedder.id())
+                        }
                         "corrupt" => std::fs::write(&shard_path, b"not an FSVI")
                             .expect("corrupt selected shard"),
                         "unsafe_path" => record.index_path = "../outside.fsvi".to_string(),

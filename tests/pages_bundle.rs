@@ -201,6 +201,10 @@ mod tests {
             );
         }
 
+        // Browser update detection compares worker script bytes.
+        let worker = fs::read_to_string(site_dir.join("sw.js"))?;
+        assert!(!worker.contains("__CASS_BUNDLE_CACHE_GENERATION__"));
+
         // Static files
         assert!(
             site_dir.join("robots.txt").exists(),
@@ -463,7 +467,9 @@ mod tests {
         assert!(!result.site_dir.join("qr-code.svg").exists());
         assert!(!result.site_dir.join("integrity-fingerprint.txt").exists());
         assert!(!result.site_dir.join("master-key.json").exists());
-        let analytics_status = fs::read_to_string(result.site_dir.join("analytics_status.json"))?;
+        assert!(!result.site_dir.join("analytics_status.json").exists());
+        let analytics_status =
+            fs::read_to_string(result.private_dir.join("analytics_status.json"))?;
         assert!(analytics_status.contains("rebuild_track_b"));
 
         // Verify config.json doesn't contain DEK or secrets
@@ -1019,28 +1025,31 @@ mod tests {
     }
 
     #[test]
-    fn test_search_route_state_restores_filters_and_back_navigation() {
-        let viewer_js = include_str!("../src/pages_assets/viewer.js");
-        assert!(
-            viewer_js.contains("const searchParams = parseSearchParams(route);")
-                && viewer_js.contains("setSearchRoute(searchParams).catch")
-                && viewer_js.contains(
-                    "router.navigate(buildSearchPath(searchState.query, searchState.filters));"
-                ),
-            "viewer should restore routed search filters into the live search UI and preserve the current query/filter state when navigating back from a conversation"
-        );
-
-        let search_js = include_str!("../src/pages_assets/search.js");
-        assert!(
-            search_js
-                .contains("export async function setSearchRoute(routeSearch = {}, options = {}) {")
-                && search_js.contains("currentFilters = normalizeRouteFilters(routeSearch);")
-                && search_js.contains("const hasBounds = since !== null || until !== null;")
-                && search_js.contains(
-                    "timePreset: hasBounds ? SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE : null,"
-                ),
-            "search should expose a route-state application path that restores routed filters instead of keeping stale in-memory filters alive"
-        );
+    fn test_search_routes_keep_mode_and_rejected_custom_range() -> Result<()> {
+        // The viewer's actual result/back/refresh lifecycle runs in
+        // pages_conversation_find_ui.mjs via pages_node_behavior_suites_pass.
+        // A source-substring check previously required the broken back handler.
+        run_node_module_assertions(
+            r#"
+                import assert from 'node:assert/strict';
+                import { Router, buildSearchPath, parseSearchParams } from './src/pages_assets/router.js';
+                const router = new Router({ autoInit: false });
+                const path = buildSearchPath('run', {
+                    agent: 'codex', workspace: '/project/one?x=1&y=2',
+                    searchMode: 'code', since: 0, until: 4000, timePreset: 'custom',
+                });
+                assert.deepEqual(parseSearchParams(router._parseHash(path)), {
+                    query: 'run', searchMode: 'code', agent: 'codex',
+                    workspace: '/project/one?x=1&y=2', timePreset: null,
+                    since: '0', until: '4000',
+                });
+                const invalid = buildSearchPath('run', { timePreset: 'custom', searchMode: 'wrong' });
+                const parsed = parseSearchParams(router._parseHash(invalid));
+                assert.equal(parsed.timePreset, 'custom');
+                assert.equal(parsed.searchMode, 'wrong');
+            "#,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -1855,7 +1864,7 @@ mod tests {
             !install_body.contains("self.skipWaiting()")
                 && sw_js.contains("event.waitUntil(skipWaitingTask);")
                 && sw_js.contains("event.waitUntil(clearCacheTask);")
-                && sw_js.contains("const CACHE_VERSION = \"v10\";"),
+                && sw_js.contains("const CACHE_VERSION = \"v16\";"),
             "updates must wait for explicit user activation and every async message operation must extend its event lifetime"
         );
         assert!(
@@ -2601,10 +2610,13 @@ mod tests {
         let crypto_worker_js = include_str!("../src/pages_assets/crypto_worker.js");
         assert!(
             crypto_worker_js.contains("dbBytes = new Uint8Array(payload.total_plaintext_size);")
-                && crypto_worker_js.contains("const plaintext = await decompressDeflate(")
+                && crypto_worker_js
+                    .contains("await inflateInto(compressedChunk, destination, controller.signal)")
                 && crypto_worker_js.contains("payload.chunk_size")
-                && crypto_worker_js.contains("dbBytes.set(plaintext, totalDecrypted);")
-                && crypto_worker_js.contains("plaintext.fill(0);")
+                && crypto_worker_js
+                    .contains("dbBytes.subarray(totalDecrypted, totalDecrypted + payload.chunk_size)")
+                && crypto_worker_js.contains("destination.set(block, written);")
+                && crypto_worker_js.contains("block.fill(0);")
                 && !crypto_worker_js.contains("const plaintextChunks = [];")
                 && !crypto_worker_js
                     .contains("const compressed = concatenateChunks(decryptedChunks);"),
@@ -2824,12 +2836,12 @@ mod tests {
                 vm.createContext(context);
                 vm.runInContext(code, context);
 
-                const inflated = await context.decompressDeflate(
+                const inflated = await context.inflateInto(
                     new Uint8Array(40_000),
-                    100_000
+                    new Uint8Array(100_000)
                 );
-                if (inflated.byteLength !== 3) {
-                    throw new Error(`expected one output byte per input slice, got ${inflated.byteLength}`);
+                if (inflated !== 3) {
+                    throw new Error(`expected one output byte per input slice, got ${inflated}`);
                 }
                 const expectedLengths = [16_384, 16_384, 7_232];
                 if (JSON.stringify(pushes.map(push => push.length)) !== JSON.stringify(expectedLengths)) {
@@ -2849,7 +2861,7 @@ mod tests {
                 };
                 let rejected = false;
                 try {
-                    await context.decompressDeflate(new Uint8Array(40), 5);
+                    await context.inflateInto(new Uint8Array(40), new Uint8Array(5));
                 } catch (error) {
                     if (!String(error.message).includes('5-byte archive limit')) {
                         throw new Error(`unexpected decompression-bound error: ${error.message}`);
@@ -2979,12 +2991,15 @@ mod tests {
                 const code = `
                     const activeAppInitToken = 1;
                     const ARCHIVE_SCOPE_URL = new URL('https://example.test/archive/');
+                    let plaintextTransfer = null;
+                    function cancelPlaintextTransfer() { plaintextTransfer?.abort(); }
+                    function isCurrentAppInitToken(token) { return token === activeAppInitToken; }
                     function getUnencryptedPayloadPath() { return './payload/data.db'; }
                     function getUnencryptedPayloadSize() { return 4; }
                     ${source.slice(start, end)}
                 `;
                 const context = {
-                    URL,
+                    URL, AbortController,
                     fetch: async () => ({ ok: true, status: 206 }),
                 };
                 vm.createContext(context);

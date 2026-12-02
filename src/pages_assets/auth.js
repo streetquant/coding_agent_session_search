@@ -14,11 +14,13 @@ import {
 import { closeDatabase } from "./database.js";
 import { createStrengthMeter } from "./password-strength.js";
 import { SESSION_CONFIG } from "./session.js";
-import { getArchiveScopeId, getStorageMode, getStoredMode, StorageMode } from "./storage.js";
+import { getArchiveScopeId, getStorageMode, getStoredMode, initStorage, StorageMode } from "./storage.js";
 import { registerServiceWorker } from "./sw-register.js";
 
 // State
 let config = null;
+let plaintextIntegrity = null;
+let plaintextTransfer = null;
 let worker = null;
 let qrScanner = null;
 let strengthMeter = null;
@@ -27,6 +29,7 @@ let tofuStatus = { valid: true, isFirstVisit: true };
 let unlockInFlight = false;
 let decryptInFlight = false;
 let lockInFlight = false;
+let pendingStorageCleanup = null;
 let activeQrScannerSession = 0;
 let activeUnlockRequestId = null;
 let activeDecryptRequestId = null;
@@ -36,6 +39,12 @@ let qrLibraryLoadPromise = null;
 let qrScannerTeardownPromise = null;
 let activeSessionExpiryTs = 0;
 let activeSessionExpiryTimerId = null;
+// Retain only key names, never their values. An observed or attempted write
+// stays owned by this tab until a read verifies that the key is absent.
+const unclearedSessionKeys = new Map([
+  [StorageMode.SESSION, new Set()],
+  [StorageMode.LOCAL, new Set()],
+]);
 const MAX_SESSION_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_BROWSER_DATABASE_SIZE = 512 * 1024 * 1024;
 const ARCHIVE_SCOPE_URL = new URL("./", import.meta.url);
@@ -46,6 +55,9 @@ const LEGACY_SESSION_KEYS = {
   EXPIRY: "cass_session_expiry",
   UNLOCKED: "cass_unlocked",
 };
+const SESSION_STORAGE_CLEANUP_MESSAGE =
+  "This tab is locked, but the browser could not clear every saved session key. " +
+  "Clear this site's browser data before reopening the archive.";
 
 // DOM Elements
 const elements = {
@@ -82,12 +94,29 @@ async function init() {
   // Set up event listeners
   setupEventListeners();
 
+  // The storage module starts in memory mode. Load its saved preference before
+  // authentication tries to restore a session; viewer initialization is later.
+  try {
+    await initStorage();
+  } catch (error) {
+    showError("Could not load your archive settings. Reload this page to try again.");
+    console.error("Storage settings initialization failed:", error);
+    disableForm();
+    return;
+  }
+
   // Load configuration
   try {
-    config = await loadConfig();
-    tofuStatus = await displayFingerprint();
+    const metadata = await loadArchiveMetadata();
+    config = metadata.config;
+    plaintextIntegrity = metadata.plaintextIntegrity;
+    tofuStatus = await displayFingerprint(metadata.manifest, config);
   } catch (error) {
-    showError("Failed to load archive configuration. The archive may be corrupted.");
+    config = null;
+    plaintextIntegrity = null;
+    clearStoredSession();
+    disableForm();
+    showError("Archive verification failed. Reload the page or obtain a fresh copy of the archive.");
     console.error("Config load error:", error);
     return;
   }
@@ -186,7 +215,12 @@ function setupEventListeners() {
   window.addEventListener("cass:session-mode-change", (event) => {
     const mode = event?.detail?.mode;
     if (mode === StorageMode.MEMORY) {
-      clearStoredSession();
+      if (!clearStoredSession().cleared) {
+        void recoverFromAppInitFailure(
+          SESSION_STORAGE_CLEANUP_MESSAGE,
+          new Error("Session storage cleanup failed"),
+        );
+      }
       return;
     }
 
@@ -249,7 +283,14 @@ function resetCryptoWorker() {
   }
 }
 
+function cancelPlaintextTransfer() {
+  const transfer = plaintextTransfer;
+  plaintextTransfer = null;
+  transfer?.abort();
+}
+
 function beginAppInitAttempt() {
+  cancelPlaintextTransfer();
   activeAppInitToken += 1;
   return activeAppInitToken;
 }
@@ -259,6 +300,7 @@ function isCurrentAppInitToken(token) {
 }
 
 function invalidateAppInitAttempt() {
+  cancelPlaintextTransfer();
   activeAppInitToken += 1;
 }
 
@@ -370,15 +412,76 @@ function isCurrentWorkerMessage(type, requestId) {
   }
 }
 
-/**
- * Load config.json from the archive
- */
-async function loadConfig() {
-  const response = await fetch(new URL("config.json", ARCHIVE_SCOPE_URL));
-  if (!response.ok) {
-    throw new Error(`Failed to load config: ${response.status}`);
+// Bound decoded JSON before parsing, including responses without Content-Length.
+async function readMetadata(response, limit, filename) {
+  if (response.status !== 200 || !response.body?.getReader) {
+    throw new Error(`Could not read ${filename} (HTTP ${response.status})`);
   }
-  return response.json();
+  const reader = response.body.getReader();
+  let bytes = new Uint8Array(0);
+  let used = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const required = used + value.byteLength;
+      if (required > limit) throw new Error(`${filename} exceeds the browser metadata limit`);
+      if (required > bytes.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(required, 4096, bytes.length * 2)));
+        grown.set(bytes.subarray(0, used));
+        bytes = grown;
+      }
+      bytes.set(value, used);
+      used = required;
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  const content = bytes.subarray(0, used);
+  return { content, value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)) };
+}
+
+function integrityEntry(manifest, path) {
+  const entry = manifest?.files?.[path];
+  if (manifest?.version !== 1 || !Object.hasOwn(manifest.files ?? {}, path) ||
+      !Number.isSafeInteger(entry?.size) || entry.size < 0 ||
+      typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+    throw new Error(`Missing or invalid integrity record for ${path}`);
+  }
+  return entry;
+}
+
+async function verifyArchiveBytes(bytes, entry, path) {
+  if (bytes.byteLength !== entry.size) throw new Error(`Size mismatch for ${path}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  if (Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("") !== entry.sha256) {
+    throw new Error(`SHA-256 mismatch for ${path}`);
+  }
+}
+
+async function loadArchiveMetadata() {
+  const raw = await readMetadata(await fetch(new URL("config.json", ARCHIVE_SCOPE_URL)),
+    8 * 1024 * 1024, "config.json");
+  const response = await fetch(new URL("integrity.json", ARCHIVE_SCOPE_URL));
+  // Older standalone archives can lack a manifest. Only an explicit absence
+  // selects their existing config-based fingerprint.
+  if (response.status === 404) {
+    return { config: raw.value, plaintextIntegrity: null, manifest: null };
+  }
+  const { value: manifest } = await readMetadata(response, 32 * 1024 * 1024, "integrity.json");
+  await verifyArchiveBytes(raw.content, integrityEntry(manifest, "config.json"), "config.json");
+  let plaintextIntegrity = null;
+  if (raw.value?.encrypted === false) {
+    const relative = unencryptedPayloadPath(raw.value).slice(2);
+    plaintextIntegrity = integrityEntry(manifest, relative);
+    if (plaintextIntegrity.size !== raw.value.payload?.size_bytes) {
+      throw new Error(`Conflicting payload size for ${relative}`);
+    }
+  }
+  return { config: raw.value, plaintextIntegrity, manifest };
 }
 
 function getSessionKeys() {
@@ -399,40 +502,46 @@ function getTofuKey() {
 /**
  * Display integrity fingerprint with TOFU verification
  */
-async function displayFingerprint() {
-  try {
-    // Try to load integrity.json if it exists
-    const response = await fetch(new URL("integrity.json", ARCHIVE_SCOPE_URL));
-    if (response.ok) {
-      const integrity = await response.json();
-      const fingerprint = await computeFingerprint(JSON.stringify(integrity));
-      elements.fingerprintValue.textContent = fingerprint;
+async function displayFingerprint(manifest, config) {
+  // Older viewers pinned JSON.stringify(manifest) and displayed colon-separated
+  // bytes. Honor a matching stored pin once when upgrading the same bundle.
+  const legacyFingerprint = await computeFingerprint(JSON.stringify(manifest ?? config));
+  const fingerprint = manifest ? await ownerFingerprint(manifest) : legacyFingerprint;
+  elements.fingerprintValue.textContent = fingerprint;
+  const result = await verifyTofu(fingerprint, getTofuKey(), legacyFingerprint);
+  displayTofuStatus(result);
+  return result;
+}
 
-      // TOFU verification
-      const result = await verifyTofu(fingerprint, getTofuKey());
-      displayTofuStatus(result);
-      return result;
-    } else {
-      // Fall back to config fingerprint
-      const fingerprint = await computeFingerprint(JSON.stringify(config));
-      elements.fingerprintValue.textContent = fingerprint;
-
-      const result = await verifyTofu(fingerprint, getTofuKey());
-      displayTofuStatus(result);
-      return result;
+// Match the CLI's compute_fingerprint exactly: UTF-8 path order, path bytes
+// followed by the ASCII hex digest, and the first eight digest bytes in hex.
+// UTF-16 sorting would disagree with Rust for some non-ASCII filenames.
+async function ownerFingerprint(manifest) {
+  const encoder = new TextEncoder();
+  let length = 0;
+  const entries = Object.keys(manifest.files).map(path => {
+    const { sha256 } = integrityEntry(manifest, path);
+    const name = encoder.encode(path);
+    length += name.length + sha256.length;
+    return { name, sha256 };
+  });
+  entries.sort((a, b) => {
+    const end = Math.min(a.name.length, b.name.length);
+    for (let i = 0; i < end; i++) {
+      if (a.name[i] !== b.name[i]) return a.name[i] - b.name[i];
     }
-  } catch (error) {
-    // Use export_id as fallback fingerprint
-    if (config?.export_id) {
-      const bytes = base64ToBytes(config.export_id);
-      const fingerprint = formatFingerprint(bytes.slice(0, 8));
-      elements.fingerprintValue.textContent = fingerprint;
-    } else {
-      elements.fingerprintValue.textContent = "unavailable";
-    }
-
-    return { valid: true, isFirstVisit: true };
+    return a.name.length - b.name.length;
+  });
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const { name, sha256 } of entries) {
+    bytes.set(name, offset);
+    offset += name.length;
+    encoder.encodeInto(sha256, bytes.subarray(offset));
+    offset += sha256.length;
   }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest.subarray(0, 8), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function setupUnencryptedMode() {
@@ -494,7 +603,7 @@ function setupUnencryptedMode() {
  * Verify fingerprint using TOFU (Trust On First Use)
  * Returns: { valid: true, isFirstVisit: boolean } or { valid: false, reason: string, previousFingerprint: string }
  */
-async function verifyTofu(currentFingerprint, storageKey) {
+async function verifyTofu(currentFingerprint, storageKey, legacyFingerprint = null) {
   try {
     const storedFingerprint = localStorage.getItem(storageKey);
 
@@ -502,6 +611,14 @@ async function verifyTofu(currentFingerprint, storageKey) {
       // First visit - store fingerprint
       localStorage.setItem(storageKey, currentFingerprint);
       return { valid: true, isFirstVisit: true };
+    }
+
+    if (storedFingerprint !== currentFingerprint && storedFingerprint === legacyFingerprint) {
+      localStorage.setItem(storageKey, currentFingerprint);
+      if (localStorage.getItem(storageKey) !== currentFingerprint) {
+        return { valid: false, reason: "TOFU_UNAVAILABLE" };
+      }
+      return { valid: true, isFirstVisit: false };
     }
 
     if (storedFingerprint === currentFingerprint) {
@@ -517,9 +634,9 @@ async function verifyTofu(currentFingerprint, storageKey) {
       currentFingerprint: currentFingerprint,
     };
   } catch (e) {
-    // LocalStorage may be disabled
+    // Manual unlock remains available when persistent identity cannot be checked.
     console.warn("TOFU check unavailable:", e);
-    return { valid: true, isFirstVisit: true };
+    return { valid: false, reason: "TOFU_UNAVAILABLE" };
   }
 }
 
@@ -542,6 +659,8 @@ function displayTofuStatus(result) {
 
     // Also show a visible warning
     showTofuWarning(result);
+  } else if (!result.valid) {
+    helpElement.title = "Fingerprint history is unavailable in this browser";
   } else if (result.isFirstVisit) {
     helpElement.title = "First visit - fingerprint stored for future verification";
   } else {
@@ -592,8 +711,7 @@ function showTofuWarning(result) {
 
     // Add event listeners
     document.getElementById("tofu-accept-btn")?.addEventListener("click", () => {
-      acceptNewFingerprint(result.currentFingerprint);
-      warning.remove();
+      if (acceptNewFingerprint(result.currentFingerprint)) warning.remove();
     });
 
     document.getElementById("tofu-dismiss-btn")?.addEventListener("click", () => {
@@ -606,9 +724,13 @@ function showTofuWarning(result) {
  * Accept new fingerprint (user acknowledges the change)
  */
 function acceptNewFingerprint(newFingerprint) {
+  if (tofuStatus?.currentFingerprint !== newFingerprint) return false;
   const tofuKey = getTofuKey();
   try {
     localStorage.setItem(tofuKey, newFingerprint);
+    if (localStorage.getItem(tofuKey) !== newFingerprint) throw new Error("Fingerprint was not saved");
+    tofuStatus = { valid: true, isFirstVisit: false };
+    hideError();
 
     // Update UI
     const helpElement = elements.fingerprintHelp;
@@ -617,9 +739,22 @@ function acceptNewFingerprint(newFingerprint) {
       helpElement.classList.add("tofu-verified");
       helpElement.title = "Fingerprint updated - new fingerprint stored";
     }
+    return true;
   } catch (e) {
     console.warn("Failed to store new fingerprint:", e);
+    showError("Could not save the accepted fingerprint.");
+    return false;
   }
+}
+
+function canOpenArchive() {
+  if (!config) return false;
+  if (tofuStatus?.reason === "TOFU_VIOLATION") {
+    showTofuWarning(tofuStatus);
+    showError("The archive fingerprint changed. Verify it and accept the change before opening.");
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -650,7 +785,7 @@ async function handleUnlockClick(event) {
     event.preventDefault();
   }
 
-  if (lockInFlight || unlockInFlight || decryptInFlight) {
+  if (!canOpenArchive() || lockInFlight || unlockInFlight || decryptInFlight) {
     return;
   }
 
@@ -714,7 +849,7 @@ function toggleFingerprintTooltip() {
  * Open QR code scanner
  */
 async function openQrScanner() {
-  if (lockInFlight) {
+  if (!canOpenArchive() || lockInFlight) {
     return;
   }
   const initToken = activeAppInitToken;
@@ -810,7 +945,7 @@ function handleQrSuccess(decodedText) {
  * prints. Both reach the worker's UNLOCK_RECOVERY path unchanged.
  */
 function unlockWithRecoveryText(text, progressText) {
-  if (lockInFlight) {
+  if (!worker || !canOpenArchive() || lockInFlight || unlockInFlight || decryptInFlight) {
     return;
   }
   hideError();
@@ -954,7 +1089,7 @@ async function handleWorkerError(error) {
   activeUnlockRequestId = null;
   activeDecryptRequestId = null;
   clearActiveSessionExpiry();
-  clearStoredSession();
+  const sessionStorageCleared = clearStoredSession().cleared;
   window.cassSession = null;
   if (elements.passwordInput) {
     elements.passwordInput.value = "";
@@ -970,7 +1105,9 @@ async function handleWorkerError(error) {
   if (hadActiveSession) {
     broadcastAuthLock("lock");
   }
-  showError("The decryption worker stopped unexpectedly. Reload this page to try again.");
+  showError(sessionStorageCleared
+    ? "The decryption worker stopped unexpectedly. Reload this page to try again."
+    : SESSION_STORAGE_CLEANUP_MESSAGE);
   void closeQrScanner();
 }
 
@@ -1176,27 +1313,33 @@ async function transitionToAppUnencrypted() {
 async function loadUnencryptedDatabase(initToken = activeAppInitToken) {
   const payloadPath = getUnencryptedPayloadPath();
   const expectedSize = getUnencryptedPayloadSize();
-  const response = await fetch(new URL(payloadPath, ARCHIVE_SCOPE_URL));
-  if (response.status !== 200) {
-    throw new Error(`Failed to load database: ${response.status}`);
-  }
-
-  const dbBytes = await readResponseBytesExact(response, expectedSize, "Unencrypted database");
-  if (!isCurrentAppInitToken(initToken)) {
-    dbBytes.fill(0);
-    return false;
-  }
+  if (!isCurrentAppInitToken(initToken)) return false;
+  cancelPlaintextTransfer();
+  const transfer = new AbortController();
+  plaintextTransfer = transfer;
+  const { signal } = transfer;
+  let dbBytes;
   let dbModule;
+  const wipe = () => dbBytes?.fill(0);
+  signal.addEventListener("abort", wipe, { once: true });
   try {
+    const response = await fetch(new URL(payloadPath, ARCHIVE_SCOPE_URL), { cache: "no-store", signal });
+    if (response.status !== 200) throw new Error(`Failed to load database: ${response.status}`);
+    dbBytes = await readResponseBytesExact(response, expectedSize, "Unencrypted database", signal);
+    if (signal.aborted || !isCurrentAppInitToken(initToken)) return false;
+    if (plaintextIntegrity) await verifyArchiveBytes(dbBytes, plaintextIntegrity, payloadPath);
+    if (signal.aborted || !isCurrentAppInitToken(initToken)) return false;
     dbModule = await import("./database.js");
-    if (!isCurrentAppInitToken(initToken)) {
-      return false;
-    }
+    if (signal.aborted || !isCurrentAppInitToken(initToken)) return false;
     await dbModule.initDatabase(dbBytes);
+    if (signal.aborted) return false;
+  } catch (error) {
+    if (signal.aborted) return false;
+    throw error;
   } finally {
-    // database.js consumes and wipes this view. Wipe again if import failed
-    // before it could take ownership.
-    dbBytes.fill(0);
+    signal.removeEventListener("abort", wipe);
+    wipe();
+    if (plaintextTransfer === transfer) plaintextTransfer = null;
   }
   if (!isCurrentAppInitToken(initToken)) {
     return false;
@@ -1227,7 +1370,8 @@ function getUnencryptedPayloadSize() {
   return sizeBytes;
 }
 
-async function readResponseBytesExact(response, expectedSize, label) {
+async function readResponseBytesExact(response, expectedSize, label, signal) {
+  signal?.throwIfAborted();
   if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
     throw new Error(`${label} has an invalid expected size`);
   }
@@ -1261,10 +1405,20 @@ async function readResponseBytesExact(response, expectedSize, label) {
   const reader = response.body.getReader();
   let bytes = null;
   let totalLength = 0;
+  const cancel = () => {
+    bytes?.fill(0);
+    // Cancellation of a stuck transport must not delay revocation.
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
     bytes = new Uint8Array(expectedSize);
     while (true) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        if (value instanceof Uint8Array) value.fill(0);
+        signal.throwIfAborted();
+      }
       if (done) break;
       if (!(value instanceof Uint8Array)) {
         throw new Error(`${label} returned an invalid response chunk`);
@@ -1292,17 +1446,20 @@ async function readResponseBytesExact(response, expectedSize, label) {
     return bytes;
   } catch (error) {
     bytes?.fill(0);
-    try {
-      await reader.cancel(error?.message || String(error));
-    } catch {
-      // The response stream may already be closed or errored.
-    }
+    if (!signal?.aborted) void reader.cancel(error?.message || String(error)).catch(() => {});
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock?.();
   }
 }
 
 function getUnencryptedPayloadPath() {
-  const rawPath = config?.payload?.path;
+  return unencryptedPayloadPath(config);
+}
+
+function unencryptedPayloadPath(archive) {
+  const rawPath = archive?.payload?.path;
   if (typeof rawPath === "string" && rawPath.trim().length > 0) {
     return normalizeUnencryptedPayloadPath(rawPath);
   }
@@ -1386,6 +1543,9 @@ function handleExternalLockEvent(event) {
   if (event?.detail?.source === "auth") {
     return;
   }
+  if (event?.detail?.source === "viewer" && event.detail.storageCleanup) {
+    pendingStorageCleanup = event.detail.storageCleanup;
+  }
   void lockArchive({
     broadcast: false,
     action: event?.detail?.action || "lock",
@@ -1423,7 +1583,7 @@ async function lockArchive(options = {}) {
 
   // Clear session
   window.cassSession = null;
-  clearStoredSession();
+  const sessionStorageCleared = clearStoredSession().cleared;
   elements.passwordInput.value = "";
   if (elements.recoveryKeyInput) {
     elements.recoveryKeyInput.value = "";
@@ -1435,7 +1595,11 @@ async function lockArchive(options = {}) {
   elements.authScreen.classList.remove("hidden");
   disableForm();
   hideProgress();
-  if (errorMessage) {
+  if (!sessionStorageCleared) {
+    showError(errorMessage && errorMessage !== SESSION_STORAGE_CLEANUP_MESSAGE
+      ? `${errorMessage} ${SESSION_STORAGE_CLEANUP_MESSAGE}`
+      : SESSION_STORAGE_CLEANUP_MESSAGE);
+  } else if (errorMessage) {
     showError(errorMessage);
   } else {
     hideError();
@@ -1450,9 +1614,18 @@ async function lockArchive(options = {}) {
 
   // A stuck camera cannot prevent the database fence or the visible lock state.
   void closeQrScanner();
+  if (pendingStorageCleanup) {
+    // Keys and plaintext have already been dropped. Keep the form locked
+    // until this archive's settings operation finishes touching storage.
+    const pending = pendingStorageCleanup;
+    showProgress("Clearing stored archive data...");
+    await pending;
+    if (pending === pendingStorageCleanup) pendingStorageCleanup = null;
+  }
   if (!isCurrentAppInitToken(lockToken)) {
     return;
   }
+  hideProgress();
   lockInFlight = false;
 
   // Reset form
@@ -1460,7 +1633,9 @@ async function lockArchive(options = {}) {
     enableForm();
   } else {
     disableForm();
-    showError("The decryption worker could not be restarted. Reload this page to try again.");
+    showError(sessionStorageCleared
+      ? "The decryption worker could not be restarted. Reload this page to try again."
+      : SESSION_STORAGE_CLEANUP_MESSAGE);
   }
 }
 
@@ -1520,7 +1695,7 @@ async function finalizeQrScannerClose(scanner) {
  * Check for existing session on page load
  */
 function checkExistingSession() {
-  if (tofuStatus?.valid === false) {
+  if (!tofuStatus?.valid || tofuStatus.isFirstVisit) {
     clearStoredSession();
     return;
   }
@@ -1579,20 +1754,49 @@ function persistSession(dekBase64, expiryTs = activeSessionExpiryTs) {
 
   const mode = getPreferredSessionMode();
   // Remove stale copies from previously selected backends before persisting.
-  clearStoredSession();
+  const cleanup = clearStoredSession();
+  // A fresh memory-only session needs no browser storage. Disabled storage is
+  // still unverified, not empty; it must block admission if this tab observed
+  // or attempted to retain a credential there, or if persistence was selected.
+  if (!cleanup.cleared && (mode !== StorageMode.MEMORY || cleanup.knownResidue)) {
+    void recoverFromAppInitFailure(
+      SESSION_STORAGE_CLEANUP_MESSAGE,
+      new Error("Session storage cleanup failed"),
+    );
+    return false;
+  }
 
   const storage = getSessionStorage(mode);
   if (!storage) {
-    return true;
+    if (mode === StorageMode.MEMORY) return true;
+    void recoverFromAppInitFailure(
+      "The browser could not save the archive session. Allow browser storage and unlock again.",
+      new Error("Selected session storage is unavailable"),
+    );
+    return false;
   }
 
   const sessionKeys = getSessionKeys();
   try {
-    storage.setItem(sessionKeys.DEK, dekBase64);
-    storage.setItem(sessionKeys.EXPIRY, expiry.toString());
-    storage.setItem(sessionKeys.UNLOCKED, "true");
-  } catch (e) {
-    // Ignore write failures
+    // The unlock marker is the commit point. Do not leave a reusable key
+    // behind an old deadline or report persistence if a backend ignores writes.
+    for (const [key, value] of [
+      [sessionKeys.EXPIRY, expiry.toString()],
+      [sessionKeys.DEK, dekBase64],
+      [sessionKeys.UNLOCKED, "true"],
+    ]) {
+      unclearedSessionKeys.get(mode).add(key);
+      storage.setItem(key, value);
+      if (storage.getItem(key) !== value) {
+        throw new Error("Session storage write could not be verified");
+      }
+    }
+  } catch (error) {
+    void recoverFromAppInitFailure(
+      "The browser could not save the archive session. Free browser storage and unlock again.",
+      error,
+    );
+    return false;
   }
   return true;
 }
@@ -1607,9 +1811,9 @@ function restoreSession() {
 
   try {
     const sessionKeys = getSessionKeys();
-    const unlocked = storage.getItem(sessionKeys.UNLOCKED);
-    const dekStored = storage.getItem(sessionKeys.DEK);
-    const storedExpiry = storage.getItem(sessionKeys.EXPIRY);
+    const unlocked = readStoredSessionValue(storage, mode, sessionKeys.UNLOCKED);
+    const dekStored = readStoredSessionValue(storage, mode, sessionKeys.DEK);
+    const storedExpiry = readStoredSessionValue(storage, mode, sessionKeys.EXPIRY);
     const expiry =
       typeof storedExpiry === "string" && /^[1-9][0-9]*$/.test(storedExpiry)
         ? Number(storedExpiry)
@@ -1634,30 +1838,67 @@ function restoreSession() {
   }
 }
 
+function readStoredSessionValue(storage, mode, key) {
+  const value = storage.getItem(key);
+  const pendingKeys = unclearedSessionKeys.get(mode);
+  if (value === null) {
+    pendingKeys.delete(key);
+  } else {
+    pendingKeys.add(key);
+  }
+  return value;
+}
+
 function clearStoredSession() {
   const sessionKeys = getSessionKeys();
-  for (const storage of [
-    getSessionStorage(StorageMode.SESSION),
-    getSessionStorage(StorageMode.LOCAL),
-  ]) {
-    if (!storage) {
+  let cleared = true;
+  for (const mode of [StorageMode.SESSION, StorageMode.LOCAL]) {
+    let storage;
+    try {
+      // Unlike optional persistence, cleanup cannot call an inaccessible
+      // backend empty: it may still contain a key saved by an earlier visit.
+      storage = mode === StorageMode.SESSION ? globalThis.sessionStorage : globalThis.localStorage;
+    } catch {
+      cleared = false;
       continue;
     }
-    try {
-      for (const key of [
-        sessionKeys.DEK,
-        sessionKeys.EXPIRY,
-        sessionKeys.UNLOCKED,
-        LEGACY_SESSION_KEYS.DEK,
-        LEGACY_SESSION_KEYS.EXPIRY,
-        LEGACY_SESSION_KEYS.UNLOCKED,
-      ]) {
-        storage.removeItem(key);
+    if (!storage) {
+      if (unclearedSessionKeys.get(mode).size > 0) cleared = false;
+      continue;
+    }
+    // Revoke the unlock marker first. A failure on one key must not skip
+    // any of the remaining keys or the other persistent backend.
+    for (const key of [
+      sessionKeys.UNLOCKED,
+      sessionKeys.DEK,
+      sessionKeys.EXPIRY,
+      LEGACY_SESSION_KEYS.UNLOCKED,
+      LEGACY_SESSION_KEYS.DEK,
+      LEGACY_SESSION_KEYS.EXPIRY,
+    ]) {
+      try {
+        // Read-only or disabled storage need not accept removeItem for a key
+        // whose absence can already be verified.
+        if (readStoredSessionValue(storage, mode, key) === null) continue;
+      } catch {
+        // Still attempt removal when inspection is unavailable.
       }
-    } catch (e) {
-      // Ignore
+      try {
+        storage.removeItem(key);
+      } catch {
+        // Verify after a throwing removal too: it may have taken effect.
+      }
+      try {
+        if (readStoredSessionValue(storage, mode, key) !== null) cleared = false;
+      } catch {
+        cleared = false;
+      }
     }
   }
+  return {
+    cleared,
+    knownResidue: [...unclearedSessionKeys.values()].some(keys => keys.size > 0),
+  };
 }
 
 /**

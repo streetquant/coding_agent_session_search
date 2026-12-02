@@ -1,10 +1,8 @@
 /**
  * cass Archive Stats Dashboard Module
  *
- * Renders an instant analytics dashboard using precomputed JSON files
- * (statistics.json, timeline.json, agent_summary.json, workspace_summary.json,
- * top_terms.json, analytics_status.json)
- * generated during export. Falls back to database queries if JSON not available.
+ * The unlocked archive supplies its own statistics. Standalone dashboards
+ * without an open archive can load precomputed analytics JSON.
  *
  * Routes:
  *   #/stats -> analytics dashboard
@@ -15,11 +13,10 @@ import { isDatabaseReady, queryAll, queryOne, queryValue } from "./database.js";
 // State
 let analyticsData = null;
 let container = null;
-let isLoading = false;
 let currentTimelineView = "monthly"; // 'daily' | 'weekly' | 'monthly'
 let analyticsEpoch = 0;
 
-// Cache for computed analytics (when using database fallback)
+// Cache aggregates only for the lifetime of the open archive.
 let computedAnalytics = null;
 
 const ANALYTICS_FETCH_TIMEOUT_MS = 10000;
@@ -43,43 +40,24 @@ export function initStats(containerElement) {
 export async function loadAnalytics() {
   const epoch = analyticsEpoch;
 
-  if (analyticsData) {
+  // An open (possibly filtered) database is authoritative. Sidecars on a
+  // reused host can belong to a different export and are outside its payload.
+  if (isDatabaseReady()) {
+    analyticsData = computeAnalyticsFromDatabase();
     return analyticsData;
   }
+  if (analyticsData) return analyticsData;
 
-  isLoading = true;
   renderLoadingState();
-
+  let precomputed;
   try {
-    // Try to load precomputed JSON files
-    const loadedAnalytics = await loadPrecomputedAnalytics();
-    if (!isCurrentAnalyticsEpoch(epoch)) {
-      return null;
-    }
-    analyticsData = loadedAnalytics;
+    precomputed = await loadPrecomputedAnalytics();
   } catch (error) {
-    console.warn(
-      "[Stats] Precomputed analytics not available, using database fallback:",
-      error.message,
-    );
-
-    // Fall back to database queries
-    if (isDatabaseReady()) {
-      const computed = computeAnalyticsFromDatabase();
-      if (!isCurrentAnalyticsEpoch(epoch)) {
-        return null;
-      }
-      analyticsData = computed;
-    } else {
-      throw new Error("Database not ready and precomputed analytics not available");
-    }
+    if (!isCurrentAnalyticsEpoch(epoch)) return null;
+    if (!isDatabaseReady()) throw error;
   }
-
-  if (!isCurrentAnalyticsEpoch(epoch)) {
-    return null;
-  }
-
-  isLoading = false;
+  if (!isCurrentAnalyticsEpoch(epoch)) return null;
+  analyticsData = isDatabaseReady() ? computeAnalyticsFromDatabase() : precomputed;
   return analyticsData;
 }
 
@@ -117,38 +95,12 @@ async function loadPrecomputedAnalytics() {
     }
   }
 
-  // zqre2: this file is generated from the same Rust query/projection used by
-  // `cass analytics status --json`. Older exports do not have it, so keep
-  // loading them while reporting an explicit unavailable state rather than
-  // manufacturing a healthy status from archive counters.
-  const analyticsStatus = await loadOptionalAnalyticsStatus();
-
   return {
     statistics: results.statistics,
     timeline: results.timeline,
     agentSummary: results.agent_summary,
     workspaceSummary: results.workspace_summary,
     topTerms: results.top_terms,
-    analyticsStatus,
-  };
-}
-
-async function loadOptionalAnalyticsStatus() {
-  for (const path of ["./data/analytics_status.json", "./analytics_status.json"]) {
-    try {
-      const response = await fetchWithTimeout(path);
-      if (response.ok) {
-        return await response.json();
-      }
-    } catch {
-      // Try the alternate export layout below.
-    }
-  }
-
-  return {
-    coverage: {},
-    recommended_action: "regenerate the Pages export to include analytics readiness",
-    pages_projection_status: "not-available",
   };
 }
 
@@ -205,22 +157,23 @@ function computeAnalyticsFromDatabase() {
     "SELECT MIN(started_at) as earliest, MAX(started_at) as latest FROM conversations",
   );
 
-  // Agent stats
+  // Both the overview and per-agent table use this same aggregation.
   const agentRows = queryAll(`
-        SELECT c.agent, COUNT(DISTINCT c.id) as conversations, COUNT(m.id) as messages
+        SELECT c.agent as name,
+               COUNT(DISTINCT c.id) as conversations,
+               COUNT(m.id) as messages,
+               MIN(c.started_at) as earliest,
+               MAX(c.started_at) as latest
         FROM conversations c
         LEFT JOIN messages m ON c.id = m.conversation_id
         GROUP BY c.agent
         ORDER BY conversations DESC
     `);
 
-  const agents = {};
-  agentRows.forEach((row) => {
-    agents[row.agent] = {
-      conversations: row.conversations,
-      messages: row.messages,
-    };
-  });
+  const agents = Object.fromEntries(agentRows.map((row) => [
+    row.name,
+    { conversations: row.conversations, messages: row.messages },
+  ]));
 
   // Role counts
   const roleRows = queryAll("SELECT role, COUNT(*) as count FROM messages GROUP BY role");
@@ -242,43 +195,36 @@ function computeAnalyticsFromDatabase() {
     computed_at: new Date().toISOString(),
   };
 
-  // Timeline (monthly aggregation for performance)
-  const monthlyRows = queryAll(`
-        SELECT strftime('%Y-%m', datetime(m.created_at/1000, 'unixepoch')) as month,
-               COUNT(*) as messages,
-               COUNT(DISTINCT m.conversation_id) as conversations
-        FROM messages m
-        WHERE m.created_at IS NOT NULL
-        GROUP BY month
-        ORDER BY month
-    `);
-
-  const timeline = {
-    daily: [],
-    weekly: [],
-    monthly: monthlyRows.map((row) => ({
-      month: row.month,
-      messages: row.messages,
-      conversations: row.conversations,
-    })),
-    by_agent: {},
-  };
+  // Collapse repeated turns in a conversation on one UTC day before grouping
+  // into periods. A conversation spanning several days counts once per week
+  // or month. Only the time buckets cross the SQLite/WASM boundary.
+  const periodRows = queryAll(`
+    WITH days AS MATERIALIZED (
+      SELECT date(created_at / 1000.0, 'unixepoch') AS day, conversation_id,
+             COUNT(*) AS messages
+      FROM messages WHERE created_at IS NOT NULL
+      GROUP BY day, conversation_id
+    ), periods AS (
+      SELECT 'daily' AS grain, day AS bucket, conversation_id, messages FROM days
+      UNION ALL
+      SELECT 'weekly', strftime('%G-W%V', day), conversation_id, messages FROM days
+      UNION ALL
+      SELECT 'monthly', substr(day, 1, 7), conversation_id, messages FROM days
+    )
+    SELECT grain, bucket, SUM(messages) AS messages,
+           COUNT(DISTINCT conversation_id) AS conversations
+    FROM periods WHERE bucket IS NOT NULL
+    GROUP BY grain, bucket ORDER BY grain, bucket
+  `);
+  const timeline = { daily: [], weekly: [], monthly: [], by_agent: {} };
+  const periodKey = { daily: "date", weekly: "week", monthly: "month" };
+  for (const { grain, bucket, messages, conversations } of periodRows) {
+    timeline[grain].push({ [periodKey[grain]]: bucket, messages, conversations });
+  }
 
   // Agent summary
-  const agentSummaryRows = queryAll(`
-        SELECT c.agent as name,
-               COUNT(DISTINCT c.id) as conversations,
-               COUNT(m.id) as messages,
-               MIN(c.started_at) as earliest,
-               MAX(c.started_at) as latest
-        FROM conversations c
-        LEFT JOIN messages m ON c.id = m.conversation_id
-        GROUP BY c.agent
-        ORDER BY conversations DESC
-    `);
-
   const agentSummary = {
-    agents: agentSummaryRows.map((row) => ({
+    agents: agentRows.map((row) => ({
       name: row.name,
       conversations: row.conversations,
       messages: row.messages,
@@ -411,11 +357,6 @@ function computeAnalyticsFromDatabase() {
     agentSummary,
     workspaceSummary,
     topTerms,
-    analyticsStatus: {
-      coverage: {},
-      recommended_action: "regenerate the Pages export to include analytics readiness",
-      pages_projection_status: "not-available",
-    },
   };
 
   return computedAnalytics;
@@ -509,7 +450,6 @@ function renderDashboard(data) {
     agentSummary,
     workspaceSummary,
     topTerms,
-    analyticsStatus,
   } = data || {};
   const statisticsAgents = isPlainObject(statistics.agents) ? statistics.agents : {};
   const statisticsRoles = isPlainObject(statistics.roles) ? statistics.roles : {};
@@ -527,7 +467,6 @@ function renderDashboard(data) {
                 ${statistics.computed_at ? `<span class="stats-timestamp">Updated ${formatRelativeTime(statistics.computed_at)}</span>` : ""}
             </header>
             <div class="panel-content">
-                ${renderAnalyticsReadiness(analyticsStatus)}
                 <!-- Overview Cards -->
                 <section class="stats-section" aria-labelledby="overview-heading">
                     <h3 id="overview-heading" class="visually-hidden">Overview</h3>
@@ -715,29 +654,6 @@ function renderDashboard(data) {
 
   // Set up timeline tab handlers
   setupTimelineControls(timeline);
-}
-
-/**
- * Render the same readiness/next-action state exposed by robot analytics.
- * A healthy `none` action stays quiet; every non-healthy state is also logged
- * so the human warning has an inspectable machine-readable equivalent.
- */
-function renderAnalyticsReadiness(status) {
-  const action =
-    typeof status?.recommended_action === "string"
-      ? status.recommended_action
-      : "regenerate the Pages export to include analytics readiness";
-  if (action === "none") {
-    return "";
-  }
-
-  console.warn("[Stats] Analytics readiness requires action:", action, status);
-  return `
-        <section class="stats-section stats-readiness" aria-labelledby="analytics-readiness-heading">
-            <h3 id="analytics-readiness-heading">Analytics readiness</h3>
-            <p>${escapeHtml(action)}</p>
-        </section>
-    `;
 }
 
 /**
@@ -1162,7 +1078,6 @@ export function clearStatsCache() {
   analyticsEpoch += 1;
   analyticsData = null;
   computedAnalytics = null;
-  isLoading = false;
   currentTimelineView = "monthly";
   if (container) {
     container.innerHTML = "";

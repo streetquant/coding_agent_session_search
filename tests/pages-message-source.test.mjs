@@ -121,6 +121,34 @@ test("ID windows and immutable message bodies use bounded LRU caches", async (t)
   );
 });
 
+test("scrolling from either end seeks adjacent windows across NULLs and tied indices", async (t) => {
+  const { messages, queries, sqlite } = await fixture(t, 1003);
+  // Exercise non-monotonic IDs and a NULL partition spanning several windows.
+  sqlite.exec(`PRAGMA query_only=OFF;
+    UPDATE messages SET idx = CASE WHEN id % 4 = 0 THEN NULL ELSE id % 9 END
+      WHERE conversation_id = 1;
+    PRAGMA query_only=ON`);
+  const ids = sqlite.prepare(
+    "SELECT id FROM messages WHERE conversation_id = 1 ORDER BY idx, id",
+  ).all().map((row) => row.id);
+  for (const order of [ids.keys(), Array.from(ids.keys()).reverse()]) {
+    messages.clearCache();
+    const start = queries.length;
+    for (const i of order) assert.equal(messages.get(i).id, ids[i]);
+    const windows = queries.slice(start).filter(({ sql }) => /SELECT id, idx\s+FROM/.test(sql));
+    assert.ok(windows.length >= Math.ceil(ids.length / 50));
+    assert.ok(windows.every(({ sql, params }) => !sql.includes("OFFSET") || params.at(-1) === 0),
+      "walking a transcript must never rescan previous pages by ordinal offset");
+    assert.ok(windows.every(({ rows }) => rows <= 50));
+  }
+  messages.clearCache();
+  const start = queries.length;
+  assert.equal(messages.get(913).id, ids[913]);
+  const jump = queries[start];
+  assert.match(jump.sql, /ORDER BY idx DESC, id DESC/);
+  assert.equal(jump.params.at(-1), 53, "skip from the nearer end on an uncached jump");
+});
+
 test("deep links resolve sparse/tied/NULL indices without hydrating earlier bodies", async (t) => {
   const { messages, queries } = await fixture(t);
   for (const ordinal of [0, 1, 2, 3, 50, 999, 2002]) {
@@ -213,7 +241,7 @@ test("invalid conversation IDs are rejected before any database access", async (
 // Controller integration uses DOM/virtual-list/clipboard doubles. Only the
 // production database/source/viewer logic runs unchanged; this is not a browser
 // rendering, markdown-sanitization, attachment-decryption or clipboard test.
-async function viewerFixture(t, count = 2003) {
+async function viewerFixture(t, count = 2003, attachments = {}) {
   const nodes = new Map();
   const windowListeners = new Map();
   const timers = new Map();
@@ -310,6 +338,7 @@ async function viewerFixture(t, count = 2003) {
   const db = await fixture(t, count, undefined, {
     document,
     window,
+    atob,
     setTimeout: later,
     clearTimeout: (id) => timers.delete(id),
     requestAnimationFrame: (callback) => later(callback),
@@ -350,8 +379,8 @@ async function viewerFixture(t, count = 2003) {
     "./attachments.js": {
       createAttachmentElement() {},
       getMessageAttachments: () => [],
-      initAttachments: async () => null,
-      reset() {},
+      initAttachments: attachments.init ?? (async () => null),
+      reset: attachments.reset ?? (() => {}),
     },
     "./share.js": {
       copyTextToClipboard: async (text) => {
@@ -444,6 +473,57 @@ test("locking clears retained bodies and cancels pending deep-link rendering", a
   assert.equal(f.viewer.getCurrentConversation(), null);
   assert.equal(f.viewer.getCacheStats().cachedCount, 0);
   assert.equal(f.viewer.getCacheStats().cachedMessageBodies, 0);
+  assert.equal(f.container.innerHTML, "");
+});
+
+test("settings teardown discards cached transcripts and attachment keys before another unlock", async (t) => {
+  let key;
+  let resets = 0;
+  const f = await viewerFixture(t, 2003, {
+    init: async (dek) => { key = dek; return null; },
+    reset: () => { resets++; },
+  });
+  f.context.window.cassSession = { dek: "AQI=", config: { export_id: "Aw==" } };
+  await f.viewer.loadConversation(1);
+  await f.viewer.loadConversation(2);
+  assert.equal(f.viewer.getCacheStats().cachedCount, 2);
+  assert.ok(f.viewer.getCacheStats().cachedMessageBodies > 0);
+  assert.deepEqual(Array.from(key), [1, 2]);
+
+  // Settings closes the database and tears down the viewer before it broadcasts lock.
+  f.api.closeDatabase();
+  f.viewer.cleanupConversationViewer();
+  assert.equal(f.viewer.getCacheStats().cachedCount, 0);
+  assert.equal(f.viewer.getCacheStats().cachedMessageBodies, 0);
+  assert.equal(f.container.innerHTML, "");
+  assert.deepEqual(Array.from(key), [0, 0]);
+  assert.equal(resets, 1);
+
+  f.sqlite.exec("PRAGMA query_only=OFF; UPDATE conversations SET title='New archive' WHERE id=1; PRAGMA query_only=ON");
+  f.api.attachTestDatabase(f.handle);
+  f.context.window.cassSession = { dek: "BAU=", config: { export_id: "Bg==" } };
+  f.viewer.initConversationViewer(f.container, () => {});
+  await f.viewer.loadConversation(1);
+  assert.equal(f.viewer.getCurrentConversation().title, "New archive");
+  assert.deepEqual(Array.from(key), [4, 5]);
+  assert.equal(f.errors.length, 0);
+});
+
+test("viewer teardown clears the key of a pending attachment manifest and ignores its late result", async (t) => {
+  let key;
+  let finish;
+  const f = await viewerFixture(t, 1, {
+    init: (dek) => { key = dek; return new Promise(resolve => { finish = resolve; }); },
+  });
+  f.context.window.cassSession = { dek: "AQI=", config: { export_id: "Aw==" } };
+  const loading = f.viewer.loadConversation(1);
+  assert.deepEqual(Array.from(key), [1, 2]);
+  f.viewer.cleanupConversationViewer();
+  assert.deepEqual(Array.from(key), [0, 0]);
+  finish({ entries: [] });
+  await loading;
+  assert.equal(f.viewer.getCurrentConversation(), null);
+  assert.equal(f.viewer.getCacheStats().cachedCount, 0);
   assert.equal(f.container.innerHTML, "");
 });
 

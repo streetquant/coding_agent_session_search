@@ -2,6 +2,7 @@ pub mod archive_count;
 mod archive_lease;
 pub mod background_refresh;
 mod checkpoint_deadline;
+mod editor_mirrors;
 pub(crate) mod lexical_generation;
 mod lexical_publish;
 pub mod lexical_reconcile;
@@ -22,6 +23,7 @@ pub mod semantic_progress;
 mod source_ledger_tests;
 mod source_writer_probe;
 pub(crate) mod staging_reclaim;
+mod sync_archive;
 #[cfg(test)]
 mod watch_ingestion_tests;
 #[cfg(all(test, unix))]
@@ -29,6 +31,7 @@ mod watch_codex_preflight_tests;
 mod watch_source_cache;
 mod watch_source_ledger;
 mod watch_source_stability;
+mod watch_stop;
 
 use self::quarantine::{QuarantineKey, QuarantineState};
 use self::raw_source_exclusions::RawSourceExclusions;
@@ -1214,6 +1217,9 @@ pub struct IndexingProgress {
     /// engine's operation context. Its owner still drains the query and
     /// rollback before releasing storage or the index-run lock.
     storage_cancellation: crate::franken_sync::CancellationHandle,
+    /// Identifies this run's thread-local finish-current-batch scope. The
+    /// shared stop latch remains visible to signals and the shutdown watchdog.
+    stop_deferral_identity: Arc<()>,
     pub total: AtomicUsize,
     pub current: AtomicUsize,
     /// #332: monotonic work-liveness tick. Producer threads bump it once per
@@ -1382,7 +1388,7 @@ impl IndexingProgress {
     }
 
     fn check_stop(&self) -> Result<()> {
-        if self.stop_requested() {
+        if self.stop_requested() && !watch_stop::is_deferred(self) {
             return Err(anyhow::Error::new(IndexInterrupted));
         }
         Ok(())
@@ -15693,18 +15699,32 @@ fn source_ledger_matches_with_contract(
             || prefix.partial
             || prefix.source_path != source.source_path
             || prefix.committed_bytes != prefix.admitted_bytes
-            || prefix.validate_source().is_err()
         {
             return false;
         }
         // The shared matcher deliberately refuses prefix certificates on its
-        // own. Remove the marker only in this content-validated host path.
+        // own. Remove the marker only inside this host path, which still must
+        // verify the content before it can authorize reuse.
         saved
             .as_object_mut()
             .expect("receipt is an object")
             .remove(prefix.provider.observation_key());
         verified_observation = serde_json::to_string(&saved).ok();
-        if verified_observation.is_none() {
+        let Some(observation) = verified_observation.as_deref() else {
+            return false;
+        };
+        // GH #557: an append, replacement or changed dependency already rules
+        // out reuse. Do that cheap check before reading the entire old prefix;
+        // the actual parser will separately verify the retained overlap proof.
+        // This is only a preflight: keep the final metadata check below so an
+        // append during content verification cannot certify stale EOF.
+        if !crate::connectors::source_dependencies::observation::ledger_matches(
+            observation,
+            &source.source_path,
+            source_folder_is_dependency(source),
+            producer_contract,
+        ) || prefix.validate_source().is_err()
+        {
             return false;
         }
     }
@@ -16694,9 +16714,14 @@ where
                     "configured scan root is using a full root scan so already-mirrored sessions can be promoted to canonical"
                 );
             }
+            let Some(parser_path) = editor_mirrors::scan_path(name, root, &root.path) else {
+                continue;
+            };
+            let mut parser_root = root.clone();
+            parser_root.path = parser_path.clone();
             let ctx = with_scan_tick(crate::connectors::ScanContext::with_roots(
-                root.path.clone(),
-                vec![root.clone()],
+                parser_path,
+                vec![parser_root],
                 root_since_ts,
             ));
             let mut batch_sender =
@@ -18416,9 +18441,14 @@ where
                                 "configured scan root is using a full root scan so already-mirrored sessions can be promoted to canonical"
                             );
                         }
+                        let Some(parser_path) = editor_mirrors::scan_path(name, root, &root.path) else {
+                            continue;
+                        };
+                        let mut parser_root = root.clone();
+                        parser_root.path = parser_path.clone();
                         let ctx = with_scan_tick(crate::connectors::ScanContext::with_roots(
-                            root.path.clone(),
-                            vec![root.clone()],
+                            parser_path,
+                            vec![parser_root],
                             root_since_ts,
                         ));
                         let (mut ingest_diagnostics, preparse_active_source_skipped) =
@@ -18820,6 +18850,9 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
             ".claude" => Some(&["claude"][..]),
             ".codex" => Some(&["codex"][..]),
             ".openclaw" => Some(&["openclaw"][..]),
+            ".clawdbot" => Some(&["clawdbot"][..]),
+            ".kimi" | ".kimi-code" => Some(&["kimi"][..]),
+            ".kiro" => Some(&["kiro"][..]),
             ".pi" => Some(&["pi_agent", "pi_durable"][..]),
             ".prime" => Some(&["prime_agent"][..]),
             ".omp" | "omp" => Some(&["omp"][..]),
@@ -34436,24 +34469,26 @@ fn build_watch_roots(additional_scan_roots: Vec<ScanRoot>) -> Vec<(ConnectorKind
 fn coalesce_nested_watch_roots(
     roots: Vec<(ConnectorKind, ScanRoot)>,
 ) -> Vec<(ConnectorKind, ScanRoot)> {
-    let same_family = |a: &(ConnectorKind, ScanRoot), b: &(ConnectorKind, ScanRoot)| {
-        a.0.cmp_key_eq(&b.0)
-            && a.1.origin.cmp_key_eq(&b.1.origin)
-            && a.1.platform.cmp_key_eq(&b.1.platform)
+    let covers = |ancestor: &(ConnectorKind, ScanRoot), child: &(ConnectorKind, ScanRoot)| {
+        ancestor.0.cmp_key_eq(&child.0)
+            && ancestor.1.origin.cmp_key_eq(&child.1.origin)
+            && ancestor.1.platform.cmp_key_eq(&child.1.platform)
+            && child.1.path.starts_with(&ancestor.1.path)
+            // An explicitly selected custom OpenCode DB need not be among
+            // the parser's directory candidates. Keep that logical root;
+            // the native watch still shares the ancestor's registration.
+            && (child.0 != ConnectorKind::OpenCode
+                || ancestor.1.path == child.1.path
+                || !is_database_watch_path(child.0, &child.1.path)
+                || child.1.path.is_dir()
+                || opencode_watch_candidates(&ancestor.1).contains(&child.1.path))
     };
     let mut kept: Vec<(ConnectorKind, ScanRoot)> = Vec::with_capacity(roots.len());
     for candidate in roots {
-        // Covered by an already-kept ancestor (or an exact duplicate)?
-        if kept.iter().any(|existing| {
-            same_family(existing, &candidate) && candidate.1.path.starts_with(&existing.1.path)
-        }) {
+        if kept.iter().any(|existing| covers(existing, &candidate)) {
             continue;
         }
-        // The candidate is an ancestor of previously kept roots: it replaces
-        // them so the shallowest root of the chain wins regardless of order.
-        kept.retain(|existing| {
-            !(same_family(existing, &candidate) && existing.1.path.starts_with(&candidate.1.path))
-        });
+        kept.retain(|existing| !covers(&candidate, existing));
         kept.push(candidate);
     }
     kept
@@ -35420,7 +35455,7 @@ fn is_database_watch_root(kind: ConnectorKind, root: &ScanRoot) -> bool {
 fn is_database_watch_path(kind: ConnectorKind, path: &Path) -> bool {
     kind == ConnectorKind::Shelley
         || (kind == ConnectorKind::ZCode && explicit_watch_once_file_may_be_database(kind, path))
-        || (kind == ConnectorKind::Devin
+        || (matches!(kind, ConnectorKind::Devin | ConnectorKind::OpenCode)
             && path.extension().is_some_and(|extension| extension == "db"))
         || (kind == ConnectorKind::OpenClaw
             && path
@@ -35499,28 +35534,52 @@ fn openclaw_database_for_sidecar(path: &Path) -> Option<PathBuf> {
         .then(|| dunce::canonicalize(&database).unwrap_or(database))
 }
 
-// SQLite may checkpoint and unlink a WAL before a --watch-once hook runs.
-// An OpenCode request can still read the surviving DB. Restrict this path to
-// a configured database or the opencode.db immediately inside its store.
-fn explicit_opencode_sidecar_owner(path: &Path) -> Option<PathBuf> {
-    if !matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("opencode.db-wal" | "opencode.db-shm" | "opencode.db-journal")
-    ) {
-        return None;
-    }
-    let database = path.with_file_name("opencode.db");
+// SQLite can checkpoint and unlink a journal before an event is classified.
+// Use the surviving primary to identify a candidate, then match it against
+// each enabled OpenCode root before attributing the event or starting a scan.
+fn opencode_event_database(path: &Path) -> Option<PathBuf> {
+    let database = match path.extension()?.to_str()? {
+        "db" => path.to_path_buf(),
+        "db-wal" | "db-shm" | "db-journal" => path.with_extension("db"),
+        _ => return None,
+    };
     database
         .is_file()
         .then(|| dunce::canonicalize(&database).unwrap_or(database))
 }
 
-fn opencode_database_in_watch_root(root: &ScanRoot) -> PathBuf {
-    if root.path.extension().is_some_and(|extension| extension == "db") && root.path.is_file() {
-        root.path.clone()
-    } else {
-        root.path.join("opencode.db")
+/// The fixed SQLite locations that FAD's OpenCode parser admits under an
+/// explicit root. Do not walk the tree or attach sibling databases merely
+/// because their files changed. Legacy JSON stores use their directory root.
+fn opencode_watch_candidates(root: &ScanRoot) -> Vec<PathBuf> {
+    let path = &root.path;
+    if path.extension().is_some_and(|extension| extension == "db") && !path.is_dir() {
+        return vec![path.clone()];
     }
+    let mut candidates = vec![path.join("opencode.db"), path.join("opencode/opencode.db")];
+    let name = path.file_name().and_then(|part| part.to_str());
+    if name == Some(".local") {
+        candidates.push(path.join("share/opencode/opencode.db"));
+    } else if !matches!(name, Some(".config" | "Application Support" | "opencode"))
+        && !path.ends_with(".local/share")
+        && !path.ends_with("AppData/Roaming")
+    {
+        for relative in [
+            ".local/share/opencode/opencode.db",
+            ".config/opencode/opencode.db",
+            "Library/Application Support/opencode/opencode.db",
+            "AppData/Roaming/opencode/opencode.db",
+        ] {
+            candidates.push(path.join(relative));
+        }
+    }
+    candidates
+}
+
+fn selected_opencode_database(root: &ScanRoot, database: &Path) -> Option<PathBuf> {
+    opencode_watch_candidates(root).into_iter().find(|configured| {
+        configured == database || dunce::canonicalize(configured).is_ok_and(|path| path == database)
+    })
 }
 
 /// Database readers take an explicit file root as their database and fail the
@@ -35872,6 +35931,17 @@ fn refresh_watch_root_registrations<W: Watcher>(
         .collect();
     let mut discovery_retries = BTreeSet::new();
     for (kind, root) in roots {
+        if *kind == ConnectorKind::OpenCode {
+            // Detection may return both opencode.db and its store directory.
+            // Logical root coalescing retains the directory. Enroll the DB
+            // itself so a long-lived writer's WAL is also polled on macOS.
+            for database in opencode_watch_candidates(root) {
+                if database != root.path && database.is_file() {
+                    registration_roots.push((*kind, root.with_path(database)));
+                }
+            }
+            continue;
+        }
         if *kind == ConnectorKind::ZCode {
             for database in zcode_database_candidates(root) {
                 if database != root.path {
@@ -37341,6 +37411,26 @@ mod watch_registration_tests {
     }
 
     #[test]
+    fn live_opencode_enrolls_a_database_created_after_watch_registration() {
+        let temp = TempDir::new().unwrap();
+        let store = temp.path().join("opencode");
+        fs::create_dir(&store).unwrap();
+        let roots = vec![(ConnectorKind::OpenCode, ScanRoot::local(store.clone()))];
+        let mut watcher = recommended_watcher(|_| {}).unwrap();
+        let mut registered = BTreeMap::new();
+        let before =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        assert!(before.database_roots.is_empty());
+
+        let database = store.join("opencode.db");
+        fs::write(&database, b"SQLite format 3\0").unwrap();
+        fs::write(store.join("unrelated.db"), b"other store").unwrap();
+        let after =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        assert_eq!(after.database_roots, BTreeSet::from([database]));
+    }
+
+    #[test]
     fn gh538_database_poller_retries_callback_registration_errors() {
         let temp = TempDir::new().unwrap();
         let parent = temp.path().join("provider");
@@ -37771,7 +37861,13 @@ fn reindex_paths_with_semantic_delta(
         // Explicit selections reconcile the source even when it predates the
         // archive's last completed run. Only source-specific read evidence can
         // establish freshness; last_indexed_at may belong to another source.
-        let since_ts = if force_full || explicit_watch_once || replay_canonical {
+        // OpenCode filters sessions by provider activity time. A transaction
+        // committed today can import historical messages. On a database event
+        // reconcile that one selected store, leaving legacy JSON scans incremental.
+        let reconcile_opencode_db =
+            kind == ConnectorKind::OpenCode && is_database_watch_root(kind, &root);
+        let since_ts = if force_full || explicit_watch_once || replay_canonical || reconcile_opencode_db
+        {
             None
         } else {
             let guard = state
@@ -38059,7 +38155,7 @@ fn reindex_paths_with_semantic_delta(
         }
 
         let conv_count = convs.len();
-        if explicit_watch_once {
+        if explicit_watch_once && conv_count == 0 {
             tracing::warn!(
                 ?kind,
                 scan_root = %root.path.display(),
@@ -38067,7 +38163,7 @@ fn reindex_paths_with_semantic_delta(
                 since_ts,
                 "watch_once_scan"
             );
-        } else {
+        } else if !explicit_watch_once {
             tracing::info!(?kind, conversations = conv_count, since_ts, "watch_scan");
         }
 
@@ -38226,6 +38322,24 @@ fn reindex_paths_with_semantic_delta(
                 }
                 break;
             }
+            // A stop before admission must not start another chunk. Once a
+            // bounded chunk is admitted, finish its canonical and lexical
+            // writes before observing a later stop. The shared latch remains
+            // set for the shutdown watchdog and other threads throughout.
+            let mut admitted_batch = watch_stop::AdmittedBatch::enter(
+                opts.progress.as_deref(),
+                explicit_watch_once,
+            )?;
+            if explicit_watch_once && remaining_conversations == conv_count {
+                tracing::warn!(
+                    ?kind,
+                    scan_root = %root.path.display(),
+                    conversations = conv_count,
+                    admitted_conversations = chunk.len(),
+                    since_ts,
+                    "watch_once_scan"
+                );
+            }
             remaining_conversations = remaining_conversations.saturating_sub(chunk.len());
             if connector_name.is_none() {
                 connector_name = chunk.first().map(|conv| conv.agent_slug.clone());
@@ -38304,6 +38418,13 @@ fn reindex_paths_with_semantic_delta(
                 // A previous metadata transaction may already have landed.
                 // Its repeated packet then has zero mutations; the durable
                 // debt, rather than this packet's counts, requires repair.
+                // This is archive-wide repair, outside the bounded batch's
+                // stop deferral. Leave the durable debt for a later run if
+                // cancellation arrived after admission.
+                drop(admitted_batch.take());
+                if let Some(progress) = &opts.progress {
+                    progress.check_stop()?;
+                }
                 *t_index_guard = None;
                 rebuild_tantivy_from_db_deferred_startup_with_options(
                     &opts.db_path,
@@ -38311,6 +38432,10 @@ fn reindex_paths_with_semantic_delta(
                     count_total_conversations_exact(&storage)?,
                     opts.progress.clone(),
                     None,
+                )?;
+                admitted_batch = watch_stop::AdmittedBatch::enter(
+                    opts.progress.as_deref(),
+                    explicit_watch_once,
                 )?;
             }
             if t_index_guard.is_none() {
@@ -38400,6 +38525,10 @@ fn reindex_paths_with_semantic_delta(
                 // Do not leave a live watcher serving old workspace filters
                 // or an incomplete native-message repair checkpoint.
                 // The pre-mutation checkpoint remains pending if this fails.
+                drop(admitted_batch.take());
+                if let Some(progress) = &opts.progress {
+                    progress.check_stop()?;
+                }
                 *t_index_guard = None;
                 rebuild_tantivy_from_db_deferred_startup_with_options(
                     &opts.db_path,
@@ -38412,6 +38541,10 @@ fn reindex_paths_with_semantic_delta(
                     index_path,
                     opts.progress.as_ref(),
                 )?);
+                admitted_batch = watch_stop::AdmittedBatch::enter(
+                    opts.progress.as_deref(),
+                    explicit_watch_once,
+                )?;
                 lexical_update_deferred = false;
             }
             if lexical_update_deferred {
@@ -38507,9 +38640,7 @@ fn reindex_paths_with_semantic_delta(
                     "preserving partial watch watermark because a source failed or was excluded"
                 );
             }
-            if chunk_deferred_stop && let Some(progress) = &opts.progress {
-                progress.stop_requested.store(true, Ordering::Release);
-            }
+            drop(admitted_batch);
             if let Some(progress) = &opts.progress {
                 progress.tick_activity();
                 progress.check_stop()?;
@@ -39676,20 +39807,19 @@ pub(crate) fn remote_sync_index_contract() -> Option<String> {
         .and_then(remote_mirror_scan_contract)
 }
 
-/// Bind a sync completion receipt to the archive that actually receives rows.
-pub(crate) fn remote_sync_index_contract_for_archive(db_path: &Path) -> Option<String> {
-    let scan_contract = remote_sync_index_contract()?;
-    remote_sync_archive_contract(db_path, &scan_contract)
+/// Bind a sync completion receipt to an existing canonical archive incarnation.
+pub(crate) fn remote_sync_index_contract_for_archive(
+    db_path: &Path,
+    scan_contract: &str,
+) -> Option<crate::sources::sync::SyncIndexArchiveWitness> {
+    remote_sync_archive_contract(db_path, scan_contract)
 }
 
-fn remote_sync_archive_contract(db_path: &Path, scan_contract: &str) -> Option<String> {
-    let context = serde_json::to_vec(&(
-        "remote-sync-archive-v1",
-        crate::normalize_path_identity(db_path),
-        scan_contract,
-    ))
-    .ok()?;
-    Some(blake3::hash(&context).to_hex().to_string())
+fn remote_sync_archive_contract(
+    db_path: &Path,
+    scan_contract: &str,
+) -> Option<crate::sources::sync::SyncIndexArchiveWitness> {
+    sync_archive::capture(db_path, scan_contract)
 }
 
 fn remote_mirror_scan_contract(policy: &WorkspaceExclusions) -> Option<String> {
@@ -40388,6 +40518,8 @@ mod mirror_scan_skip_tests {
         let temp = TempDir::new()?;
         let first = temp.path().join("first.db");
         let second = temp.path().join("second.db");
+        FrankenStorage::open(&first)?.close()?;
+        FrankenStorage::open(&second)?.close()?;
         let first_contract = remote_sync_archive_contract(&first, "parser-and-policy")
             .context("first archive contract")?;
         let second_contract = remote_sync_archive_contract(&second, "parser-and-policy")
@@ -40395,18 +40527,18 @@ mod mirror_scan_skip_tests {
         let source = SourceDefinition::ssh("workstation", "user@workstation");
         let mut journal = SyncIndexJournal::acquire(temp.path())?;
 
-        assert!(journal.mark_pending(&source, Some(&first_contract))?);
-        journal.clear_sources([&source], Some(&first_contract))?;
-        assert!(!journal.mark_pending(&source, Some(&first_contract))?);
-        journal.clear_sources([&source], Some(&first_contract))?;
+        assert!(journal.mark_pending_for_archive(&source, Some(&first_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&first_contract))?;
+        assert!(!journal.mark_pending_for_archive(&source, Some(&first_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&first_contract))?;
 
         // Both archives share one data directory and one sync journal. A
         // completed handoff to one must not certify the other's missing rows.
-        assert!(journal.mark_pending(&source, Some(&second_contract))?);
-        journal.clear_sources([&source], Some(&second_contract))?;
-        assert!(!journal.mark_pending(&source, Some(&second_contract))?);
-        journal.clear_sources([&source], Some(&second_contract))?;
-        assert!(journal.mark_pending(&source, Some(&first_contract))?);
+        assert!(journal.mark_pending_for_archive(&source, Some(&second_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&second_contract))?;
+        assert!(!journal.mark_pending_for_archive(&source, Some(&second_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&second_contract))?;
+        assert!(journal.mark_pending_for_archive(&source, Some(&first_contract))?);
         Ok(())
     }
 
@@ -40418,6 +40550,7 @@ mod mirror_scan_skip_tests {
         fs::create_dir(&real)?;
         let alias = temp.path().join("archive-alias");
         std::os::unix::fs::symlink(&real, &alias)?;
+        FrankenStorage::open(&real.join("selected.db"))?.close()?;
 
         let direct = remote_sync_archive_contract(&real.join("selected.db"), "parser-and-policy")
             .context("direct archive contract")?;
@@ -40959,6 +41092,14 @@ fn warn_unclaimed_explicit_watch_once_paths(
     );
 }
 
+struct MatchedWatchRoot<'a> {
+    kind: ConnectorKind,
+    root: &'a ScanRoot,
+    match_path: &'a PathBuf,
+    depth: usize,
+    opencode_database: Option<PathBuf>,
+}
+
 fn classify_paths(
     paths: Vec<PathBuf>,
     roots: &[(ConnectorKind, ScanRoot)],
@@ -40966,6 +41107,7 @@ fn classify_paths(
 ) -> Vec<(ConnectorKind, ScanRoot, Option<i64>, Option<i64>)> {
     // Key -> (Root, MinTS, MaxTS)
     let mut batch_map: BatchClassificationMap = HashMap::new();
+    let has_opencode_root = roots.iter().any(|(kind, _)| *kind == ConnectorKind::OpenCode);
     let zcode_databases = zcode_watch_database_paths(roots);
     // Keep provenance on the original roots while comparing both sides in
     // the same path namespace, including macOS /var aliases and linked roots.
@@ -41017,9 +41159,7 @@ fn classify_paths(
                 .then(|| explicit_watch_once_connector_hint(p))
                 .flatten()
         });
-        let opencode_database = prefer_explicit_paths
-            .then(|| explicit_opencode_sidecar_owner(p))
-            .flatten();
+        let opencode_database = has_opencode_root.then(|| opencode_event_database(p)).flatten();
         let openclaw_database = openclaw_database_for_sidecar(p);
         let zcode_database = zcode_database_for_watch_path(p, &zcode_databases);
         let surviving_database = openclaw_database
@@ -41039,7 +41179,8 @@ fn classify_paths(
         let metadata = std::fs::metadata(p).or_else(|error| {
             if error.kind() == std::io::ErrorKind::NotFound
                 && let Some((kind, database)) = surviving_database
-                && (prefer_explicit_paths || kind == ConnectorKind::ZCode)
+                && (prefer_explicit_paths
+                    || matches!(kind, ConnectorKind::ZCode | ConnectorKind::OpenCode))
             {
                 // A checkpoint can remove WAL/SHM after the caller selected
                 // it; rollback-journal deletion is itself a ZCode commit
@@ -41061,7 +41202,7 @@ fn classify_paths(
             // root derives different root-relative external IDs for the same
             // transcript, so retain only the deepest root per connector and
             // source provenance. Distinct sources remain distinct scans.
-            let mut matching_roots: Vec<(ConnectorKind, &ScanRoot, &PathBuf, usize)> = Vec::new();
+            let mut matching_roots: Vec<MatchedWatchRoot<'_>> = Vec::new();
             for (((kind, root), match_root_path), alternate_root_path) in roots
                 .iter()
                 .zip(&match_root_paths)
@@ -41077,21 +41218,33 @@ fn classify_paths(
                 {
                     continue;
                 }
+                // Readers can change SQLite's shared-memory index without a
+                // commit. The database, WAL and journal carry durable changes.
+                // An explicitly requested SHM still reconciles its owner.
+                if *kind == ConnectorKind::OpenCode
+                    && !prefer_explicit_paths
+                    && p.extension().is_some_and(|extension| extension == "db-shm")
+                {
+                    continue;
+                }
+                let opencode_target = if *kind == ConnectorKind::OpenCode {
+                    opencode_database
+                        .as_deref()
+                        .and_then(|database| selected_opencode_database(root, database))
+                } else {
+                    None
+                };
                 let source_path = match kind {
                     ConnectorKind::OpenClaw => openclaw_database.as_ref().unwrap_or(p),
+                    ConnectorKind::OpenCode if opencode_target.is_some() => {
+                        opencode_database.as_ref().unwrap_or(p)
+                    }
                     ConnectorKind::OpenCode
-                        if prefer_explicit_paths && is_database_watch_sidecar(p) =>
+                        if metadata_from_database
+                            || opencode_database.is_some()
+                            || is_database_watch_sidecar(p) =>
                     {
-                        let Some(owner) = &opencode_database else {
-                            continue;
-                        };
-                        let configured = opencode_database_in_watch_root(root);
-                        if configured != *owner
-                            && !dunce::canonicalize(&configured).is_ok_and(|path| path == *owner)
-                        {
-                            continue;
-                        }
-                        owner
+                        continue;
                     }
                     ConnectorKind::ZCode => {
                         let Some(database) = zcode_database.as_ref() else {
@@ -41122,25 +41275,31 @@ fn classify_paths(
                         .unwrap_or(match_root_path)
                         .components()
                         .count();
-                    if let Some(index) =
-                        matching_roots
-                            .iter()
-                            .position(|(selected_kind, selected_root, _, _)| {
-                                *selected_kind == *kind && selected_root.origin == root.origin
-                            })
-                    {
-                        if depth > matching_roots[index].3 {
-                            matching_roots[index] = (*kind, root, match_root_path, depth);
+                    let candidate = MatchedWatchRoot {
+                        kind: *kind,
+                        root,
+                        match_path: match_root_path,
+                        depth,
+                        opencode_database: opencode_target,
+                    };
+                    if let Some(selected) = matching_roots.iter_mut().find(|selected| {
+                        selected.kind == *kind && selected.root.origin == root.origin
+                    }) {
+                        if depth > selected.depth {
+                            *selected = candidate;
                         }
                     } else {
-                        matching_roots.push((*kind, root, match_root_path, depth));
+                        matching_roots.push(candidate);
                     }
                 }
             }
             let matched_root = !matching_roots.is_empty();
-            for (kind, root, match_root_path, _) in matching_roots {
-                let scan_path = if kind == ConnectorKind::OpenCode && opencode_database.is_some() {
-                    opencode_database_in_watch_root(root)
+            for selected in matching_roots {
+                let kind = selected.kind;
+                let root = selected.root;
+                let match_root_path = selected.match_path;
+                let scan_path = if let Some(database) = selected.opencode_database {
+                    database
                 } else if kind == ConnectorKind::ZCode
                     && let Some(database) = &zcode_database
                 {
@@ -41163,6 +41322,30 @@ fn classify_paths(
                     explicit_watch_once_scan_path(kind, &requested, p)
                 } else {
                     match_root_path.clone()
+                };
+                // Keep watching the transport bucket. Its native editor store may
+                // arrive after startup or be replaced between notifications.
+                let native_transcript = root
+                    .mirrored_source_path
+                    .as_deref()
+                    .and_then(crate::sources::sync::native_transcript_store)
+                    .is_some();
+                let scan_path = if root.origin.kind.is_remote()
+                    && (scan_path == *match_root_path || native_transcript)
+                {
+                    // Explicit watch input can be canonicalized (e.g. /private/var on
+                    // macOS). Retain the configured spelling for stored source identity.
+                    let configured = native_transcript
+                        .then(|| scan_path.strip_prefix(match_root_path).ok())
+                        .flatten()
+                        .map(|relative| root.path.join(relative));
+                    let input = configured.as_deref().unwrap_or(&scan_path);
+                    let Some(path) = editor_mirrors::scan_path(kind.slug(), root, input) else {
+                        continue;
+                    };
+                    path
+                } else {
+                    scan_path
                 };
                 let mut scan_root = root.clone();
                 scan_root.path = scan_path.clone();
@@ -76288,7 +76471,7 @@ c.close()
     }
 
     #[test]
-    fn explicit_opencode_sidecar_reconciles_only_its_own_database() {
+    fn live_and_explicit_opencode_sidecars_reconcile_only_their_database() {
         let tmp = TempDir::new().unwrap();
         let store = tmp.path().join("selected");
         fs::create_dir(&store).unwrap();
@@ -76304,10 +76487,20 @@ c.close()
             let roots = vec![(ConnectorKind::OpenCode, root.clone())];
             for sidecar in database_watch_sidecar_paths(&database) {
                 fs::write(&sidecar, b"provider event").unwrap();
+                let live = classify_paths(vec![database.clone(), sidecar.clone()], &roots, false);
                 let present = classify_paths(vec![sidecar.clone()], &roots, true);
                 fs::remove_file(&sidecar).unwrap();
-                let checkpointed = classify_paths(vec![sidecar], &roots, true);
-                for classified in [present, checkpointed] {
+                let after_checkpoint = classify_paths(vec![sidecar.clone()], &roots, false);
+                let checkpointed = classify_paths(vec![sidecar.clone()], &roots, true);
+                let shm = sidecar.extension().is_some_and(|extension| extension == "db-shm");
+                if shm {
+                    assert!(after_checkpoint.is_empty(), "a live SHM unlink is not a commit");
+                } else {
+                    assert_eq!(after_checkpoint.len(), 1);
+                    assert_eq!(after_checkpoint[0].1.path, database);
+                    assert_eq!(after_checkpoint[0].1.origin, root.origin);
+                }
+                for classified in [live, present, checkpointed] {
                     assert_eq!(classified.len(), 1);
                     assert_eq!(classified[0].0, ConnectorKind::OpenCode);
                     assert_eq!(classified[0].1.path, database);
@@ -76319,7 +76512,34 @@ c.close()
             fs::write(&other, b"SQLite format 3\0").unwrap();
             let [wal, _] = database_sidecar_paths(&other);
             fs::write(&wal, b"other event").unwrap();
-            assert!(classify_paths(vec![wal], &roots, true).is_empty());
+            for explicit in [false, true] {
+                assert!(classify_paths(vec![wal.clone()], &roots, explicit).is_empty());
+                assert!(classify_paths(vec![other.clone()], &roots, explicit).is_empty());
+            }
+            let [_, shm] = database_sidecar_paths(&database);
+            fs::write(&shm, b"reader bookkeeping").unwrap();
+            assert!(classify_paths(vec![shm], &roots, false).is_empty());
+        }
+        let legacy = store.join("message.json");
+        fs::write(&legacy, b"{}").unwrap();
+        let roots = vec![(ConnectorKind::OpenCode, ScanRoot::local(store.clone()))];
+        let ordinary = classify_paths(vec![legacy], &roots, false);
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].1.path, store);
+
+        // The same sibling becomes legitimate when explicitly configured.
+        let custom = store.join("unrelated.db");
+        let mut selections = roots;
+        selections.push((ConnectorKind::OpenCode, ScanRoot::local(custom.clone())));
+        let missing = store.join("later.db");
+        selections.push((ConnectorKind::OpenCode, ScanRoot::local(missing.clone())));
+        let roots = coalesce_nested_watch_roots(selections);
+        assert!(roots.iter().any(|(_, root)| root.path == missing));
+        let [wal, _] = database_sidecar_paths(&custom);
+        for explicit in [false, true] {
+            let classified = classify_paths(vec![wal.clone()], &roots, explicit);
+            assert_eq!(classified.len(), 1);
+            assert_eq!(classified[0].1.path, custom);
         }
     }
 
@@ -77498,47 +77718,48 @@ c.close()
         assert_eq!(message_count, 2);
     }
 
+    struct StopOnWatchScan {
+        progress: Arc<IndexingProgress>,
+        observed: Arc<AtomicBool>,
+    }
+
+    #[derive(Default)]
+    struct WatchScanVisitor(bool);
+
+    impl tracing::field::Visit for WatchScanVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" && value == "watch_once_scan" {
+                self.0 = true;
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, format!("{value:?}").trim_matches('"'));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for StopOnWatchScan {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = WatchScanVisitor::default();
+            event.record(&mut visitor);
+            if visitor.0 && !self.observed.swap(true, Ordering::SeqCst) {
+                // This event follows the real connector scan and admission of
+                // its first bounded chunk, before canonical/lexical writes.
+                self.progress.request_stop();
+            }
+        }
+    }
+
     #[test]
     #[serial]
     fn gh515_targeted_watch_once_finishes_admitted_batch_after_stop() -> Result<()> {
         use std::io::Write;
-        use tracing::field::{Field, Visit};
-        use tracing::{Event, Subscriber};
         use tracing_subscriber::Registry;
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-        struct StopOnWatchScan {
-            progress: Arc<IndexingProgress>,
-            observed: Arc<AtomicBool>,
-        }
-
-        #[derive(Default)]
-        struct WatchScanVisitor(bool);
-
-        impl Visit for WatchScanVisitor {
-            fn record_str(&mut self, field: &Field, value: &str) {
-                if field.name() == "message" && value == "watch_once_scan" {
-                    self.0 = true;
-                }
-            }
-
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.record_str(field, format!("{value:?}").trim_matches('"'));
-            }
-        }
-
-        impl<S: Subscriber> Layer<S> for StopOnWatchScan {
-            fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
-                let mut visitor = WatchScanVisitor::default();
-                event.record(&mut visitor);
-                if visitor.0 && !self.observed.swap(true, Ordering::SeqCst) {
-                    // This event follows the real connector scan. Stop is
-                    // requested after work admission, before that selected
-                    // batch's canonical and lexical writes finish.
-                    self.progress.request_stop();
-                }
-            }
-        }
+        use tracing_subscriber::layer::SubscriberExt;
 
         for watch in [false, true] {
             let tmp = tempfile::tempdir()?;
@@ -77639,6 +77860,116 @@ c.close()
             );
             recovered.close()?;
             assert_eq!(watch_lexical_search_ids(&index_path, marker), published);
+            assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gh515_targeted_watch_once_stops_between_bounded_chunks_and_resumes() -> Result<()> {
+        use std::io::Write;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _chunk_size = set_env_var("CASS_WATCH_INGEST_CHUNK_SIZE", "1");
+        for watch in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let data_dir = tmp.path().join("cass-data");
+            let sessions_root = tmp.path().join(".codex/sessions");
+            let sessions: Vec<_> = (0..3)
+                .map(|index| sessions_root.join(format!("rollout-gh515-bounded-{index}.jsonl")))
+                .collect();
+            for (index, session) in sessions.iter().enumerate() {
+                write_semantic_watch_once_codex_session(
+                    session,
+                    &format!("gh515-bounded-{index}"),
+                    "initial",
+                )?;
+            }
+            let mut opts = semantic_watch_once_opts(
+                &data_dir,
+                &sessions_root,
+                Arc::new(IndexingProgress::default()),
+            );
+            opts.semantic = false;
+            opts.watch = watch;
+            run_index(opts.clone(), None)?;
+
+            let marker = "gh515boundedbatchturn";
+            for (index, session) in sessions.iter().enumerate() {
+                fs::OpenOptions::new().append(true).open(session)?.write_all(
+                    format!(
+                        r#"{{"timestamp":"2026-05-28T09:00:03.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{marker} user {index}"}}]}}}}
+{{"timestamp":"2026-05-28T09:00:04.000Z","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{marker} assistant {index}"}}]}}}}
+"#
+                    )
+                    .as_bytes(),
+                )?;
+                fs::File::options().write(true).open(session)?.set_times(
+                    fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(2)),
+                )?;
+            }
+            let progress = Arc::new(IndexingProgress::default());
+            opts.progress = Some(Arc::clone(&progress));
+            let observed = Arc::new(AtomicBool::new(false));
+            let subscriber = Registry::default().with(StopOnWatchScan {
+                progress: Arc::clone(&progress),
+                observed: Arc::clone(&observed),
+            });
+            let result =
+                tracing::subscriber::with_default(subscriber, || run_index(opts.clone(), None));
+            assert!(observed.load(Ordering::SeqCst), "no batch was admitted");
+            let error = result.expect_err("stop must remain an interrupted result");
+            assert!(error.downcast_ref::<IndexInterrupted>().is_some(), "{error:#}");
+            assert!(progress.stop_requested(), "the shared stop must remain latched");
+
+            let storage = FrankenStorage::open(&opts.db_path)?;
+            let committed = watch_lexical_canonical_rows(&storage);
+            assert_eq!(committed.len(), 8, "finish one chunk, not the whole root");
+            let added: Vec<_> = committed
+                .iter()
+                .filter(|row| row.3.contains(marker))
+                .collect();
+            assert_eq!(added.len(), 2, "the admitted turn must be committed whole");
+            assert_eq!(added[0].0, added[1].0, "only one source should advance");
+            assert!(
+                storage.raw().query_row_map(
+                    "SELECT COUNT(*) FROM meta WHERE key LIKE 'watch_lexical_replay_v1:%'",
+                    &[],
+                    |row| row.get_typed::<i64>(0),
+                )? > 0,
+                "unfinished chunks must retain replay debt"
+            );
+            storage.close()?;
+            let index_path = index_dir(&data_dir)?;
+            assert_eq!(watch_lexical_search_ids(&index_path, marker).len(), 2);
+            assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
+
+            opts.progress = Some(Arc::new(IndexingProgress::default()));
+            run_index(opts.clone(), None)?;
+            let recovered = FrankenStorage::open(&opts.db_path)?;
+            let final_rows = watch_lexical_canonical_rows(&recovered);
+            assert_eq!(final_rows.len(), 12, "resume must finish without duplicate rows");
+            assert!(committed.iter().all(|row| final_rows.contains(row)));
+            assert_eq!(
+                recovered.raw().query_row_map(
+                    "SELECT COUNT(*) FROM meta WHERE key LIKE 'watch_lexical_replay_v1:%'",
+                    &[],
+                    |row| row.get_typed::<i64>(0),
+                )?,
+                0,
+                "complete retry must discharge the original replay debt"
+            );
+            assert_eq!(
+                recovered.raw().query_row_map("PRAGMA integrity_check", &[], |row| {
+                    row.get_typed::<String>(0)
+                })?,
+                "ok"
+            );
+            assert!(recovered.raw().query("PRAGMA foreign_key_check")?.is_empty());
+            recovered.close()?;
+            assert_eq!(watch_lexical_search_ids(&index_path, marker).len(), 6);
             assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
         }
         Ok(())
@@ -83107,7 +83438,11 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 20] = [
+        let cases: [(&str, &[&str]); 24] = [
+            ("~/.clawdbot/sessions", &["clawdbot"]),
+            ("~/.kimi/sessions", &["kimi"]),
+            ("~/.kimi-code/sessions", &["kimi"]),
+            ("~/.kiro/sessions/cli", &["kiro"]),
             ("~/.claude/projects", &["claude"]),
             ("~/.codex/sessions", &["codex"]),
             ("~/.openclaw", &["openclaw"]),
