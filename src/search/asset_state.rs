@@ -5098,6 +5098,7 @@ mod tests {
             SemanticPreference::HashFallback,
             Some(&current),
             true,
+            SemanticAnnProbeMode::Bounded,
         );
         assert_eq!(state.availability, "index_missing");
         assert!(state.fast_tier.present);

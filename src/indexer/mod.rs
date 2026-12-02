@@ -39,11 +39,14 @@ use self::refresh_ledger::{
     EquivalenceArtifacts as RefreshEquivalenceArtifacts, PhaseRecord, RefreshLedger,
     RefreshLedgerEvidence, RefreshPhase,
 };
-pub(crate) use self::source_writer_probe::source_can_recover_incomplete_tail;
+pub(crate) use self::source_writer_probe::{
+    source_can_recover_incomplete_tail, source_can_recover_incomplete_tail_fresh,
+};
 #[cfg(test)]
 use self::source_writer_probe::source_file_has_active_advisory_lock;
 use self::source_writer_probe::{
-    ActiveSessionSourceReason, SourceFileId, SourceWriterProbe, active_session_recent_write_window,
+    ActiveSessionSourceReason, ScopedWriterProbe, ScopedWriterProbeGuard, SourceFileId,
+    SourceWriterProbe, active_session_recent_write_window, enter_scoped_writer_probe,
     is_session_log_source_candidate, source_file_id,
 };
 
@@ -154,6 +157,7 @@ static ACTIVE_SESSION_SOURCE_SKIP_OBSERVED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, Default)]
 struct ActiveSessionSourceFilter {
     writer_probe: SourceWriterProbe,
+    scoped_tail_probe: Option<Arc<ScopedWriterProbe>>,
     recent_write_window: Option<Duration>,
     deferred_sources: Mutex<BTreeSet<PathBuf>>,
 }
@@ -162,6 +166,7 @@ impl ActiveSessionSourceFilter {
     fn new(enable_recent_write_window: bool) -> Self {
         Self {
             writer_probe: SourceWriterProbe::capture(is_session_log_source_candidate),
+            scoped_tail_probe: Some(ScopedWriterProbe::lazy()),
             recent_write_window: active_session_recent_write_window(enable_recent_write_window),
             deferred_sources: Mutex::default(),
         }
@@ -171,9 +176,14 @@ impl ActiveSessionSourceFilter {
     fn with_recent_write_window_for_test(recent_write_window: Option<Duration>) -> Self {
         Self {
             writer_probe: SourceWriterProbe::default(),
+            scoped_tail_probe: None,
             recent_write_window,
             deferred_sources: Mutex::default(),
         }
+    }
+
+    fn enter_scoped_tail_probe(&self) -> ScopedWriterProbeGuard {
+        enter_scoped_writer_probe(self.scoped_tail_probe.clone())
     }
 
     fn take_deferred_sources(&self) -> BTreeSet<PathBuf> {
@@ -15923,7 +15933,11 @@ fn revalidate_prefix_observation(
     };
     prefix.validate_source()?;
     let unchanged = source_file_observation(&prefix.source_path).as_ref() == value.get("primary");
-    let idle = source_can_recover_incomplete_tail(&prefix.source_path);
+    let idle = if prefix.inactive_eof {
+        source_can_recover_incomplete_tail_fresh(&prefix.source_path)
+    } else {
+        source_can_recover_incomplete_tail(&prefix.source_path)
+    };
     anyhow::ensure!(
         !prefix.inactive_eof || (unchanged && idle),
         "inactive Codex EOF changed before publication"
@@ -16510,6 +16524,7 @@ where
 {
     thread::spawn(move || {
         let _raw_mirror_io = observe_index_raw_mirror_io(config.progress.as_ref());
+        let _scoped_tail_probe = config.active_source_filter.enter_scoped_tail_probe();
         let scan_start = std::time::Instant::now();
         let conn = factory();
         let detect = detect_for_local_scan(&config.local_connector_roots, || conn.detect());
@@ -17964,6 +17979,7 @@ where
     drop(tx);
 
     // Run consumer on main thread
+    let _scoped_tail_probe = producer_config.active_source_filter.enter_scoped_tail_probe();
     let consumer_result = run_streaming_consumer(
         rx,
         num_connectors,
@@ -18277,6 +18293,7 @@ where
             .into_par_iter()
             .filter_map(|(name, factory)| {
                 let _raw_mirror_io = observe_index_raw_mirror_io(progress_ref);
+                let _scoped_tail_probe = active_source_filter.enter_scoped_tail_probe();
                 if progress_ref.is_some_and(|progress| progress.stop_requested()) {
                     return None;
                 }
@@ -37751,6 +37768,7 @@ fn reindex_paths_with_semantic_delta(
 ) -> Result<WatchReindexOutcome> {
     // DO NOT lock storage/index here for the whole duration.
     // We only need them for the ingest phase, not the scan phase.
+    let _scoped_tail_probe = active_source_filter.enter_scoped_tail_probe();
     if let Some(progress) = &opts.progress {
         progress.check_stop()?;
     }

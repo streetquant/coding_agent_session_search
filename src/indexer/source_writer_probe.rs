@@ -25,6 +25,7 @@
 //! A bounded, nonblocking census keeps a hung mount or inherited output stream
 //! from stalling indexing; incomplete output still contributes observed positives.
 
+use std::cell::RefCell;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -33,9 +34,10 @@ use std::fs::{self, OpenOptions};
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 type FileIdentity = (u64, u64);
 type SourcePredicate = fn(&Path) -> bool;
@@ -91,6 +93,91 @@ impl SourceWriterProbe {
     }
 }
 
+#[derive(Debug)]
+struct ScopedWriterProbeState {
+    probe: SourceWriterProbe,
+    captured_at: Instant,
+}
+
+#[derive(Debug)]
+pub(super) struct ScopedWriterProbe {
+    state: Mutex<Option<ScopedWriterProbeState>>,
+    ttl: Duration,
+    #[cfg(test)]
+    capture_count: AtomicUsize,
+}
+
+impl ScopedWriterProbe {
+    pub(super) fn lazy() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            ttl: writer_census_ttl(),
+            #[cfg(test)]
+            capture_count: AtomicUsize::new(0),
+        })
+    }
+
+    fn active_writer_reason(
+        &self,
+        path: &Path,
+        recent_write_window: Option<Duration>,
+    ) -> Option<ActiveSessionSourceReason> {
+        let Ok(mut guard) = self.state.lock() else {
+            return SourceWriterProbe::capture(is_session_log_source_candidate)
+                .active_writer_reason(path, recent_write_window);
+        };
+        let needs_capture = guard.as_ref().is_none_or(|state| {
+            self.ttl.is_zero() || state.captured_at.elapsed() >= self.ttl
+        });
+        if needs_capture {
+            let probe = SourceWriterProbe::capture(is_session_log_source_candidate);
+            #[cfg(test)]
+            self.capture_count.fetch_add(1, Ordering::Relaxed);
+            *guard = Some(ScopedWriterProbeState {
+                probe,
+                captured_at: Instant::now(),
+            });
+        }
+        guard
+            .as_ref()
+            .expect("scoped writer probe initialized above")
+            .probe
+            .active_writer_reason(path, recent_write_window)
+    }
+}
+
+fn writer_census_ttl() -> Duration {
+    let seconds = dotenvy::var("CASS_WRITER_CENSUS_TTL_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(5)
+        .min(60);
+    Duration::from_secs(seconds)
+}
+
+thread_local! {
+    static SCOPED_WRITER_PROBE: RefCell<Option<Arc<ScopedWriterProbe>>> = const { RefCell::new(None) };
+}
+
+pub(super) struct ScopedWriterProbeGuard {
+    previous: Option<Arc<ScopedWriterProbe>>,
+}
+
+impl Drop for ScopedWriterProbeGuard {
+    fn drop(&mut self) {
+        SCOPED_WRITER_PROBE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+pub(super) fn enter_scoped_writer_probe(
+    probe: Option<Arc<ScopedWriterProbe>>,
+) -> ScopedWriterProbeGuard {
+    let previous = SCOPED_WRITER_PROBE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), probe));
+    ScopedWriterProbeGuard { previous }
+}
+
 /// Permit recovery of complete JSONL records left by an inactive writer.
 ///
 /// EOF alone says nothing about activity: a crashed writer can leave the same
@@ -98,7 +185,7 @@ impl SourceWriterProbe {
 /// but require readable, non-future metadata before treating that tail as
 /// historical. Callers still own bounded reads and snapshot-change checks;
 /// this best-effort observation is not a lock or a stable-prefix read contract.
-pub(crate) fn source_can_recover_incomplete_tail(path: &Path) -> bool {
+fn source_can_recover_incomplete_tail_with(path: &Path, allow_scoped_probe: bool) -> bool {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -118,15 +205,30 @@ pub(crate) fn source_can_recover_incomplete_tail(path: &Path) -> bool {
     let Ok(age) = SystemTime::now().duration_since(modified_at) else {
         return false;
     };
-    if active_session_recent_write_window(true).is_some_and(|window| age <= window) {
+    let window = active_session_recent_write_window(true);
+    if window.is_some_and(|window| age <= window) {
         return false;
+    }
+    if allow_scoped_probe {
+        let scoped = SCOPED_WRITER_PROBE.with(|slot| slot.borrow().clone());
+        if let Some(scoped) = scoped {
+            return scoped.active_writer_reason(path, window).is_none();
+        }
     }
     // Capture the process census only for a stale incomplete tail, not for
     // every parsed line or source. It also detects a writer holding an old
     // source open without recently appending to it.
     SourceWriterProbe::capture(is_session_log_source_candidate)
-        .active_writer_reason(path, active_session_recent_write_window(true))
+        .active_writer_reason(path, window)
         .is_none()
+}
+
+pub(crate) fn source_can_recover_incomplete_tail(path: &Path) -> bool {
+    source_can_recover_incomplete_tail_with(path, true)
+}
+
+pub(crate) fn source_can_recover_incomplete_tail_fresh(path: &Path) -> bool {
+    source_can_recover_incomplete_tail_with(path, false)
 }
 
 pub(super) fn active_session_recent_write_window(
@@ -1286,3 +1388,75 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "source_writer_probe/advisory_tests.rs"]
 mod advisory_tests;
+
+#[cfg(test)]
+mod scoped_probe_tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn make_stale_jsonl(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        {
+            let mut file = File::create(&path).expect("create jsonl");
+            writeln!(file, "{{\"type\":\"message\"}}").expect("write jsonl");
+        }
+        File::open(&path)
+            .expect("open jsonl")
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .expect("backdate mtime");
+        path
+    }
+
+    #[test]
+    fn scoped_writer_probe_reuses_census_and_respects_fresh_and_drop() {
+        let dir = TempDir::new().expect("tempdir");
+        let first = make_stale_jsonl(dir.path(), "first.jsonl");
+        let second = make_stale_jsonl(dir.path(), "second.jsonl");
+
+        let probe = ScopedWriterProbe::lazy();
+        assert_eq!(probe.capture_count.load(Ordering::Relaxed), 0);
+
+        {
+            let _guard = enter_scoped_writer_probe(Some(Arc::clone(&probe)));
+            assert!(source_can_recover_incomplete_tail(&first));
+            assert_eq!(probe.capture_count.load(Ordering::Relaxed), 1);
+
+            assert!(source_can_recover_incomplete_tail(&second));
+            assert_eq!(
+                probe.capture_count.load(Ordering::Relaxed),
+                1,
+                "second stale file within TTL must reuse scoped census"
+            );
+
+            assert!(source_can_recover_incomplete_tail_fresh(&first));
+            assert_eq!(
+                probe.capture_count.load(Ordering::Relaxed),
+                1,
+                "fresh probe must bypass scoped cache"
+            );
+
+            // Live mtime updates must still reject immediately while cached.
+            let recent = dir.path().join("recent.jsonl");
+            fs::write(&recent, "{\"type\":\"message\"}\n").expect("write recent");
+            assert!(!source_can_recover_incomplete_tail(&recent));
+
+            // Live advisory locks must still reject immediately while cached.
+            let locked = make_stale_jsonl(dir.path(), "locked.jsonl");
+            let lock_holder = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&locked)
+                .expect("open locked");
+            lock_holder.lock().expect("acquire exclusive lock");
+            assert!(!source_can_recover_incomplete_tail(&locked));
+            lock_holder.unlock().expect("release lock");
+            assert_eq!(probe.capture_count.load(Ordering::Relaxed), 1);
+        }
+
+        // After dropping the guard, calls revert to fresh capture without touching probe.
+        assert!(source_can_recover_incomplete_tail(&first));
+        assert_eq!(probe.capture_count.load(Ordering::Relaxed), 1);
+    }
+}

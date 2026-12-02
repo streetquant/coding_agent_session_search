@@ -589,18 +589,17 @@ fn load_complete_shard_artifacts(
                     shard.dimension
                 ));
             }
-            validate_vector_index_contract(artifact.index(), embedder_id, expected_dimension)
+            validate_vector_index_contract(&artifact, embedder_id, expected_dimension)
                 .map_err(|error| {
                     format!("semantic shard vector index {}: {error}", path.display())
                 })?;
             // These are properties of the retained base shard. A readable
             // FSVI for the same producer may cover a different set of rows.
-            let index = artifact.index();
-            let quantization = match index.quantization() {
+            let quantization = match artifact.quantization() {
                 frankensearch::index::Quantization::F16 => "f16",
                 frankensearch::index::Quantization::F32 => "f32",
             };
-            if u64::try_from(index.record_count()).ok() != Some(shard.doc_count)
+            if u64::try_from(artifact.record_count()).ok() != Some(shard.doc_count)
                 || quantization != shard.quantization
             {
                 return Err(format!(
@@ -608,7 +607,7 @@ fn load_complete_shard_artifacts(
                     path.display(),
                     shard.doc_count,
                     shard.quantization,
-                    index.record_count(),
+                    artifact.record_count(),
                     quantization
                 ));
             }
@@ -2124,7 +2123,7 @@ mod tests {
             .context
             .expect("current ledger");
         assert_eq!(selected.artifacts[0].fsvi_path(), selected_vector);
-        assert_eq!(selected.artifacts[0].index().record_count(), 2);
+        assert_eq!(selected.artifacts[0].record_count(), 2);
         assert_eq!(
             selected.artifacts[0].ann_path(),
             Some(selected_ann.as_path())
@@ -2658,7 +2657,7 @@ mod tests {
             artifacts[0].fsvi_path(),
             configured.join("shards/base.fsvi")
         );
-        assert_eq!(artifacts[0].index().record_count(), 1);
+        assert_eq!(artifacts[0].record_count(), 1);
         assert!(artifacts[0].ann_path().is_none());
         assert_eq!(
             artifacts[0].ann_unavailable_reason(),

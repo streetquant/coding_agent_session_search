@@ -563,7 +563,11 @@ impl StablePrefixSnapshot {
         input.seek(SeekFrom::Start(before.len() - 1))?;
         let mut last = [0_u8; 1];
         input.read_exact(&mut last)?;
-        let inactive = crate::indexer::source_can_recover_incomplete_tail(source);
+        let inactive = if last != *b"\n" {
+            crate::indexer::source_can_recover_incomplete_tail_fresh(source)
+        } else {
+            crate::indexer::source_can_recover_incomplete_tail(source)
+        };
         let inactive_eof = last != *b"\n" && inactive;
         let copied = copy_view(
             source,
@@ -624,7 +628,9 @@ impl StablePrefixSnapshot {
             let after = self.file.metadata()?;
             if after.len() != self.before.len()
                 || after.modified()? != self.before.modified()?
-                || !crate::indexer::source_can_recover_incomplete_tail(&self.receipt.source_path)
+                || !crate::indexer::source_can_recover_incomplete_tail_fresh(
+                    &self.receipt.source_path,
+                )
             {
                 return Err(changed(
                     "Codex inactive EOF source became active or changed",
@@ -668,10 +674,15 @@ impl StablePrefixSnapshot {
         // "Full" requires both strict snapshot stability and the existing
         // inactivity policy. An idle held descriptor cannot certify future EOF.
         let after = self.file.metadata()?;
+        let inactive_tail = if receipt.inactive_eof {
+            crate::indexer::source_can_recover_incomplete_tail_fresh(&receipt.source_path)
+        } else {
+            crate::indexer::source_can_recover_incomplete_tail(&receipt.source_path)
+        };
         receipt.partial = receipt.committed_bytes != receipt.admitted_bytes
             || after.len() != self.before.len()
             || after.modified()? != self.before.modified()?
-            || !crate::indexer::source_can_recover_incomplete_tail(&receipt.source_path);
+            || !inactive_tail;
         Ok(receipt)
     }
 
