@@ -312,6 +312,10 @@ fn codebuff_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(codebuff::CodebuffConnector::new())
 }
 
+fn cline_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(cline::ClineConnector::new())
+}
+
 fn continue_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(continue_dev::ContinueConnector::new())
 }
@@ -401,6 +405,7 @@ pub(crate) fn get_connector_registrations() -> Vec<source_dependencies::Connecto
                 }
                 "codex" => ConnectorRegistration::new(name, codex_connector_factory)
                     .with_source_capability::<codex::CodexConnector>("codex"),
+                "cline" => ConnectorRegistration::new(name, cline_connector_factory),
                 "codebuff" => ConnectorRegistration::new(name, codebuff_connector_factory)
                     .with_source_capability::<codebuff::CodebuffConnector>("codebuff"),
                 "continue" => ConnectorRegistration::new(name, continue_connector_factory),
