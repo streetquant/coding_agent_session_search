@@ -99,8 +99,9 @@ impl CliSession {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .context("Cline CLI message source is missing its native session identifier")?;
+        let compound_subagent_id = format!("{directory_session_id}__{path_session_id}");
         let is_subagent = path_session_id.starts_with("agent_")
-            && session_id == format!("{directory_session_id}__{path_session_id}");
+            && (session_id == compound_subagent_id || session_id == directory_session_id);
         ensure!(
             (session_id == path_session_id && session_id == directory_session_id) || is_subagent, // ubs:ignore -- Public native session identifiers bind the transcript to its filename, not credential authentication.
             "Cline CLI session identity does not match its source path"
@@ -119,11 +120,15 @@ impl CliSession {
                 .as_str()
                 .context("Cline CLI sidecar session_id must be a string")?;
             ensure!(
-                metadata_id == session_id, // ubs:ignore -- Public sidecar/transcript provenance identifiers, not bearer secrets.
+                metadata_id == session_id || (is_subagent && metadata_id == compound_subagent_id), // ubs:ignore -- Public sidecar/transcript provenance identifiers, not bearer secrets.
                 "Cline CLI sidecar identity does not match its message source"
             );
         }
-        let session_id = session_id.to_owned();
+        let session_id = if is_subagent {
+            compound_subagent_id
+        } else {
+            session_id.to_owned()
+        };
 
         let mut messages = Vec::with_capacity(native_messages.len());
         for (index, item) in native_messages.iter().enumerate() {
@@ -1199,6 +1204,35 @@ mod cli_root_tests {
         ensure!(
             conversations[0].external_id.as_deref()
                 == Some("1792527440663_f89b6__agent_46ec231f-9bec-4073-9bad-89aa6034efee")
+        );
+        ensure!(conversations[0].messages.len() == 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_subagent_messages_json_parses_with_parent_session_id() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let session_dir = dir.path().join("1790277165295_ssadp");
+        fs::create_dir_all(&session_dir)?;
+        let sub_path = session_dir.join("agent_1790278447199_kumioq.messages.json");
+        fs::write(
+            &sub_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "sessionId": "1790277165295_ssadp",
+                "messages": [
+                    {"role": "user", "content": "parent-id subagent"},
+                    {"role": "assistant", "content": "ok"}
+                ]
+            }))?,
+        )?;
+        let root = ScanRoot::local(dir.path().to_path_buf());
+        let ctx = ScanContext::with_roots(dir.path().to_path_buf(), vec![root], None);
+        let conversations = ClineConnector::new().scan(&ctx)?;
+        ensure!(conversations.len() == 1);
+        ensure!(
+            conversations[0].external_id.as_deref()
+                == Some("1790277165295_ssadp__agent_1790278447199_kumioq")
         );
         ensure!(conversations[0].messages.len() == 2);
         Ok(())
