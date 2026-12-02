@@ -11,11 +11,11 @@ use crate::storage::sqlite::FrankenStorage;
 use anyhow::Result;
 use std::collections::HashMap;
 
-pub(super) const MAX_WATCH_SOURCE_LEDGER_ENTRIES: usize = 65_536;
-pub(super) const MAX_WATCH_SOURCE_LEDGER_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_WATCH_SOURCE_LEDGER_ENTRIES: usize = 524_288;
+pub(super) const MAX_WATCH_SOURCE_LEDGER_BYTES: usize = 512 * 1024 * 1024;
 pub(super) const MAX_WATCH_SOURCE_LEDGER_VALUE_BYTES: usize = 256 * 1024;
 const MAX_WATCH_SOURCE_LEDGER_KEY_BYTES: usize = 512;
-const WATCH_SOURCE_LEDGER_PAGE_ROWS: usize = 256;
+const WATCH_SOURCE_LEDGER_PAGE_ROWS: usize = 4_096;
 const SOURCE_LEDGER_PREFIX: &str = "source_ingest_v1:";
 pub(super) const INCOMPLETE_SOURCE_LEDGER_KEY: &str = "cass_watch_source_cache_incomplete";
 

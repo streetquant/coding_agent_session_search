@@ -17,12 +17,12 @@ use std::cell::{Cell, RefCell};
 #[path = "watch_source_ledger_tests.rs"]
 mod boundary_tests;
 
-const MAX_RECEIPT_ENTRIES: usize = 65_536;
-const MAX_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RECEIPT_ENTRIES: usize = 524_288;
+const MAX_RECEIPT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_RECEIPT_ENTRY_BYTES: usize = 256 * 1024;
-const MAX_REUSED_PATH_BYTES: usize = 8 * 1024 * 1024;
-const MAX_INVALIDATION_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CANONICAL_REFUSAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REUSED_PATH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INVALIDATION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CANONICAL_REFUSAL_BYTES: usize = 64 * 1024 * 1024;
 
 struct Completion {
     remaining: usize,
