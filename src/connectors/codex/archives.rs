@@ -24,6 +24,20 @@ fn configured_home() -> PathBuf {
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex"))
 }
 
+fn extra_configured_homes() -> Vec<PathBuf> {
+    let Ok(raw) = dotenvy::var("CASS_CODEX_EXTRA_HOMES") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in std::env::split_paths(&raw) {
+        let trimmed = entry.to_string_lossy().trim().to_owned();
+        if !trimmed.is_empty() {
+            out.push(PathBuf::from(trimmed));
+        }
+    }
+    out
+}
+
 pub(super) fn default_home(ctx: &ScanContext) -> PathBuf {
     // Retain FAD's legacy data_dir-as-Codex-root override.
     let is_codex = ctx.data_dir.to_str().is_some_and(|path| {
@@ -33,6 +47,20 @@ pub(super) fn default_home(ctx: &ScanContext) -> PathBuf {
         return ctx.data_dir.clone();
     }
     configured_home()
+}
+
+pub(super) fn default_homes(ctx: &ScanContext) -> Vec<PathBuf> {
+    let primary = default_home(ctx);
+    let mut seen = HashSet::new();
+    let mut homes = Vec::new();
+    seen.insert(path_key(&primary));
+    homes.push(primary);
+    for extra in extra_configured_homes() {
+        if seen.insert(path_key(&extra)) {
+            homes.push(extra);
+        }
+    }
+    homes
 }
 
 pub(super) fn detect(inner: &dyn Connector) -> super::DetectionResult {
@@ -56,12 +84,22 @@ pub(super) fn detect(inner: &dyn Connector) -> super::DetectionResult {
             detection.root_paths.push(home);
         }
     }
+    let mut seen_keys: HashSet<PathBuf> = detection.root_paths.iter().map(|p| path_key(p)).collect();
+    for extra in extra_configured_homes() {
+        if extra.exists() && seen_keys.insert(path_key(&extra)) {
+            detection.detected = true;
+            detection
+                .evidence
+                .push(format!("CASS_CODEX_EXTRA_HOMES root exists: {}", extra.display()));
+            detection.root_paths.push(extra);
+        }
+    }
     detection
 }
 
 fn archive_candidates(ctx: &ScanContext) -> Vec<ScanRoot> {
     let bases = if ctx.use_default_detection() {
-        vec![ScanRoot::local(default_home(ctx))]
+        default_homes(ctx).into_iter().map(ScanRoot::local).collect()
     } else {
         ctx.scan_roots.clone()
     };
@@ -185,3 +223,70 @@ fn native_session_id(path: &Path) -> Option<String> {
 mod detection_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extra_homes_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static EXTRA_HOMES_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn extra_codex_homes_discovers_sessions_archives_and_flat_roots() -> Result<()> {
+        let _guard = EXTRA_HOMES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir()?;
+        let primary = temp.path().join("primary-codex");
+        let extra_home = temp.path().join("codex-local-home");
+        let flat_root = temp.path().join("noninteractive_sessions");
+
+        fs::create_dir_all(primary.join("sessions/2026/11/01"))?;
+        fs::create_dir_all(extra_home.join("sessions/2026/12/01"))?;
+        fs::create_dir_all(extra_home.join("archived_sessions"))?;
+        fs::create_dir_all(flat_root.join("2026/07/11"))?;
+
+        let f1 = primary.join("sessions/2026/11/01/rollout-2026-11-01T00-00-00-01a11111-1111-7111-8111-111111111111.jsonl");
+        let f2 = extra_home.join("sessions/2026/12/01/rollout-2026-12-01T00-00-00-01a22222-2222-7222-8222-222222222222.jsonl");
+        let f3 = extra_home.join("archived_sessions/rollout-2026-11-15T00-00-00-01a33333-3333-7333-8333-333333333333.jsonl");
+        let f4 = flat_root.join("2026/07/11/rollout-2026-07-11T00-00-00-01a44444-4444-7444-8444-444444444444.jsonl");
+        for f in [&f1, &f2, &f3, &f4] {
+            fs::write(f, "{}\n")?;
+        }
+
+        let prev_home = std::env::var_os("CODEX_HOME");
+        let prev_extra = std::env::var_os("CASS_CODEX_EXTRA_HOMES");
+        let joined = std::env::join_paths([&extra_home, &flat_root, &extra_home])?;
+        unsafe {
+            std::env::set_var("CODEX_HOME", &primary);
+            std::env::set_var("CASS_CODEX_EXTRA_HOMES", &joined);
+        }
+
+        let ctx = ScanContext::local_default(temp.path().join("cass-data"), None);
+        let discovered = discover(&ctx);
+        let detected = detect(&franken_agent_detection::CodexConnector::new());
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("CODEX_HOME", v),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
+            match prev_extra {
+                Some(v) => std::env::set_var("CASS_CODEX_EXTRA_HOMES", v),
+                None => std::env::remove_var("CASS_CODEX_EXTRA_HOMES"),
+            }
+        }
+
+        let discovered = discovered?;
+        let paths: HashSet<PathBuf> = discovered
+            .into_iter()
+            .map(|s| fs::canonicalize(&s.source_path).unwrap_or(s.source_path))
+            .collect();
+        for expected in [&f1, &f2, &f3, &f4] {
+            let canon = fs::canonicalize(expected)?;
+            assert!(paths.contains(&canon), "missing expected rollout {}", canon.display());
+        }
+        assert!(detected.detected);
+        assert!(detected.root_paths.iter().any(|p| path_key(p) == path_key(&extra_home)));
+        assert!(detected.root_paths.iter().any(|p| path_key(p) == path_key(&flat_root)));
+        Ok(())
+    }
+}

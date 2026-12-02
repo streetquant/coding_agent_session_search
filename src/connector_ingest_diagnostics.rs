@@ -425,7 +425,7 @@ fn classify_kind(
             SourceIngestDisposition::Skipped,
             format!(
                 "{provider} session file is larger than the per-source read budget and was not \
-                 indexed; raise the budget (Codex: CASS_CODEX_MAX_SOURCE_BYTES, up to 1073741824 \
+                 indexed; raise the budget (Codex: CASS_CODEX_MAX_SOURCE_BYTES, up to 4294967296 \
                  bytes), then re-index"
             ),
         ),

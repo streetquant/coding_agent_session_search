@@ -413,6 +413,44 @@ impl PiFamilyOwnership {
             &mut filtered_hooks,
             &mut forward_conversation,
         )?;
+        if agent_slug == "omp" {
+            let nested_roots = omp_nested_scan_roots(ctx, self, additional_roots);
+            let nested_sources = discover_nested_omp_subworkflows(&nested_roots, ctx);
+            for source in nested_sources {
+                let Some(should_scan_cb) = filtered_hooks.should_scan_source.as_mut() else {
+                    continue;
+                };
+                if !should_scan_cb(&source) {
+                    continue;
+                }
+                let sessions =
+                    franken_agent_detection::connectors::pi_wire::sessions_dir(&source.scan_root);
+                if let Some(mut conversation) =
+                    franken_agent_detection::connectors::pi_wire::parse_session_file(
+                        &source.source_path,
+                        &sessions,
+                        "omp",
+                    )
+                {
+                    conversation.source_path.clone_from(&source.source_path);
+                    conversation.external_id = source
+                        .source_path
+                        .strip_prefix(&sessions)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .or_else(|| source.source_path.file_stem().and_then(|n| n.to_str()))
+                        .map(str::to_owned);
+                    forward_conversation(conversation)?;
+                    if let Some(complete_cb) = filtered_hooks.on_source_complete.as_mut() {
+                        complete_cb(&SourceCompletion {
+                            source,
+                            required_sidecars: Vec::new(),
+                            conversations_emitted: 1,
+                        })?;
+                    }
+                }
+            }
+        }
         if let Some(error) = terminal_error.into_inner() {
             return Err(error);
         }
@@ -1244,9 +1282,140 @@ impl Connector for OmpConnector {
             );
             append_missing_sources(&mut sources, fallback);
         }
+        let nested_roots = omp_nested_scan_roots(
+            ctx,
+            &ownership,
+            &direct_roots
+                .iter()
+                .map(|r| (r.clone(), None))
+                .collect::<Vec<_>>(),
+        );
+        let nested = discover_nested_omp_subworkflows(&nested_roots, ctx);
+        append_missing_sources(&mut sources, nested);
         sources.retain(|source| ownership.owner(&source.source_path) == PiFamilyOwner::Omp);
         Ok(sources)
     }
+}
+
+fn omp_nested_scan_roots(
+    ctx: &ScanContext,
+    ownership: &PiFamilyOwnership,
+    additional_roots: &[(ScanRoot, Option<String>)],
+) -> Vec<ScanRoot> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_root = |root: ScanRoot| {
+        let key = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        if seen.insert(key) {
+            roots.push(root);
+        }
+    };
+    if ctx.use_default_detection() {
+        for (path, _) in ownership.omp_scan_roots() {
+            push_root(ScanRoot::local(path.clone()));
+        }
+    } else {
+        for root in &ctx.scan_roots {
+            push_root(root.clone());
+        }
+    }
+    for (root, _) in additional_roots {
+        push_root(root.clone());
+    }
+    roots
+}
+
+fn has_ancestor_session_dir(path: &Path, sessions_root: &Path) -> bool {
+    let mut current = path.parent();
+    let mut depth_above_file = 0usize;
+    while let Some(dir) = current {
+        if dir == sessions_root {
+            break;
+        }
+        // Depth 0 is immediate parent (already handled by FAD's parent_is_session_dir);
+        // depth >= 1 handles nested sub-workflow directories such as
+        // <sessions>/<workspace>/<ts>_<uuid>/<workflow>/<subagent>.jsonl.
+        if depth_above_file >= 1
+            && dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains('_'))
+        {
+            let mut sibling = dir.as_os_str().to_owned();
+            sibling.push(".jsonl");
+            if Path::new(&sibling).is_file() {
+                return true;
+            }
+        }
+        depth_above_file += 1;
+        current = dir.parent();
+    }
+    false
+}
+
+fn discover_nested_omp_subworkflows(
+    roots: &[ScanRoot],
+    ctx: &ScanContext,
+) -> Vec<DiscoveredSourceFile> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let threshold_ms = ctx.since_ts.map(|ts| ts.saturating_sub(1_000));
+    for root in roots {
+        let sessions = franken_agent_detection::connectors::pi_wire::sessions_dir(&root.path);
+        if !sessions.is_dir() {
+            continue;
+        }
+        let mut paths = Vec::new();
+        for entry in walkdir::WalkDir::new(&sessions)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_jsonl = Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+            if !is_jsonl || name.eq_ignore_ascii_case("changes.jsonl") {
+                continue;
+            }
+            if !has_ancestor_session_dir(path, &sessions) {
+                continue;
+            }
+            if let Some(threshold) = threshold_ms
+                && let Ok(meta) = fs::metadata(path)
+                && let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                && i64::try_from(dur.as_millis()).unwrap_or(i64::MAX) < threshold
+            {
+                continue;
+            }
+            let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if seen.insert(key) {
+                paths.push(path.to_path_buf());
+            }
+        }
+        paths.sort();
+        for path in paths {
+            out.push(
+                DiscoveredSourceFile::new(
+                    "omp",
+                    root,
+                    path,
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata(),
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1972,5 +2141,51 @@ mod tests {
                 .iter()
                 .all(|(root, _)| !root.starts_with(copied_home.join(".pi")))
         );
+    }
+
+    #[test]
+    fn nested_depth4_subworkflow_discovered_and_changes_ignored() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let omp_root = temp.path().join(".omp/agent");
+        let main_path = write_session(&omp_root, "01a1eb11-6fa3-718d-ac21-ee6b69ed6855");
+        let subworkflow_dir = main_path
+            .with_extension("")
+            .join("TieringReleaseAll");
+        fs::create_dir_all(&subworkflow_dir)?;
+        let depth4_file = subworkflow_dir.join("TieringReleaseAll.GoalWriterFlow.jsonl");
+        let transcript = [
+            json!({"type":"title","v":1,"title":"","updatedAt":"2026-11-27T00:31:48.859Z"}),
+            json!({"type":"session","version":3,"id":"goal-writer-flow-1","timestamp":"2026-11-27T00:31:48.859Z","cwd":"/project"}),
+            json!({"type":"message","timestamp":"2026-11-27T00:31:49.000Z","message":{"role":"user","content":"depth4-subworkflow-needle"}}),
+        ]
+        .into_iter()
+        .map(|entry| entry.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&depth4_file, format!("{transcript}\n"))?;
+        fs::write(subworkflow_dir.join("changes.jsonl"), "{\"change\":true}\n")?;
+
+        let ctx = ScanContext::with_roots(
+            temp.path().join("cass-state"),
+            vec![ScanRoot::local(omp_root)],
+            None,
+        );
+        let connector = OmpConnector::new();
+        let discovered = connector.discover_source_files(&ctx)?;
+        assert!(discovered.iter().any(|s| s.source_path == depth4_file));
+        assert!(
+            !discovered
+                .iter()
+                .any(|s| s.source_path.file_name().is_some_and(|n| n == "changes.jsonl"))
+        );
+
+        let scanned = connector.scan(&ctx)?;
+        assert!(scanned.iter().any(|c| {
+            c.source_path == depth4_file
+                && c.messages
+                    .iter()
+                    .any(|m| m.content.contains("depth4-subworkflow-needle"))
+        }));
+        Ok(())
     }
 }

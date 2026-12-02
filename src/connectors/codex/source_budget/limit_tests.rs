@@ -37,7 +37,7 @@ fn tool_record() -> String {
 #[test]
 fn policy_accepts_bounded_decimal_limits_and_keeps_legacy_ceiling() -> Result<()> {
     assert_eq!(ScanLimits::default().jsonl_bytes, 104_857_600);
-    for value in ["1", " 536870912 \n", "1073741824"] {
+    for value in ["1", " 536870912 \n", "1073741824", "4294967296"] {
         let policy = ScanLimits::parse(value)?;
         let expected = value.trim().parse::<u64>()?;
         assert_eq!(policy.for_path(Path::new("rollout-test.jsonl")), expected);
@@ -60,7 +60,7 @@ fn malformed_limits_never_become_unlimited_or_leak_the_setting() {
         "NaN",
         "512MiB",
         "1_024",
-        "1073741825",
+        "4294967297",
         "18446744073709551616",
         "秘密",
         "\nprivate-value\n",

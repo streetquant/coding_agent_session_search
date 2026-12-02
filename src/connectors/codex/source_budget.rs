@@ -37,7 +37,7 @@ use snapshot::SourceSnapshot;
 
 const MAX_REJECTION_SAMPLES: usize = 32;
 const SOURCE_LIMIT_ENV: &str = "CASS_CODEX_MAX_SOURCE_BYTES";
-const MAX_CONFIGURED_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_CONFIGURED_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// One immutable policy for discovery, every source attempt and both passes.
 #[derive(Debug, Clone, Copy)]

@@ -99,8 +99,10 @@ impl CliSession {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .context("Cline CLI message source is missing its native session identifier")?;
+        let is_subagent = path_session_id.starts_with("agent_")
+            && session_id == format!("{directory_session_id}__{path_session_id}");
         ensure!(
-            session_id == path_session_id && session_id == directory_session_id, // ubs:ignore -- Public native session identifiers bind the transcript to its filename, not credential authentication.
+            (session_id == path_session_id && session_id == directory_session_id) || is_subagent, // ubs:ignore -- Public native session identifiers bind the transcript to its filename, not credential authentication.
             "Cline CLI session identity does not match its source path"
         );
 
@@ -439,6 +441,41 @@ fn push_cli_session(
     });
 }
 
+fn is_cli_subagent_messages_name(name: &str) -> bool {
+    name.starts_with("agent_") && name.ends_with(CLI_MESSAGES_SUFFIX)
+}
+
+fn collect_cli_session_dir(
+    dir: &Path,
+    root: &ScanRoot,
+    sessions: &mut Vec<CliSession>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    if let Some(id) = dir.file_name().and_then(|name| name.to_str()) {
+        let mut candidate_name = std::ffi::OsString::from(id);
+        candidate_name.push(CLI_MESSAGES_SUFFIX);
+        let candidate = dir.join(candidate_name); // ubs:ignore -- Name comes from a single directory basename plus a constant suffix; read discovery only.
+        if candidate.is_file() {
+            push_cli_session(candidate, root, sessions, seen);
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
+            && entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_cli_subagent_messages_name)
+        {
+            push_cli_session(entry_path, root, sessions, seen);
+        }
+    }
+    Ok(())
+}
+
 fn collect_cli_sessions(
     root: &ScanRoot,
     sessions: &mut Vec<CliSession>,
@@ -467,8 +504,8 @@ fn collect_cli_sessions(
     }
 
     let expected_file = directory_name.map(|id| path.join(format!("{id}{CLI_MESSAGES_SUFFIX}")));
-    if let Some(expected_file) = expected_file.filter(|candidate| candidate.is_file()) {
-        push_cli_session(expected_file, root, sessions, seen);
+    if expected_file.is_some_and(|candidate| candidate.is_file()) {
+        collect_cli_session_dir(path, root, sessions, seen)?;
         return Ok(());
     }
 
@@ -486,15 +523,7 @@ fn collect_cli_sessions(
         if file_type.is_file() && is_cli_messages_path(&entry_path) {
             push_cli_session(entry_path, root, sessions, seen);
         } else if file_type.is_dir() {
-            let Some(id) = entry_path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let mut candidate_name = std::ffi::OsString::from(id);
-            candidate_name.push(CLI_MESSAGES_SUFFIX);
-            let candidate = entry_path.join(candidate_name); // ubs:ignore -- Name comes from a single read_dir basename plus a constant suffix; this is read discovery, not an extraction/write path.
-            if candidate.is_file() {
-                push_cli_session(candidate, root, sessions, seen);
-            }
+            collect_cli_session_dir(&entry_path, root, sessions, seen)?;
         }
     }
     Ok(())
@@ -1143,6 +1172,35 @@ mod cli_root_tests {
                 .and_then(|conversation| conversation.messages.first())
                 .is_some_and(|message| message.content.contains("legacy fixture"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_subagent_messages_json_parses_with_compound_session_id() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let session_dir = dir.path().join("1792527440663_f89b6");
+        fs::create_dir_all(&session_dir)?;
+        let sub_path = session_dir.join("agent_46ec231f-9bec-4073-9bad-89aa6034efee.messages.json");
+        fs::write(
+            &sub_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "sessionId": "1792527440663_f89b6__agent_46ec231f-9bec-4073-9bad-89aa6034efee",
+                "messages": [
+                    {"role": "user", "content": "subagent check"},
+                    {"role": "assistant", "content": "subagent ok"}
+                ]
+            }))?,
+        )?;
+        let root = ScanRoot::local(dir.path().to_path_buf());
+        let ctx = ScanContext::with_roots(dir.path().to_path_buf(), vec![root], None);
+        let conversations = ClineConnector::new().scan(&ctx)?;
+        ensure!(conversations.len() == 1);
+        ensure!(
+            conversations[0].external_id.as_deref()
+                == Some("1792527440663_f89b6__agent_46ec231f-9bec-4073-9bad-89aa6034efee")
+        );
+        ensure!(conversations[0].messages.len() == 2);
         Ok(())
     }
 }

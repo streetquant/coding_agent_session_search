@@ -278,7 +278,10 @@ fn optional_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 
 fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
     if ctx.use_default_detection() {
-        return vec![ScanRoot::local(super::archives::default_home(ctx))];
+        return super::archives::default_homes(ctx)
+            .into_iter()
+            .map(ScanRoot::local)
+            .collect();
     }
     let mut paths = Vec::new();
     for root in &ctx.scan_roots {
